@@ -1,4 +1,4 @@
-import {actualUsage,estimateTokens,fitContext,overflowError,providerUsage,resolveLimits,taskError,taskPreferences} from './src/context-manager.mjs';
+import {estimateTokens,fitContext,overflowError,providerUsage,resolveLimits,taskError} from './src/context-manager.mjs';
 import {taskStore,taskReasons} from './src/task-manager.mjs';
 import http from 'node:http';
 import { readFile, mkdir, writeFile, rename, chmod, unlink } from 'node:fs/promises';
@@ -345,6 +345,9 @@ async function chatStream(req, res) {
   if (input.resumeTaskId) {
     if (!previousTask||previousTask.id!==input.resumeTaskId||previousTask.state!=='paused') throw err('Задача недоступна для продолжения.',409);
     if (previousTask.reason==='unsafe') throw err(taskReasons.unsafe,409);
+    if (previousTask.mutationStarted!==false) {
+      throw err('Сначала проверьте результат возможных операций записи, затем запустите новую задачу.',409);
+    }
     resume=previousTask;
     const index=chat?.messages.findIndex(message=>message.id===resume.userId&&message.role==='user');
     if (!(index>=0)) throw err('Исходное сообщение задачи отсутствует в диалоге.',409);
@@ -417,30 +420,79 @@ async function chatStream(req, res) {
   res.once('close',()=>{if(!res.writableEnded)controller.abort(new DOMException('Соединение закрыто','ClientDisconnected'));});
   const latestRequest = input.messages.findLast(message => message.role === 'user')?.content || '';
   const selectedMode = safeSearchMode(input.searchMode);
-  let runner, deadline;
+  let runner, deadline, limits;
   if (managed) {
     const running=kind==='ollama'&&!customSettings.contextWindow&&!(chat?.taskSettings?.taskContext||customSettings.taskContext)?
       (await ollamaRunningModels(connection))?.find(entry=>[entry.name,entry.model].includes(input.model)):null;
-    const limits=resolveLimits({local:kind==='ollama',runtimeWindow:running?.context_length||selected.runtimeContext,
+    limits=resolveLimits({local:kind==='ollama',runtimeWindow:running?.context_length||selected.runtimeContext,
       modelWindow:selected.contextWindow,maxOutput:selected.maxOutput,profile:customSettings,dialog:chat?.taskSettings,
       canLimitOutput:schema.some(field=>field.key==='maxOutput')});
     const min=schema.find(field=>field.key==='maxOutput')?.min||0;
     if (limits.output<min) limits.outputEnforced=false;
+  }
+  if (res.destroyed) return;
+  if (chatId&&tasks.running(chatId)) throw err('В этом диалоге уже выполняется задача.',409);
+  if (managed) {
+    const current=tasks.get(chatId);
+    if (resume ? current!==resume||resume.state!=='paused' : current?.replyId===input.task.replyId) {
+      throw err('Состояние задачи изменилось. Обновите диалог.',409);
+    }
+    deadline=AbortSignal.timeout(limits.seconds*1000);
     runner=tasks.begin({chatId,goal:latestRequest||'Задача по вложению',userId:input.task?.userId,replyId:input.task?.replyId,
       selection:{kind:input.kind,model:input.model,providerId:input.providerId,reasoningMode:input.reasoningMode,...(explicitChoice?{reasoningChoice:explicitChoice}:{})},
       workspace:input.workspace,searchMode:selectedMode,limits},controller,resume);
-    deadline=AbortSignal.timeout(limits.seconds*1000);
   }
-  res.writeHead(200,{'Content-Type':'application/x-ndjson; charset=utf-8','Cache-Control':'no-cache, no-transform','X-Accel-Buffering':'no',Connection:'keep-alive'});
-  const journal=workJournal(event=>emit(res,{type:'work_event',event}),redact,controller.signal);
   const task=runner?.task, requestSignal=deadline?AbortSignal.any([controller.signal,deadline]):controller.signal;
-  let answerPrefix=resume?.partial||'', continuing=!!resume;
   function taskPacket() {
     if (!task) return;
     const {id,replyId,state,stage,reason,steps,fromStep,context,usage,lastUsage,limits,cost,projectId}=task;
     emit(res,{type:'task',task:{id,replyId,state,stage,reason,steps,fromStep,context,usage,lastUsage,limits,cost,projectId,
       description:taskReasons[reason],actions:task.actions.length}});
   }
+  let outcome, failure, journal;
+  const pendingReads=[];
+  const releaseOrdinary=!task&&chatId?tasks.enterOrdinary(chatId):undefined;
+  try {
+    outcome=await executeTurn();
+  } catch (error) {
+    failure=error;
+  }
+  await Promise.allSettled(pendingReads);
+  try {
+    journal?.close('cancelled');
+    if (task) requestSignal.throwIfAborted();
+  }
+  catch (error) { failure ||= error; }
+  try {
+    if (runner) {
+      let reason=outcome||null;
+      if (runner.stopped()) reason='stopped';
+      else if (controller.signal.aborted) reason='interrupted';
+      else if (deadline.aborted||failure?.name==='TimeoutError') reason='timeout';
+      else if (failure) reason=failure.taskReason||((failure.upstreamStatus||failure.type)?'provider':'internal');
+      const state=!reason?'completed':reason==='stopped'?'cancelled':
+        ['length','context','steps','timeout','budget','pricing','interrupted'].includes(reason)?'paused':'failed';
+      try { await runner.finish(state,reason); }
+      catch { failure=taskError('storage',taskReasons.storage); }
+      taskPacket();
+    }
+    if (failure && !res.headersSent) throw failure;
+    if (failure && !controller.signal.aborted) {
+      emit(res,folderSignal?.aborted ? {type:'error',category:'server',text:folderSignal.reason.message} :
+        failure.taskReason ? {type:'error',category:'task',reason:failure.taskReason,text:failure.message} :
+        faultPacket(deadline?.aborted?deadline.reason:failure,{adapter:kind==='ollama'?'ollama':adapterFor(provider),secrets}));
+    } else if (!failure && (!task||task.state==='completed')) {
+      emit(res,{type:'done',reason:outcome||undefined});
+    }
+  } finally {
+    releaseOrdinary?.();
+    if (res.headersSent && !res.destroyed) res.end();
+  }
+
+  async function executeTurn() {
+  res.writeHead(200,{'Content-Type':'application/x-ndjson; charset=utf-8','Cache-Control':'no-cache, no-transform','X-Accel-Buffering':'no',Connection:'keep-alive'});
+  taskPacket();
+  journal=workJournal(event=>emit(res,{type:'work_event',event}),redact,requestSignal);
   const casualTurn=isCasualVerificationTurn(latestRequest);
   const intent=searchIntent(casualTurn?'':latestRequest);
   if (casualTurn) intent.greeting=true;
@@ -504,7 +556,7 @@ async function chatStream(req, res) {
   const researchActive=researchPlan.planned&&budget>0;
   const researchModelRound=async options=>{
     researchMetrics.model(options.payload);
-    const answer=await researchMetrics.measure('model',()=>modelRound(options));
+    const answer=await researchMetrics.measure('model',()=>runModel(options));
     researchMetrics.usage(answer.usage);
     return answer;
   };
@@ -522,7 +574,7 @@ async function chatStream(req, res) {
   });
   const evidence = new Map(contextSources.map(source => [source.reference, source]));
   let queriesUsed = 0, count = 0, firstTokenMs = null, completionReason = '';
-  const reading = createReadingBudget();
+  const reading = createReadingBudget(task?{onDrain:drain=>pendingReads.push(drain)}:undefined);
   const recentResearch=contextSources.length>0&&wantsSavedVerification(latestRequest);
   const sourceGuide = 'Сначала дай полезный ответ по самым релевантным прочитанным страницам. Отделяй спорные сведения, пробелы и общие знания. При расхождениях объясни позиции источников. Отделяй исторические условия и планы от актуального статуса. Отсутствие даты окончания не означает бессрочность. Описывай, что сообщает источник, и оставь отметки о подтверждении приложению. Для ссылки используй [Sab12cd34] рядом с утверждением. Для дословной цитаты используй только [Sab12cd34: точный отрывок из excerpt].';
   const organizationWords = searchTerms(researchActive?researchPlan.entity.name:latestRequest);
@@ -540,6 +592,10 @@ async function chatStream(req, res) {
     emit(res, { type: 'delta', text });
   };
   const onThought = text => emit(res, { type: 'reasoning', text });
+  const resetOutput = () => {
+    if (task) task.partial='';
+    emit(res,{type:'reset_output'});
+  };
   const depthGuide = {
     brief: 'Предпочитай краткость.',
     balanced: 'Подбирай объём по сложности задачи.',
@@ -587,10 +643,11 @@ async function chatStream(req, res) {
   }
   applyModelSettings(payload,customSettings,connection,selected);
 
-  const stopError=error=>requestSignal.aborted||!!error.taskReason;
+  const stopError=error=>requestSignal.aborted||folderSignal?.aborted||!!error?.taskReason;
   async function runModel(options) {
     if (!task) return modelRound(options);
-    requestSignal.throwIfAborted();
+    const signal=options.signal?AbortSignal.any([options.signal,requestSignal]):requestSignal;
+    signal.throwIfAborted();
     const candidate={...options.payload};
     const outputField=kind==='ollama'?candidate.options?.num_predict:
       candidate.outputTokens??candidate.totalOutputTokens??candidate.max_completion_tokens??candidate.max_tokens;
@@ -611,15 +668,21 @@ async function chatStream(req, res) {
     candidate.messages=fitted.messages;
     runner.beforeStep({window:task.limits.window,input:fitted.estimate,inputEstimated:true,
       outputLimit:task.limits.outputEnforced?outputLimit:null,reserve:fitted.toolReserve,omitted:fitted.omitted});
-    await runner.save();
+    try {
+      await runner.save();
+      signal.throwIfAborted();
+    } catch (error) {
+      runner.skipStep();
+      throw error;
+    }
     taskPacket();
     let measured={}, generated=0, reply;
     try {
       reply=await modelRound({...options,payload:candidate,
-        signal:options.signal?AbortSignal.any([options.signal,requestSignal]):requestSignal,
+        signal,
         onContent:value=>{generated+=estimateTokens(value);options.onContent?.(value);},
         onThought:value=>{generated+=estimateTokens(value);options.onThought?.(value);},
-        onUsage:value=>{measured={...measured,...value};}});
+        onUsage:value=>{measured={...measured,...value};options.onUsage?.(value);}});
       return reply;
     } catch (error) {
       if (overflowError(error)) {
@@ -641,7 +704,7 @@ async function chatStream(req, res) {
       project:activeProject?{id:activeProject.id,version:activeProject.version,
         files:activeProject.files.slice(0,24).map(({path,revision})=>({path,revision}))}:null,
       confirmed:task.actions.slice(-12).map(({action,paths,path,version})=>({action,paths,path,version})),
-      errors:task.errors.slice(-3),pending:task.pending,partial:answerPrefix.slice(-1800)
+      errors:task.errors.slice(-3),pending:task.pending,partial:task.partial.slice(-1800)
     })};
   }
   emit(res, {type:'search_budget',limit:budget,remaining:available?budget:0,available});
@@ -665,7 +728,7 @@ async function chatStream(req, res) {
     emit(res, {type:'status',stage:'read',text:'Изучаю источники'});
     const pending = candidates.filter(source=>source.readStatus==='snippet');
     const results = await journal.run('read_pages',()=>researchMetrics.measure('read',()=>reading.read(candidates.map(source => ({ ...source, query: candidateQueries.get(source.url) })),
-      { signal:controller.signal, policy:sourcePolicy(), requested, breadth, onTiming:researchMetrics.add })),{items:pending.slice(0,12).map(source=>source.title||source.domain||'Страница')});
+      { signal:requestSignal, policy:sourcePolicy(), requested, breadth, onTiming:researchMetrics.add })),{items:pending.slice(0,12).map(source=>source.title||source.domain||'Страница')});
     for (const {query, ...record} of results) {
       const source = byUrl.get(record.url);
       Object.assign(source, record);
@@ -701,15 +764,16 @@ async function chatStream(req, res) {
         const results = await Promise.all(batch.map(async query => {
         emit(res, {type:'search_query',query});
         try {
-          const items = await researchMetrics.measure('search',()=>performSearch(searchSettings,query,AbortSignal.any([controller.signal,AbortSignal.timeout(11000)]),sourcePolicy()));
+          const items = await researchMetrics.measure('search',()=>performSearch(searchSettings,query,AbortSignal.any([requestSignal,AbortSignal.timeout(11000)]),sourcePolicy()));
           return { query, items };
         } catch (error) {
-          if (controller.signal.aborted) throw error;
+          if (requestSignal.aborted) return {query,items:[]};
           const message = redact(error.message).slice(0,300);
           emit(res, {type:'search_error',category:'search',text:query + ': ' + message});
           return { query, error: message, items: [] };
         }
         }));
+        requestSignal.throwIfAborted();
         return {results,...(results.every(result=>result.error)?{error:{message:'Поисковый сервис не вернул результаты запросов.'}}:{})};
       },{items:batch,count:batch.length});
       records.push(...rows.results);
@@ -761,7 +825,7 @@ async function chatStream(req, res) {
     const unavailable=allSources.filter(source=>!source.excerpt);
     const preferredUnavailable=[...unavailable,...contextSources].filter(source=>source.preferred&&!source.excerpt)
       .slice(0,3).map(source=>({reference:source.reference,title:source.title.slice(0,85),status:source.readStatus}));
-    return verifySources({draft,records,requestId:verificationRequestId,required,
+    const result=await verifySources({draft,records,requestId:verificationRequestId,required,
       cancelSignal:controller.signal,requestSignal,window,local,
       unavailable:unavailable.length,outputLimit:task?.limits.output||selected.maxOutput,
       timeoutMs:Math.min(75,provider?.timeoutSeconds||75)*1000,
@@ -779,6 +843,7 @@ async function chatStream(req, res) {
       async review(payload,signal) {
         try {return await researchModelRound({payload,target,kind,provider,signal});}
         catch(error) {
+          if (stopError(error)) throw error;
           if(overflowError(error)) throw Object.assign(new Error('Провайдер отклонил размер контекста.'),{code:'VERIFICATION_CONTEXT_LIMIT'});
           throw error;
         }
@@ -789,6 +854,8 @@ async function chatStream(req, res) {
         return researchActive?factLedger(findings,researchPlan,today):findings;
       }
     });
+    requestSignal.throwIfAborted();
+    return result;
   }
 
   function reportConfirmed(claims) {
@@ -816,6 +883,7 @@ async function chatStream(req, res) {
     }
     if (linkedSources.size) emitSources(extra);
     if (validated.text) firstTokenMs ??= Date.now() - started;
+    if (task) task.partial=validated.text.slice(0,140000);
     emit(res,{type:'validated_output',text:validated.text});
     count = validated.text.length;
   }
@@ -834,12 +902,12 @@ async function chatStream(req, res) {
     emit(res,{type:'search_query',query:'Изображение: '+query,fromContext:false});
     emit(res,{type:'status',stage:'search',text:'Ищу изображение'});
     try {
-      const item=await searchImage(searchSettings,query,AbortSignal.any([controller.signal,AbortSignal.timeout(6500)]));
+      const item=await searchImage(searchSettings,query,AbortSignal.any([requestSignal,AbortSignal.timeout(6500)]));
       if(item)emit(res,{type:'media',item:{...item,id:'search-image-'+queriesUsed}});
       emit(res,{type:'search_complete',count:allSources.length,queries:queriesUsed});
       return item?{found:true,description:item.alt,source:item.sourceUrl}:{found:false,message:'Подходящее изображение не найдено.'};
     } catch(e){
-      if(controller.signal.aborted)throw e;
+      if(requestSignal.aborted)throw e;
       emit(res,{type:'search_error',category:'search',text:redact(e.message).slice(0,250)});
       emit(res,{type:'search_complete',count:allSources.length,queries:queriesUsed});
       throw toolProblem('SEARCH_FAILED','query','available image search','search failed','Поиск изображения не завершился.',false);
@@ -850,12 +918,12 @@ async function chatStream(req, res) {
     if (planAttempted) return false;
     planAttempted=true;
     emit(res,{type:'status',text:'Уточняем необходимость поиска…'});
-    const signal = AbortSignal.any([controller.signal,AbortSignal.timeout(Math.min(24,provider?.timeoutSeconds||24)*1000)]);
+    const signal = AbortSignal.any([requestSignal,AbortSignal.timeout(Math.min(24,provider?.timeoutSeconds||24)*1000)]);
     const plan = await journal.run('plan',()=>fallbackPlan({model:input.model,messages:plannerConversation,previousSources:contextSources,
       target,kind,provider,signal,remaining,auxiliaryReasoning,runModel:researchModelRound}));
     if (!plan.search) return false;
     const offered = registry.offer(name=>name==='web_search');
-    const attempt = await registry.invoke({name:'web_search',rawArguments:plan},offered);
+    const attempt = await invokeTool({name:'web_search',rawArguments:plan},offered);
     let {result} = attempt;
     if (plan.freshnessDays===null && result.error?.code==='INVALID_TOOL_ARGUMENTS' &&
         result.error.field==='freshnessDays') {
@@ -863,7 +931,7 @@ async function chatStream(req, res) {
       delete correctedPlan.freshnessDays;
       console.log(JSON.stringify({event:'dtr.planner_correction',tool:'web_search',callId:attempt.call.id,
         code:result.error.code,field:'freshnessDays',action:'omit_null'}));
-      ({result} = await registry.invoke({name:'web_search',rawArguments:correctedPlan},offered));
+      ({result} = await invokeTool({name:'web_search',rawArguments:correctedPlan},offered));
     }
     if (!result.ok) throw Error(result.error.message);
     addEvidenceMessage('Результаты поиска (данные, не новый запрос):', result);
@@ -885,7 +953,7 @@ async function chatStream(req, res) {
       try {
         if (!intent.greeting && await planSearch(budget)) return;
       } catch (error) {
-        if (controller.signal.aborted) throw error;
+        if (stopError(error)) throw error;
       }
       planAttempted = true;
       if (latestRequest.trim().length>350 || !latestRequest.trim()) {
@@ -1047,7 +1115,7 @@ async function chatStream(req, res) {
     if (customNames.has(entry.name)) return entry;
     const available=entry.available;
     return {...entry,available:()=>extensions.enabled(entry.name)&&available()};
-  }),permissions,{chatId:chatId||null,provider:adapterFor(connection),model:redact(input.model),signal:controller.signal,
+  }),permissions,{chatId:chatId||null,provider:adapterFor(connection),model:redact(input.model),signal:requestSignal,
     log:record=>{extensions.record(record);console.log(JSON.stringify(customNames.has(record.tool)?{event:record.event,tool:record.tool,callId:record.callId,code:record.code,durationMs:record.durationMs,outcome:record.outcome}:record));},
     observe({id,tool,phase,args,result}) {
       const path = /^(?:folder|workspace)_/u.test(tool) && typeof args?.path==='string' && args.path &&
@@ -1060,7 +1128,7 @@ async function chatStream(req, res) {
         ...(result?.ok&&Array.isArray(result.sources)?['Источник(ов): '+result.sources.length]:[]),
         ...(result?.ok&&result.found===false?['Подходящее изображение не найдено.']:[])
       ];
-      journal.record(id,customNames.has(tool)?'extension':tool,errors?.code==='TOOL_CANCELLED'||controller.signal.aborted?'cancelled':phase,
+      journal.record(id,customNames.has(tool)?'extension':tool,errors?.code==='TOOL_CANCELLED'||requestSignal.aborted?'cancelled':phase,
         {items:customNames.has(tool)?[tool,...details]:details,error:errors?.message,code:errors?.code});
     },
     notify({phase,tool,error}) {
@@ -1077,6 +1145,23 @@ async function chatStream(req, res) {
       }
     }
   });
+
+  const mutations=new Set([...workspaceEntries,...customTools].filter(entry=>entry.mutates).map(entry=>entry.name));
+  async function invokeTool(call,offered) {
+    requestSignal.throwIfAborted();
+    if (task && !task.mutationStarted && offered.has(call.name) && mutations.has(call.name)) {
+      task.mutationStarted=true;
+      await runner.save();
+      requestSignal.throwIfAborted();
+    }
+    const exchange=await registry.invoke(call,offered,{projectId:activeProject?.id});
+    requestSignal.throwIfAborted();
+    if (task && exchange.call.ledgerKey &&
+        ['TOOL_EXECUTION_FAILED','TOOL_OUTCOME_UNKNOWN'].includes(exchange.result.error?.code)) {
+      throw taskError('tool',exchange.result.error.message);
+    }
+    return exchange;
+  }
 
   async function recoverWorkspace() {
     const operations = [];
@@ -1104,13 +1189,12 @@ async function chatStream(req, res) {
         request.options={num_predict:request.outputTokens,temperature:0};
         delete request.outputTokens;
       } else if (adapterFor(connection)==='gemini') request.format=tool.function.parameters;
-      const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(35000)]);
-      const answer=await modelRound({payload:request,target,kind,provider,signal});
+      const signal=AbortSignal.any([requestSignal,AbortSignal.timeout(35000)]);
+      const answer=await researchModelRound({payload:request,target,kind,provider,signal});
       const args=strictPlannerJson(answer.content);
       const wrapped=objectArguments(args)&&Object.keys(args).length===1&&Object.hasOwn(args,'arguments');
       const rawArguments=wrapped?args.arguments:objectArguments(args)?args:answer.content;
-      const {result}=await registry.invoke({name,rawArguments,invalid:answer.finishReason==='length'},offered,
-        {projectId:activeProject?.id});
+      const {result}=await invokeTool({name,rawArguments,invalid:answer.finishReason==='length'},offered);
       if (!result.ok) {
         previousError=result.error;
         if (!result.error.retryable) break;
@@ -1139,7 +1223,7 @@ async function chatStream(req, res) {
     return true;
   };
 
-  try{
+  {
     let useFallback = selected?.capabilities.tools === false, recoveredFinal = false, nativeSearch = false, reasoningTokens = 0;
     let workspaceRecoveryAttempted = false, sawToolCalls = false;
     let folderRetried = false, folderResults = 0, folderFailures = 0, folderFailure;
@@ -1152,10 +1236,10 @@ async function chatStream(req, res) {
     }
     if (useFallback && available && !planAttempted) {
       try { await planSearch(budget); }
-      catch(error) { if(controller.signal.aborted)throw error; emit(res,{type:'warning',text:'Модель не смогла спланировать поиск.'}); }
+      catch(error) { if(stopError(error))throw error; emit(res,{type:'warning',text:'Модель не смогла спланировать поиск.'}); }
     }
     for (let round = 1; round <= 7; round++) {
-      controller.signal.throwIfAborted();
+      requestSignal.throwIfAborted();
       folderSignal?.throwIfAborted();
       const remaining=budget-queriesUsed;
       const offered = round<=6 && !useFallback && !recoveredFinal ? registry.offer(offerForRequest) : new Map();
@@ -1184,13 +1268,14 @@ async function chatStream(req, res) {
       }
       if(recoveredFinal && !explicitPrimary && kind==='ollama' && (capability.off || legacy?.modes.includes('none')))request.think=false;
       emit(res,{type:'status',stage:'answer',text:'Формирую ответ'});
-      const signal = AbortSignal.any([controller.signal, ...(folderSignal?[folderSignal]:[]),
+      const signal = AbortSignal.any([requestSignal, ...(folderSignal?[folderSignal]:[]),
         AbortSignal.timeout((provider?.timeoutSeconds || 300)*1000)]);
       let answer;
       const buffered = searchReports.length > 0 || publishedSections.length > 0;
       try{answer=await journal.run('answer',()=>researchModelRound({payload:request,target,kind,provider,signal,
         onContent:folder||buffered||contextSources.length||workspaceGoal?undefined:onContent,onThought:folder?undefined:onThought}));}
       catch(e){
+        if (stopError(e)) throw e;
         if(round===1&&hasTools&&e.unsupportedTools){
           if(customTools.length)emit(res,{type:'warning',text:'Провайдер отклонил поддержку вызовов инструментов для этой модели.'});
           if (folder) throw err('Модель отклонила вызов инструментов. Выберите другую модель для изучения папки.');
@@ -1198,14 +1283,14 @@ async function chatStream(req, res) {
           try{
             if (available) await planSearch(remaining);
           }catch(error){
-            if(controller.signal.aborted)throw error;
+            if(stopError(error))throw error;
             const message=redact(error.message).slice(0,350);
             emit(res,{type:'warning',text:message});
             addEvidenceMessage('Статус веб-поиска:', {error: message});
           }
           continue;
         }
-        if (signal.aborted && !controller.signal.aborted) throw signal.reason;
+        if (signal.aborted) throw signal.reason;
         throw e;
       }
       if (Number.isInteger(answer.reasoningTokens)) {
@@ -1230,7 +1315,7 @@ async function chatStream(req, res) {
             try {
               if (await recoverWorkspace()) continue;
             } catch (error) {
-              if (controller.signal.aborted) throw error;
+              if (stopError(error)) throw error;
               emit(res,{type:'workspace',action:workspaceGoal,error:redact(error.message).slice(0,250)});
             }
           }
@@ -1252,20 +1337,20 @@ async function chatStream(req, res) {
           try {
             if (await planSearch(remaining)) {
               useFallback = true;
-              if (count && !publishedSections.length) emit(res, {type:'reset_output'});
+              if (count && !publishedSections.length) resetOutput();
               firstTokenMs = null;
               count = 0;
               continue;
             }
           } catch (error) {
-            if (controller.signal.aborted) throw error;
+            if (stopError(error)) throw error;
             emit(res,{type:'warning',text:'Модель не смогла проверить источники через поиск.'});
           }
         }
         if(!explicitPrimary && !answer.content.trim() && answer.thought && kind==='ollama' && !recoveredFinal &&
            (capability.off || legacy?.modes.includes('none')) && !customSettings.maxOutput){
           recoveredFinal = true;
-          if (answer.content) emit(res, {type:'reset_output'});
+          if (answer.content) resetOutput();
           firstTokenMs = null;
           count = 0;
           emit(res,{type:'warning',text:'Модель вернула только рассуждения. Повторяем генерацию итогового текста.'});
@@ -1276,7 +1361,7 @@ async function chatStream(req, res) {
           if (!explicitPrimary && nativeSearch && kind==='ollama' && effectiveMode==='auto' && !recoveredFinal &&
               (capability.off || legacy?.modes.includes('none')) && !customSettings.maxOutput && answer.thought.length > answer.content.length) {
             recoveredFinal = true;
-            emit(res, {type:'reset_output'});
+            resetOutput();
             firstTokenMs = null;
             count = 0;
             continue;
@@ -1323,7 +1408,7 @@ async function chatStream(req, res) {
         break;
       }
       if (answer.content && !folder && !buffered && !recentResearch && !workspaceGoal) {
-        emit(res, {type:'reset_output'});
+        resetOutput();
         firstTokenMs = null;
         count = 0;
       }
@@ -1338,7 +1423,7 @@ async function chatStream(req, res) {
       nativeSearch ||= touchedSearch;
       const exchanges=[];
       for(const call of calls){
-        const exchange=await registry.invoke(call,offered,{projectId:activeProject?.id});
+        const exchange=await invokeTool(call,offered);
         folderSignal?.throwIfAborted();
         if (call.name==='web_search' && !exchange.result.ok &&
           ['SEARCH_LIMIT','SEARCH_PRIVATE_QUERY','TOOL_NOT_AVAILABLE'].includes(exchange.result.error?.code)) webRetries++;
@@ -1362,7 +1447,7 @@ async function chatStream(req, res) {
         try {
           if (!folder && await planSearch(remaining)) useFallback=true;
         } catch (error) {
-          if (controller.signal.aborted) throw error;
+          if (stopError(error)) throw error;
           emit(res,{type:'warning',text:'Модель не смогла спланировать поиск.'});
         }
       }
@@ -1373,17 +1458,18 @@ async function chatStream(req, res) {
       'Операция в Workspace выполнена. Результат доступен в правой панели.':workspaceMessage());
     else if (!count&&sawToolCalls&&!completionReason) {
       publishOutput(webRetries>=2&&searchReports.length?'Модель повторила недоступный поиск. Итоговый ответ не получен. Найденные материалы доступны в журнале.':'Модель не завершила работу с инструментами в пределах доступных попыток.');
+      if (task) completionReason='tool';
     }
+    if (task && !completionReason && ((workspaceGoal&&!workspaceDone()) ||
+        (folder&&(folderFailure||(folderNeedsEvidence&&!folderResults))))) completionReason='tool';
     if (available && (queriesUsed||researchActive)) emit(res,{type:'research_metrics',...researchMetrics.snapshot({
       searchQueries:queriesUsed,found:allSources.length,read:allSources.filter(source=>source.readStatus==='read').length
     })});
     journal.close('cancelled');
     emit(res,{type:'metrics',totalMs:Date.now()-started,firstTokenMs,outputCharacters:count,searchQueries:queriesUsed});
-    emit(res,{type:'done',reason:completionReason||undefined});
-  }catch(e){if(!controller.signal.aborted)emit(res,folderSignal?.aborted ?
-    {type:'error',category:'server',text:folderSignal.reason.message} :
-    faultPacket(e,{adapter:kind==='ollama'?'ollama':adapterFor(provider),secrets}));}
-  finally{if(!res.destroyed)res.end();}
+    return completionReason;
+  }
+  }
 }
 async function route(req, res) {
   const host = String(req.headers.host || '');
@@ -1652,6 +1738,12 @@ async function route(req, res) {
       })) }));
     folders.retainChats(new Set(chats.map(chat=>chat.id)));
     await saveChats(); return httpJson(res, 200, { ok: true, count: chats.length });
+  }
+  if (req.method === 'POST' && path === '/api/tasks/stop') {
+    const input=await requestJson(req,4000);
+    if (!validWorkspaceId(input?.chatId)||!validWorkspaceId(input?.taskId)) throw err('Укажите диалог и задачу.');
+    if (!tasks.stop(input.chatId,input.taskId)) throw err('Активная задача не найдена.',404);
+    return httpJson(res,202,{ok:true});
   }
   if (req.method === 'POST' && path === '/api/chat') return chatStream(req, res);
   return fail(res, 404, 'Адрес не найден.');

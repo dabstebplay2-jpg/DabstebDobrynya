@@ -6,12 +6,14 @@ export const taskReasons={
   timeout:'Лимит времени исчерпан.',budget:'Бюджет расходов исчерпан.',pricing:'Для бюджета нужны тарифы и поддерживаемый лимит вывода.',
   stopped:'Остановлено пользователем.',interrupted:'Соединение прервано.',tool:'Нужна повторная проверка операции.',
   unsafe:'Для удаления требуется новая явная команда.',paid:'Для автопродолжения через API установите бюджет расходов.',
-  provider:'Запрос к модели завершился ошибкой.'
+  provider:'Запрос к модели завершился ошибкой.', internal:'Dabi не смог завершить задачу.',
+  storage:'Не удалось сохранить состояние задачи.'
 };
 
 export function taskStore(saved=[],persist) {
   const tasks=new Map(saved.filter(task=>task?.chatId&&task.id).map(task=>[task.chatId,task]));
   const running=new Map();
+  const ordinary=new Map();
   let pending=Promise.resolve(), timer;
   function save() {
     clearTimeout(timer);timer=null;
@@ -33,10 +35,20 @@ export function taskStore(saved=[],persist) {
     get:chatId=>tasks.get(chatId),
     list:()=>[...tasks.values()].map(({chatId,state,id})=>({chatId,state,id})),
     running:chatId=>running.has(chatId),
+    enterOrdinary(chatId) {
+      ordinary.set(chatId,(ordinary.get(chatId)||0)+1);
+      return () => {
+        const left=ordinary.get(chatId)-1;
+        if (left) ordinary.set(chatId,left);
+        else ordinary.delete(chatId);
+      };
+    },
     begin(data,controller,existing) {
-      if (running.has(data.chatId)) throw Object.assign(Error('В этом диалоге уже выполняется задача.'),{status:409});
+      if (running.has(data.chatId)||ordinary.has(data.chatId)) {
+        throw Object.assign(Error('В этом диалоге уже выполняется запрос.'),{status:409});
+      }
       const task=existing||{id:randomUUID(),...data,partial:'',actions:[],reads:[],errors:[],steps:0,elapsed:0,
-        usage:{input:0,output:0,reasoning:null,inputEstimated:false,outputEstimated:false},cost:0};
+        usage:{input:0,output:0,reasoning:null,inputEstimated:false,outputEstimated:false},cost:0,mutationStarted:false};
       const start=Date.now(), fromStep=task.steps;
       Object.assign(task,{state:'running',stage:'prepare',reason:null,limits:data.limits,updatedAt:start,fromStep});
       tasks.set(task.chatId,task);
@@ -59,6 +71,10 @@ export function taskStore(saved=[],persist) {
           task.stage='model';
           task.context=context;
         },
+        skipStep() {
+          task.steps--;
+          task.reservation=0;
+        },
         usage(measured,estimates) {
           const count=actualUsage(measured,estimates), limits=task.limits;
           task.lastUsage=count;
@@ -73,19 +89,27 @@ export function taskStore(saved=[],persist) {
           }
           schedule();
         },
-        async finish(state,reason) {
-          if (task.reservation) task.cost+=task.reservation;
-          task.reservation=0;
-          task.elapsed+=Date.now()-start;
-          Object.assign(task,{state,stage:state,reason,updatedAt:Date.now()});
-          try {await save();} finally {running.delete(task.chatId);}
+        finish(state,reason) {
+          return entry.finishing ||= (async()=>{
+            if (task.reservation) task.cost+=task.reservation;
+            task.reservation=0;
+            task.elapsed+=Date.now()-start;
+            Object.assign(task,{state,stage:state,reason,updatedAt:Date.now()});
+            try {await save();}
+            catch (error) {
+              Object.assign(task,{state:'failed',stage:'failed',reason:'storage'});
+              throw error;
+            } finally {
+              running.delete(task.chatId);
+            }
+          })();
         },
         stopped:()=>entry.explicitStop
       };
     },
     stop(chatId,id) {
       const entry=running.get(chatId);
-      if (!entry||entry.task.id!==id) return false;
+      if (!entry||entry.task.id!==id||entry.finishing) return false;
       entry.explicitStop=true;
       entry.controller.abort();
       return true;

@@ -26,7 +26,7 @@ export function createReadingBudget(options = {}) {
         const start = Date.now();
         attemptsLeft -= batch.length;
         const read = await readBatch(batch, signal, batch.length, {
-          minRead: Infinity, budgetMs: Math.min(timeLeft, 7600), onProgress, onTiming
+          minRead: Infinity, budgetMs: Math.min(timeLeft, 7600), onProgress, onTiming, onDrain:options.onDrain
         });
         timeLeft -= Date.now() - start;
         results.push(...read);

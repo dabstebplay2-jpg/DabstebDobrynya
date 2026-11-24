@@ -201,6 +201,10 @@ export async function verifySources({
     if (missing) issue={code:'VERIFICATION_SOURCE_MISSING',message:errors.VERIFICATION_SOURCE_MISSING};
     return finish(partial||missing||unmatched?'partial':'completed',{omitted});
   } catch (error) {
+    if (error?.taskReason) {
+      finish('cancelled');
+      throw error;
+    }
     const classified=classify(error,stage,cancelSignal,requestSignal,deadline);
     const code=classified.code;
     const safe=Object.hasOwn(errors,error?.code);

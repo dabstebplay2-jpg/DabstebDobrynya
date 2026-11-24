@@ -203,8 +203,9 @@ export async function readSearchPagesFast(sources,signal,count=4,options={}) {
   signal?.removeEventListener('abort', onAbort);
   clearTimeout(timeout);
   local.abort();
-  // Suppress rejected promise leak, but never block response waiting for stalled pages.
-  void Promise.allSettled(tasks);
+  // The caller can keep its task lock until cancelled reads have drained.
+  const drain = Promise.allSettled(tasks);
+  options.onDrain?.(drain);
   if(signal?.aborted)throw signal.reason||Error('Поиск остановлен');
   return result.map(s=>s.readStatus==='pending'?
     {...s,readStatus:expired?'timeout':'snippet',readError:expired?'Превышен лимит ожидания чтения':''}:s);
