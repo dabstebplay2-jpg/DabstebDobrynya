@@ -1,0 +1,16 @@
+.ext-panel,.ext-list,.ext-form{display:grid;gap:.75rem;min-width:0}
+.ext-card,.ext-section,.ext-editor:not(:empty){padding:.75rem;border:1px solid var(--line);border-radius:.7rem;min-width:0}
+.ext-card header{display:flex;gap:.5rem 1rem;flex-wrap:wrap;align-items:baseline}
+.ext-card h4,.ext-card p{margin:0 0 .35rem}
+.ext-card code,.ext-card p,.ext-card small,.ext-journal li,.ext-approval p{overflow-wrap:anywhere}
+.ext-card .horizontal-actions,.ext-editor .horizontal-actions,.ext-approval .horizontal-actions{flex-wrap:wrap;gap:.4rem;margin-top:.45rem}
+.ext-section>summary{cursor:pointer;font-weight:600}
+.ext-section[open]>summary{margin-bottom:.45rem}
+.ext-builder fieldset{border:1px solid var(--line);border-radius:.5rem;margin-bottom:.5rem;min-width:0}
+.ext-builder label{overflow-wrap:anywhere}
+.ext-result,.ext-schema-code{white-space:pre-wrap;overflow-wrap:anywhere;max-height:17rem;overflow:auto;font-family:monospace}
+.ext-approval{width:min(34rem,calc(100vw - 2rem));padding:1.1rem;border:1px solid var(--line);border-radius:.85rem;background:var(--surface);color:var(--text)}
+.ext-form .field-label:has(input[type=checkbox]){display:flex;align-items:center;justify-content:space-between}
+.ext-form input[type=checkbox]{width:auto;min-width:0}
+.ext-form textarea{font-family:monospace;max-width:100%}
+@media(max-width:650px){.ext-card .button,.ext-form .button{white-space:normal}}

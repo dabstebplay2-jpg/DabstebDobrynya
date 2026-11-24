@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <title>Dabi</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/interface.css">
+  <link rel="stylesheet" href="/model-control.css">
+  <link rel="stylesheet" href="/extensions.css">
+  <script src="/vendor/marked.js" defer></script>
+  <script src="/vendor/katex.min.js" defer></script>
+  <script src="/vendor/auto-render.min.js" defer></script>
+  <script src="/vendor/highlight.min.js" defer></script>
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <div class="app" id="app">
+    <aside class="sidebar" id="sidebar" aria-label="История чатов">
+      <div class="sidebar-resize" id="sidebarResize" tabindex="0" role="separator" aria-orientation="vertical" aria-label="Ширина левой панели"></div>
+      <div class="side-top">
+        <button class="icon-button toggle-side" id="toggleSidebar" title="Свернуть или развернуть панель" aria-label="Свернуть или развернуть левую панель"><span data-icon="panel"></span></button>
+        <div class="brand wordmark"><span class="brand-logo" aria-hidden="true">✳</span>Dabi</div>
+        <button class="icon-button mobile-close" id="closeMobile" title="Закрыть панель" aria-label="Закрыть панель"><span data-icon="x"></span></button>
+      </div>
+      <div class="nav-actions">
+        <button class="nav-button" id="newChat" title="Новый чат"><span data-icon="square-pen"></span><span class="side-text">Новый чат</span></button>
+        <button class="nav-button" id="focusSearch" title="Поиск по чатам"><span data-icon="search"></span><span class="side-text">Поиск чатов</span></button>
+      </div>
+      <div class="chat-section side-text">
+        <div class="section-overline">История</div>
+        <div id="chatList" class="chat-list"></div>
+      </div>
+      <div class="side-bottom">
+        <button class="nav-button" id="settingsButton" title="Настройки"><span data-icon="settings"></span><span class="side-text">Настройки</span></button>
+        <button class="nav-button" id="themeButton" title="Переключить тему"><span data-icon="moon"></span><span class="side-text" id="themeText">Тёмная тема</span></button>
+      </div>
+    </aside>
+    <div class="mobile-shade" id="mobileShade"></div>
+    <main class="main-area">
+      <header class="topbar">
+        <button class="icon-button mobile-open" id="openMobile" title="Открыть меню" aria-label="Открыть меню" aria-expanded="false" aria-controls="sidebar"><span data-icon="menu"></span></button>
+        
+        <div class="topbar-actions">
+          <button class="icon-button" id="workspaceButton" title="Рабочая область" aria-label="Рабочая область" aria-controls="contextPanel" aria-expanded="false"><span data-icon="folder"></span></button>
+          <button class="icon-button" id="modelSettingsButton" title="Параметры модели" aria-label="Параметры модели" aria-controls="contextPanel" aria-expanded="false"><span data-icon="sliders"></span></button>
+        </div>
+      </header>
+      <div class="scroll-region" id="scrollRegion">
+        <div id="welcome" class="welcome">
+          <h1>О чём поговорим?</h1>
+          <div class="suggestions" id="suggestions">
+            <button class="suggestion" data-suggestion="Помоги мне придумать идею для проекта"><span data-icon="lightbulb"></span>Придумать идею</button>
+            <button class="suggestion" data-suggestion="Помоги разобраться в теме"><span data-icon="book-open"></span>Разобраться в теме</button>
+            <button class="suggestion" data-suggestion="Помоги построить график по моим данным"><span data-icon="chart"></span>Построить график</button>
+          </div>
+        </div>
+        <nav id="historyWindow" class="history-window hidden" aria-label="Навигация по длинному чату"><button id="olderMessages" class="button secondary small">Ранние сообщения</button><button id="newerMessages" class="button secondary small">Новые сообщения</button></nav>
+        <div class="conversation hidden" id="conversation" aria-label="Диалог"></div>
+      </div>
+      <section class="composer-zone">
+        <button type="button" id="jumpLatest" class="jump-latest hidden" aria-label="К последнему сообщению" title="К последнему сообщению"><span data-icon="arrow-down"></span></button>
+        <div class="composer-wrap">
+          <div class="composer" id="composer">
+            <div class="attachment-preview hidden" id="attachmentPreview"></div>
+            <textarea id="messageInput" rows="1" placeholder="Спросите что-нибудь…" aria-label="Сообщение" spellcheck="true" maxlength="140000"></textarea>
+            <div class="composer-controls">
+              <div class="popover-anchor">
+                <button class="tool-circle" id="composerTrigger" title="Вложения и веб-поиск" aria-label="Вложения и веб-поиск" aria-controls="composerPopup" aria-expanded="false"><span data-icon="plus"></span></button>
+                <div class="popover composer-popover hidden" id="composerPopup">
+                  <button class="model-choice" id="attachButton"><span data-icon="file"></span>Прикрепить файлы</button>
+                  <button class="model-choice" id="connectFolderButton" type="button"><span data-icon="folder"></span>Подключить папку</button>
+                </div>
+              </div>
+
+              <div class="popover-anchor model-control-anchor">
+          <button class="model-trigger model-control-trigger" id="modelTrigger" aria-expanded="false" aria-controls="modelPopup"><span id="currentModelLabel">Выбрать модель</span><span class="chevron" data-icon="chevron-down"></span></button>
+          <div class="popover model-popover hidden" id="modelPopup">
+            <input id="modelFilter" class="popup-search" type="search" aria-label="Найти модель" placeholder="Найти модель…" autocomplete="off">
+            <div id="modelOptions" class="model-options"></div>
+            <button class="pop-bottom-action" id="modelManage">Настроить подключения <span data-icon="arrow-up-right"></span></button>
+          </div>
+        </div>
+              <div class="popover-anchor model-control-anchor hidden" id="thinkingAnchor">
+                <button type="button" class="model-trigger model-control-trigger thinking-trigger" id="thinkingTrigger" aria-label="Уровень мышления" aria-expanded="false" aria-controls="thinkingPopup"><span id="thinkingLabel">Мышление</span><span class="chevron" data-icon="chevron-down"></span></button>
+                <div class="popover thinking-popover hidden" id="thinkingPopup" aria-label="Настройки мышления"><div id="thinkingOptions"></div></div>
+              </div>
+              <button class="web-switch" id="webSwitch" type="button" aria-pressed="true" aria-label="Веб-поиск"><span data-icon="globe"></span><span data-web-label>Вкл</span></button>
+              <button class="send-button" id="sendButton" title="Отправить сообщение" aria-label="Отправить сообщение"><span data-icon="arrow-up"></span></button>
+            </div>
+          </div>
+          <div class="composer-caption">ИИ может ошибаться. Проверяйте важную информацию.</div>
+        </div>
+      </section>
+    </main>
+    <aside class="context-panel hidden" id="contextPanel" aria-label="Правая панель">
+      <div class="context-resize" id="contextResize" tabindex="0" role="separator" aria-orientation="vertical" aria-label="Ширина правой панели"></div>
+      <header class="context-header">
+        <nav class="context-tabs" aria-label="Правая панель">
+          <button type="button" id="workspaceTab">Проект</button>
+          <button type="button" id="localFolderTab">На диске</button>
+          <button type="button" id="modelSettingsTab">Модель</button>
+        </nav>
+        <button class="icon-button" id="contextClose" aria-label="Закрыть панель"><span data-icon="x"></span></button>
+      </header>
+      <div class="context-body hidden" id="modelSettingsPanel"></div>
+      <div class="context-body hidden" id="workspacePanel"></div>
+      <div class="context-body hidden" id="localFolderPanel"></div>
+    </aside>
+  </div>
+  <input type="file" id="fileInput" multiple hidden>
+  <dialog id="folderConsent" class="folder-consent" aria-labelledby="folderConsentTitle">
+    <div class="dialog-header"><h2 id="folderConsentTitle">Передать данные папки?</h2></div>
+    <div class="folder-consent-body">
+      <p data-recipient></p>
+      <details><summary>Что получит модель</summary><pre tabindex="0"></pre></details>
+      <div class="workspace-actions">
+        <button type="button" class="button secondary" data-deny autofocus>Отказать</button>
+        <button type="button" class="button primary" data-allow>Разрешить эту передачу</button>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="imageViewer" class="image-viewer" aria-labelledby="imageViewerTitle">
+    <header class="dialog-header"><h2 id="imageViewerTitle">Изображение</h2><form method="dialog"><button class="icon-button" aria-label="Закрыть"><span data-icon="x"></span></button></form></header>
+    <figure><img alt=""><figcaption></figcaption></figure>
+    <a class="image-origin button secondary small" target="_blank" rel="noopener noreferrer">Открыть источник</a>
+  </dialog>
+  <dialog id="settingsModal" class="settings-modal">
+    <div class="dialog-header"><h2>Настройки</h2><button class="icon-button" id="settingsClose" aria-label="Закрыть"><span data-icon="x"></span></button></div>
+    <div class="dialog-layout">
+      <nav class="settings-tabs" id="settingsTabs"><button class="settings-tab active" data-tab="general"><span data-icon="sliders"></span> Общие</button><button class="settings-tab" data-tab="presets"><span data-icon="brain"></span> Модели и пресеты</button><button class="settings-tab" data-tab="providers"><span data-icon="server"></span> Модели и API</button><button class="settings-tab" data-tab="search"><span data-icon="globe"></span> Поиск</button><button class="settings-tab" data-tab="extensions"><span data-icon="code"></span> Инструменты</button></nav>
+      <div class="settings-content">
+        <section class="settings-pane hidden" data-pane="extensions" id="extensionsPane"></section>
+        <section class="settings-pane" data-pane="general">
+          <h3>Основные параметры</h3><p class="help">Информация и переписки остаются на этом компьютере.</p>
+          <label class="field-label">Глубина ответов <select id="answerDepth"><option value="balanced">По сложности задачи</option><option value="brief">Предпочитать краткость</option><option value="detailed">Больше деталей в сложных задачах</option></select></label>
+          <label class="field-label">Дополнительные инструкции <small>(необязательно)</small><textarea id="systemPrompt" rows="4" placeholder="Предпочтения для ответов Dabi"></textarea></label>
+          <div class="subheading">Управление данными</div><div class="horizontal-actions"><button class="button secondary" id="exportChats">Экспортировать чаты</button><button class="button secondary" id="importChats">Импортировать</button><input id="importInput" type="file" accept="application/json,.json" hidden></div>
+          <p class="help">Чаты сохраняются в <code>data/chats.json</code>, настройки — в <code>data/config.json</code>. Не публикуйте конфигурацию: в ней находятся API-ключи.</p>
+          <div class="footer-actions"><button class="button primary" id="saveGeneral">Сохранить</button></div>
+        </section>
+        <section class="settings-pane hidden" data-pane="presets">
+          <h3>Модели и пресеты</h3>
+          <label class="field-label">Модель <input type="search" id="presetModelFilter" placeholder="Найти модель…" autocomplete="off"><select id="presetModel" aria-label="Модель для настройки"></select></label>
+          <div id="presetSettingsPanel"></div>
+        </section>
+        <section class="settings-pane hidden" data-pane="providers">
+          <h3>Локальная Ollama</h3><p class="help">Для локальных моделей нужна запущенная Ollama.</p>
+          <label class="field-label">Адрес Ollama <input id="ollamaUrl" type="url" placeholder="http://127.0.0.1:11434"></label>
+          <div class="horizontal-actions"><button class="button primary" id="saveOllama">Сохранить</button><button class="button secondary" id="refreshOllama">Обновить модели</button></div><p class="inline-status" id="ollamaStatus"></p>
+          <div class="subheading">API-провайдеры <button id="providerAdd" class="button small secondary">+ Добавить</button></div>
+          <p class="help">Выберите протокол подключения. Каталог обновляется отдельно для каждого адреса и ключа.</p>
+          <div id="providerList"></div>
+          <form id="providerForm" class="provider-form hidden">
+            <input id="providerId" type="hidden"><h4 id="providerFormHeading">Добавление провайдера</h4>
+            <label class="field-label">Название <input id="providerName" required placeholder="Например: Polza AI"></label>
+            <label class="field-label">Протокол <select id="providerAdapter"><option value="openai">OpenAI Chat Completions / совместимый API</option><option value="polza">Polza AI</option><option value="anthropic">Anthropic Messages</option><option value="gemini">Google Gemini API</option><option value="ollama">Ollama API</option></select></label>
+            <label class="field-label">Base URL <input id="providerUrl" type="url" required placeholder="https://api.example.com/v1"></label>
+            <label class="field-label">API-ключ <input id="providerKey" type="password" placeholder="Ключ доступа" autocomplete="off"></label>
+            <label class="field-label">Модели вручную <small>(список ID через запятую)</small><textarea id="providerModels" rows="2" placeholder="model-id-1, model-id-2"></textarea></label>
+            <details class="connection-advanced"><summary>Дополнительные параметры</summary>
+              <label class="field-label">Роль инструкций в совместимом API <select id="providerSystemRole"><option value="system">system</option><option value="developer">developer</option></select></label>
+              <label class="field-label">Передача режима мышления <select id="providerModeParam"><option value="auto">По метаданным модели</option><option value="reasoning_effort">reasoning_effort</option><option value="reasoning">reasoning.effort</option><option value="polza_adaptive">Polza adaptive + effort_level</option><option value="thinking">thinking + budget_tokens</option><option value="anthropic_effort">Anthropic adaptive + effort</option><option value="gemini_level">Gemini thinkingLevel</option><option value="gemini_budget">Gemini thinkingBudget</option><option value="enable_thinking">enable_thinking</option><option value="off">Не отправлять параметр</option></select></label>
+              <label class="field-label">Режимы подключения вручную <input id="providerModes" placeholder="none, low, medium, high"></label>
+              <label class="field-label">Переопределения по ID модели (JSON) <textarea id="providerOverrides" rows="5" placeholder='{"model-id":{"capabilities":{"imageInput":true},"reasoning":{"control":"reasoning","modes":["low","high"],"visible":true},"contextWindow":32000}}'></textarea></label>
+              <label class="field-label">Тайм-аут генерации, секунд <input id="providerTimeout" type="number" min="1" max="900" step="1" value="300"></label>
+            </details>
+            <div class="horizontal-actions"><button type="submit" class="button primary">Сохранить</button><button type="button" id="providerCancel" class="button secondary">Отмена</button></div>
+          </form>
+        </section>
+        <section class="settings-pane hidden" data-pane="search">
+          <h3>Интернет-поиск</h3><p class="help">Модель сама решает, нужен ли интернет, и составляет запросы на основе вопроса, истории и настроек Aether. Сервер выполняет только разрешённые вызовы и контролирует лимит. Если модель не поддерживает вызовы функций, Aether попытается получить решение от той же модели отдельным запросом. Чтение страниц зависит от доступности сайтов.</p>
+          <label class="check-row"><input type="checkbox" id="searchEnabled"><span>Включить подключение к поиску</span></label>
+          <label class="check-row"><input type="checkbox" id="searchReadPages" checked><span>Читать найденные страницы для проверки фактов</span></label>
+          <label class="field-label">Адаптер<select id="searchAdapter"><option value="searxng">SearXNG</option><option value="generic">Произвольный JSON API</option></select></label>
+          <label class="field-label">Адрес поисковой системы<input type="url" id="searchUrl" placeholder="http://127.0.0.1:8080"></label>
+          <div class="settings-grid"><label class="field-label">Максимум поисковых запросов за ответ<input id="searchQueriesMax" type="number" min="0" max="10" step="1" value="3"></label><label class="field-label">Результатов на один запрос<input id="searchMax" type="number" min="1" max="10" value="5"></label></div><label class="field-label">Язык поиска<input id="searchLanguage" value="all"></label><p class="help">0 — интернет недоступен модели; 1 — не более одного запроса; 10 — до десяти разных запросов. Это потолок, не требование использовать весь лимит.</p>
+          <div id="genericFields" class="hidden"><div class="subheading">Поля JSON-ответа</div><div class="settings-grid"><label class="field-label">Параметр запроса<input id="searchQueryParam" placeholder="q"></label><label class="field-label">Путь к результатам<input id="searchResultsPath" placeholder="results"></label><label class="field-label">Заголовок<input id="searchTitleField" placeholder="title"></label><label class="field-label">URL<input id="searchUrlField" placeholder="url"></label><label class="field-label">Описание<input id="searchSnippetField" placeholder="snippet"></label></div></div>
+          <p class="help">SearXNG должен отдавать JSON через <code>/search?q=...&amp;format=json</code>. Если получаете 403, включите формат <code>json</code> в настройках экземпляра. Для Docker используйте <strong>порт с левой стороны</strong> сопоставления: например, <code>6080:8080</code> означает <code>http://127.0.0.1:6080</code>.</p>
+          <div class="horizontal-actions"><button class="button primary" id="saveSearch">Сохранить поиск</button><button class="button secondary" id="testSearch" title="Сначала сохраните настройки поиска">Проверить подключение</button></div><p class="inline-status" id="searchTestStatus" aria-live="polite"></p>
+        </section>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="searchModal" class="search-modal"><div class="dialog-header"><h2>Поиск чатов</h2><button id="searchClose" class="icon-button"><span data-icon="x"></span></button></div><div class="search-dialog-body"><input id="searchChatsInput" class="search-chat-input" placeholder="Название или текст сообщения…"><div id="searchResults" class="search-results"></div></div></dialog>
+  <dialog id="editModal" class="search-modal">
+    <div class="dialog-header"><h2>Изменить сообщение</h2><button id="editCancel" class="icon-button" aria-label="Закрыть"><span data-icon="x"></span></button></div>
+    <form id="editForm" class="search-dialog-body">
+      <textarea id="editText" class="search-chat-input" rows="5" maxlength="140000" aria-label="Текст сообщения"></textarea>
+      <p class="help">Ответы после этого сообщения будут заменены.</p>
+      <div class="horizontal-actions"><button type="submit" class="button primary">Отправить</button><button type="button" id="editDismiss" class="button secondary">Отмена</button></div>
+    </form>
+  </dialog>
+  <div id="toast" class="toast hidden" role="status"></div>
+</body>
+</html>

@@ -1,0 +1,39 @@
+# Application data and machine-specific configuration
+data/
+.env
+.env.*
+*.local
+*.local.*
+config.json
+config.local.*
+secrets/
+credentials/
+credentials.*
+*.pem
+*.key
+*.pfx
+*.p12
+/docs/merge-plan.md
+/DABI_STAGE_01_REPORT.md
+
+# Backups and working files
+/dabi-*-backup-*/
+backups/
+*.bak
+*.backup
+*.old
+*.log
+logs/
+tmp/
+temp/
+*.tmp
+*.swp
+.DS_Store
+Thumbs.db
+
+# Installed dependencies and generated output
+node_modules/
+.cache/
+coverage/
+dist/
+build/

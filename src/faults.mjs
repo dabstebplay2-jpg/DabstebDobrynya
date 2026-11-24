@@ -1,0 +1,35 @@
+export function safeDiagnostic(value, secrets = []) {
+  let text = String(value || '').slice(0,6000);
+  for (const secret of secrets.filter(Boolean).sort((a,b)=>b.length-a.length)) text = text.replaceAll(secret,'[скрыто]');
+  return text.replace(/\bBearer\s+[^\s,;]+/gi,'Bearer [скрыто]')
+    .replace(/([?&](?:api[_-]?key|key|token|access_token|password)=)[^&#\s]+/gi,'$1[скрыто]')
+    .replace(/((?:x-(?:goog-)?api-key|api[_-]?key|authorization)\s*["']?\s*[:=]\s*["']?)[^\s"',;]+/gi,'$1[скрыто]')
+    .slice(0,1000);
+}
+
+export function faultPacket(error, {adapter, secrets = []} = {}) {
+  const detail = safeDiagnostic(error?.detail||error?.message,secrets);
+  let category = error?.type;
+  if (!category) {
+    if (error?.name==='TimeoutError') category='timeout';
+    else if (adapter==='ollama' && /\b(?:CUDA|CUBLAS|HIPBLAS|GPU|VRAM)\b|out of device memory/i.test(detail)) category='gpu';
+    else if (error?.upstreamStatus) category=adapter==='ollama'?'ollama':'provider';
+    else category='server';
+  }
+  const status = error?.upstreamStatus;
+  const label = adapter==='ollama'?'Ollama':'API-провайдер';
+  const messages = {
+    reasoning:'Провайдер отклонил режим мышления. Измените настройку и отправьте сообщение снова.',
+    network:'Не удалось подключиться к '+label+'.',
+    interrupted:label+' прервал генерацию. Сохранённую часть ответа можно перечитать или повторить запрос.',
+    timeout:'Модель не успела завершить ответ. Повторите запрос или выберите другую модель.',
+    gpu:'Ollama не смогла запустить или продолжить расчёт на GPU. Повторите запрос или выберите другую модель.',
+    ollama:'Ollama не смогла завершить ответ. Вы можете повторить запрос.',
+    provider:status===401 || status===403 ? 'API-провайдер отклонил доступ. Проверьте ключ и разрешения модели.' :
+      status===429 ? 'API-провайдер ограничил частоту запросов. Повторите позже.' : 'API-провайдер не смог завершить ответ.',
+    search:'Поиск временно недоступен.',
+    server:'Dabi не смог обработать запрос.'
+  };
+  const text = error?.status>=400 && error.status<500 ? safeDiagnostic(error.message,secrets) : messages[category]||messages.server;
+  return { type:'error',category,text,...(detail&&detail!==text?{detail}:{}),...(status?{status}:{}) ,...(typeof error?.code==='string'&&/^MODEL_REASONING_[A-Z_]+$/.test(error.code)?{code:error.code}:{}) };
+}
