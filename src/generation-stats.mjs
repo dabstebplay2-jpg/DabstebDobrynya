@@ -1,0 +1,165 @@
+export const statsMode = value => ['hidden','compact','detailed'].includes(value)?value:'compact';
+export const phaseLabels = Object.freeze({
+  prepare:'Подготовка',context:'Контекст',plan:'Планирование',search:'Веб-поиск',read:'Чтение источников',
+  answer:'Вызовы модели для ответа',verify:'Верификация',recovery:'Восстановление Workspace',
+  tool:'Инструменты',consent:'Ожидание разрешения',finalize:'Подготовка ответа к показу'
+});
+const phases = Object.keys(phaseLabels);
+const roles = ['answer','plan','verify','recovery'];
+const statuses = ['running','completed','failed','cancelled','paused'];
+const counts = ['input','output','total','reasoning'];
+const timings = ['loadMs','promptMs','decodeMs','promptEvaluated'];
+const reasons = ['length','steps','context','budget','pricing','timeout','stopped','interrupted','provider',
+  'network','server','internal','storage','reasoning','ollama','gpu','tool','unknown'];
+const issueNames = ['SEARCH_FAILED','TOOL_ERROR','INVALID_TOOL_ARGUMENTS','INVALID_TOOL_JSON','TOOL_NOT_AVAILABLE',
+  'TOOL_EXECUTION_FAILED','TOOL_RETRY_LIMIT','TOOL_OUTCOME_UNKNOWN','DUPLICATE_TOOL_ARGUMENTS',
+  'VERIFICATION_TIMEOUT','VERIFICATION_PARSE_ERROR','VERIFICATION_PROVIDER_ERROR','VERIFICATION_CONTEXT_LIMIT',
+  'VERIFICATION_SOURCE_MISSING','VERIFICATION_INTERNAL_ERROR','VERIFICATION_ABORTED','VERIFICATION_OUTPUT_LIMIT'];
+const number = (value,max=1e12) => typeof value==='number'&&Number.isFinite(value)&&value>=0&&value<=max?value:null;
+const count = value => Number.isSafeInteger(value)&&value>=0?value:null;
+const ms = value => Math.round(Math.max(0,value));
+const label = (value,length) => typeof value==='string'?value.replace(/[\x00-\x1f\x7f]/g,'').slice(0,length):'';
+const id = value => typeof value==='string'&&/^[\w-]{1,80}$/u.test(value)?value:'';
+const pick = (object,keys,parse) => Object.fromEntries(keys.flatMap(key=>{
+  const value=parse(object?.[key]);
+  return value===null?[]:[[key,value]];
+}));
+
+export function unionMs(intervals) {
+  let total=0, end=0;
+  for (const [from,to] of [...intervals].sort((a,b)=>a[0]-b[0])) {
+    total+=Math.max(0,to-Math.max(from,end));
+    end=Math.max(end,to);
+  }
+  return ms(total);
+}
+
+export function providerTimings(packet,adapter) {
+  if (adapter!=='ollama') return {};
+  const result=Object.fromEntries(Object.entries({loadMs:packet.load_duration,promptMs:packet.prompt_eval_duration,
+    decodeMs:packet.eval_duration}).filter(([,value])=>number(value,1e15)!==null)
+    .map(([key,value])=>[key,value/1e6]));
+  const total=count(packet.prompt_eval_count), cached=count(packet.prompt_eval_cached_count);
+  if (total!==null&&cached!==null&&total>=cached) result.promptEvaluated=total-cached;
+  return result;
+}
+
+export function createGenerationStats(start,clock=()=>performance.now()) {
+  const calls=[], intervals=new Map(), active=new Map(), issues={};
+  const tools={calls:0,success:0,errors:0,retries:0};
+  const search={};
+  let firstProviderMs=null;
+  const elapsed=()=>Math.max(0,clock()-start);
+  function span(phase,from,to=elapsed()) {
+    if (!intervals.has(phase)) intervals.set(phase,[]);
+    intervals.get(phase).push([from,to]);
+  }
+  async function measure(phase,work) {
+    const from=elapsed();
+    try { return await work(); }
+    finally { span(phase,from); }
+  }
+  function note(code) {
+    if (issueNames.includes(code)) issues[code]=(issues[code]||0)+1;
+  }
+  function work(event) {
+    const phase={plan:'plan',search_batch:'search',read_pages:'read',verify:'verify',consent:'consent'}[event.kind];
+    if (event.state==='running'||event.state==='waiting') {
+      if (phase&&!active.has(event.id)) active.set(event.id,[phase,elapsed()]);
+      return;
+    }
+    const interval=active.get(event.id);
+    if (interval) {
+      active.delete(event.id);
+      span(...interval);
+    }
+    if (event.kind==='verify') note(event.code);
+  }
+  function tool(record) {
+    tools.calls++;
+    if (['succeeded','replayed'].includes(record.outcome)) tools.success++;
+    else {
+      tools.errors++;
+      note(issueNames.includes(record.code)?record.code:'TOOL_ERROR');
+    }
+    if (record.retry>0) tools.retries++;
+  }
+  async function model(role,retry,run,progress) {
+    const from=elapsed();
+    const call={role,retry:!!retry,offsetMs:ms(from),firstFragmentMs:null,usage:{},timing:{},status:'running'};
+    calls.push(call);
+    progress?.();
+    try {
+      const result=await run({
+        fragment() {
+          if (call.firstFragmentMs!==null) return;
+          const at=elapsed();
+          call.firstFragmentMs=ms(at-from);
+          if (firstProviderMs===null) {
+            firstProviderMs=ms(at);
+            progress?.();
+          }
+        },
+        usage(value) {Object.assign(call.usage,pick(value,counts,count));},
+        timing(value) {Object.assign(call.timing,value);}
+      });
+      call.status='completed';
+      return result;
+    } catch (error) {
+      call.status='failed';
+      throw error;
+    } finally {
+      call.durationMs=ms(elapsed()-from);
+      span(role,from);
+      if (call.usage.total===undefined&&call.usage.input!==undefined&&call.usage.output!==undefined) {
+        call.usage.total=call.usage.input+call.usage.output;
+      }
+      progress?.();
+    }
+  }
+  function snapshot(identity,status='running',reason) {
+    return {version:1,...identity,status,reason,totalMs:ms(elapsed()),firstProviderMs,calls:[...calls],
+      phases:Object.fromEntries([...intervals].map(([key,rows])=>[key,unionMs(rows)])),
+      tools:{...tools},issues:{...issues},search:{...search}};
+  }
+  return {elapsed,span,measure,model,tool,work,note,snapshot,search:counts=>Object.assign(search,counts)};
+}
+
+export function cleanGenerationStats(raw) {
+  if (raw?.version!==1||!statuses.includes(raw.status)) return null;
+  const calls = (Array.isArray(raw.calls)?raw.calls:[]).slice(0,64).filter(call=>roles.includes(call?.role)).map(call=>({
+    role:call.role,retry:call.retry===true,status:['running','completed','cancelled'].includes(call.status)?call.status:'failed',
+    ...pick(call,['offsetMs','durationMs','firstFragmentMs'],number),usage:pick(call.usage,counts,count),
+    timing:pick(call.timing,timings,number)
+  }));
+  return {version:1,status:raw.status,...(reasons.includes(raw.reason)?{reason:raw.reason}:{}),
+    ...pick(raw,['totalMs','clientTotalMs','firstProviderMs','firstVisibleMs'],number),
+    requestId:id(raw.requestId),taskId:id(raw.taskId),modelId:label(raw.modelId,180),
+    modelName:label(raw.modelName,120),provider:label(raw.provider,120),
+    phases:pick(raw.phases,phases,number),calls,tools:pick(raw.tools,['calls','success','errors','retries'],count),
+    issues:pick(raw.issues,issueNames,count),search:pick(raw.search,['searchQueries','found','read','retries'],count)};
+}
+
+export function summarizeGeneration(stats) {
+  const calls=stats?.calls||[];
+  const tokens=Object.fromEntries(counts.map(key=>{
+    const known=calls.filter(call=>count(call.usage[key])!==null);
+    return [key,{value:known.length?known.reduce((sum,call)=>sum+call.usage[key],0):null,
+      partial:known.length>0&&(known.length<calls.length||known.some(call=>call.status!=='completed'))}];
+  }));
+  const rate=(tokenCount,timeKey)=>{
+    const known=calls.filter(call=>count(tokenCount(call))>0&&call.timing[timeKey]>0);
+    const duration=known.reduce((sum,call)=>sum+call.timing[timeKey],0);
+    const tokens=known.reduce((sum,call)=>sum+tokenCount(call),0);
+    return {value:duration?1000*tokens/duration:null,partial:known.length>0&&known.length<calls.length,ms:duration||null};
+  };
+  const load=calls.filter(call=>number(call.timing.loadMs)!==null);
+  return {tokens,generation:rate(call=>call.usage.output,'decodeMs'),prompt:rate(call=>call.timing.promptEvaluated,'promptMs'),
+    loadMs:load.length?load.reduce((sum,call)=>sum+call.timing.loadMs,0):null,
+    loadPartial:load.length>0&&load.length<calls.length,modelRetries:calls.filter(call=>call.retry).length};
+}
+
+export function clockText(milliseconds) {
+  const seconds=Math.floor(Math.max(0,milliseconds)/1000);
+  return [Math.floor(seconds/3600),Math.floor(seconds/60)%60,seconds%60].map(part=>String(part).padStart(2,'0')).join(':');
+}

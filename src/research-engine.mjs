@@ -210,6 +210,7 @@ export function researchCoverage(plan, findings, draft) {
 
 export function createResearchMetrics() {
   const phases = {};
+  const operations = {};
   const tokens={};
   let inputBytes=0, modelCalls=0;
   function model(payload) {
@@ -222,13 +223,14 @@ export function createResearchMetrics() {
     }
   }
   function add(phase,milliseconds) { phases[phase]=(phases[phase]||0)+Math.round(milliseconds); }
+  function operation(phase,milliseconds) { operations[phase]=(operations[phase]||0)+Math.round(milliseconds); }
   async function measure(phase,work) {
     const at=performance.now();
     try { return await work(); }
     finally { add(phase,performance.now()-at); }
   }
   function snapshot(counts) {
-    return {phasesMs:{...phases},modelCalls,modelInputBytes:inputBytes,...tokens,...counts};
+    return {phasesMs:{...phases},operationMs:{...operations},modelCalls,modelInputBytes:inputBytes,...tokens,...counts};
   }
-  return {model,usage,add,measure,snapshot};
+  return {model,usage,add,operation,measure,snapshot};
 }

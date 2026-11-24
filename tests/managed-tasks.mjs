@@ -180,7 +180,13 @@ async function fixture(t) {
     return latch.promise;
   };
   const rounds=model=>histories.get(model)||[];
-  return {ask,post,events,persisted,whenHeld,rounds,mutation:mutation.promise};
+  const apiJson=async(path,body)=>{
+    const response=await fetch(base+path,body===undefined?undefined:{method:'PUT',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(body)});
+    assert.ok(response.ok);
+    return response.json();
+  };
+  return {ask,post,events,persisted,whenHeld,rounds,apiJson,mutation:mutation.promise};
 }
 
 test('managed chat accounts for every model call and always settles its task',{timeout:30000},async t=>{
@@ -195,6 +201,10 @@ test('managed chat accounts for every model call and always settles its task',{t
     const task=terminal(packets);
     assert.ok(task,JSON.stringify(packets));
     assert.deepEqual([task.state,task.reason,task.steps],[state,reason,steps],model);
+    const stats=packets.filter(packet=>packet.type==='metrics').at(-1);
+    assert.equal(stats.status,state,model);
+    assert.equal(stats.calls.length,steps,model);
+    if (state==='completed') assert.ok(Number.isFinite(stats.firstProviderMs));
     const done=packets.findIndex(e=>e.type==='done');
     if (state==='completed') assert.ok(done>packets.findLastIndex(e=>e.type==='task'),model);
     else assert.equal(done,-1,model);
@@ -224,6 +234,7 @@ test('managed chat accounts for every model call and always settles its task',{t
     assert.equal(f.rounds('planner')[0].stream,false);
     const verified=await check('verify',{messages:history},{steps:2});
     assert.ok(verified.packets.some(e=>e.event?.kind==='verify'&&e.event.state==='completed'));
+    assert.deepEqual(verified.packets.filter(e=>e.type==='metrics').at(-1).calls.map(call=>call.role),['answer','verify']);
     assert.equal(f.rounds('verify')[1].stream,false);
     for (const model of ['plain','planner','verify']) {
       assert.ok(f.rounds(model).every(body=>body.max_tokens===256),model);
@@ -232,6 +243,8 @@ test('managed chat accounts for every model call and always settles its task',{t
 
   await t.test('retry, provider failure, empty model output and unresolved tool failure',async()=>{
     const retried=await check('retry',{workspace:{enabled:true}},{steps:2,measured:false});
+    assert.deepEqual(retried.packets.filter(e=>e.type==='metrics').at(-1).calls.map(call=>[call.status,call.retry]),
+      [['failed',false],['completed',true]]);
     assert.equal(retried.task.usage.inputEstimated,true);
     assert.equal(retried.task.usage.output,12);
     await check('provider',{}, {state:'failed',reason:'provider',measured:false});
@@ -309,6 +322,7 @@ test('managed chat accounts for every model call and always settles its task',{t
     const events=await f.events(body);
     assert.deepEqual([terminal(events).state,terminal(events).reason,terminal(events).steps],['cancelled','stopped',1]);
     assert.ok(!events.some(e=>e.type==='done'));
+    assert.equal(events.filter(e=>e.type==='metrics').at(-1).status,'cancelled');
     assert.equal(f.rounds('stop-plan').length,1);
     assert.equal((await f.persisted('stop-plan')).state,'cancelled');
     await followUp('stop-plan');
@@ -330,5 +344,24 @@ test('managed chat accounts for every model call and always settles its task',{t
     assert.equal((await f.persisted('mutation')).mutationStarted,true);
     assert.equal(f.rounds('mutation').length,1);
     await followUp('mutation');
+  });
+
+  await t.test('history and preferences round-trip typed statistics without adding fields to old replies',async()=>{
+    assert.equal((await f.apiJson('/api/config')).generationStatsMode,'compact');
+    for (const modes of ['hidden','detailed','compact']) {
+      await f.apiJson('/api/preferences',{generationStatsMode:modes});
+      assert.equal((await f.apiJson('/api/config')).generationStatsMode,modes);
+    }
+    const stats={version:1,status:'cancelled',reason:'stopped',clientTotalMs:8500,firstVisibleMs:850,
+      calls:[{role:'answer',status:'cancelled',usage:{input:14},payload:'do not store'}],privateData:'do not store'};
+    await f.apiJson('/api/chats',{chats:[{id:'history',messages:[
+      {id:'old',role:'assistant',content:'Old history'},
+      {id:'new',role:'assistant',content:'New reply',generationStats:stats}
+    ]}]});
+    const [oldReply,newReply]=(await f.apiJson('/api/chats')).chats[0].messages;
+    assert.equal(oldReply.generationStats,undefined);
+    assert.equal(newReply.generationStats.clientTotalMs,8500);
+    assert.equal(newReply.generationStats.calls[0].usage.output,undefined);
+    assert.doesNotMatch(JSON.stringify(newReply.generationStats),/do not store/);
   });
 });

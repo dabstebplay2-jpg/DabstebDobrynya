@@ -218,6 +218,10 @@ test('HTTP research runs three overlapping queries, preserves the question and r
   assert.ok(events.some(event=>event.type==='work_event'&&event.event.kind==='plan'&&event.event.state==='completed'));
   assert.ok(events.some(event=>event.type==='work_event'&&event.event.kind==='search_batch'&&event.event.state==='running'&&event.event.count===3));
   assert.ok(events.some(event=>event.type==='research_metrics'&&event.searchQueries===3&&event.read===0));
+  const metrics=events.filter(event=>event.type==='metrics').at(-1);
+  assert.equal(metrics.status,'completed');
+  assert.equal(metrics.search.searchQueries,3);
+  assert.ok(metrics.phases.search>0&&metrics.phases.search<metrics.totalMs);
   assert.ok(events.some(event=>event.type==='validated_output'&&event.text.includes('Требует проверки')));
   assert.ok(modelBodies.some(body=>body.messages.some(message=>message.role==='assistant'&&message.content.startsWith('Результаты поиска'))));
   for (const body of modelBodies) {

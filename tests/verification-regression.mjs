@@ -245,6 +245,11 @@ if (!baseline) {
       const response=await packets(await f.ask(short,{scenario}));
       assert.deepEqual(reviewEvents(response).map(row=>row.state),['waiting','running','error']);
       assert.equal(reviewEvents(response).at(-1).code,'VERIFICATION_PARSE_ERROR');
+      const metrics=response.filter(row=>row.type==='metrics').at(-1);
+      assert.equal(metrics.issues.VERIFICATION_PARSE_ERROR,1);
+      assert.ok(metrics.phases.verify>0);
+      const firstFragment=response.findIndex(row=>row.type==='metrics'&&Number.isFinite(row.firstProviderMs));
+      assert.ok(firstFragment>=0&&firstFragment<response.findIndex(row=>row.type==='validated_output'));
       assert.match(response.find(p=>p.type==='validated_output').text,/18 событий/);
       assert.ok(!response.some(p=>p.type==='verified_claims'));
       assert.equal(f.rounds().filter(isReview).length,1);

@@ -1,5 +1,6 @@
 import {estimateTokens,fitContext,overflowError,providerUsage,resolveLimits,taskError} from './src/context-manager.mjs';
 import {taskStore,taskReasons} from './src/task-manager.mjs';
+import {cleanGenerationStats,createGenerationStats,providerTimings,statsMode} from './src/generation-stats.mjs';
 import http from 'node:http';
 import { readFile, mkdir, writeFile, rename, chmod, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -58,6 +59,13 @@ const asUrl = s => {
 const safeMode = value => ['auto', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'on'].includes(value) ? value : 'auto';
 const safeSearchMode = value => ['auto','on','off'].includes(value) ? value : 'auto';
 const safeText = (v, max) => String(v || '').slice(0, max);
+function historyGeneration(value) {
+  const stats=cleanGenerationStats(value);
+  if (!stats) return undefined;
+  const secrets=config.providers.map(provider=>provider.apiKey).filter(Boolean);
+  for (const key of ['requestId','taskId','modelId','modelName','provider']) stats[key]=safeDiagnostic(stats[key],secrets);
+  return stats;
+}
 const httpJson = (res, status, data) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }); res.end(JSON.stringify(data)); };
 const fail = (res, status, message) => httpJson(res, status, { error: String(message) });
 function friendlyError(text, status) {
@@ -145,6 +153,7 @@ const exportProjectUrl = project => '/api/workspace/export?'+new URLSearchParams
 const previewSummary = project => ({...projectSummary(project),previewUrl:preview.url(project)});
 const visibleConfig = () => ({
   ollamaUrl: config.ollamaUrl, search: config.search, systemPrompt: config.systemPrompt, answerDepth: config.answerDepth || 'balanced',
+  generationStatsMode:statsMode(config.generationStatsMode),
   modelSettings: config.modelSettings,
   providers: config.providers.map(p => ({ id: p.id, name: p.name, baseUrl: p.baseUrl, models: p.models || [],
     adapter:adapterFor(p),catalog:p.catalog || [], catalogUpdatedAt:p.catalogUpdatedAt || null,
@@ -219,7 +228,7 @@ async function streamLines(body, callback, keepEmpty = false) {
   }
   buffer += decoder.decode(); if (buffer.trim()) callback(buffer.trim());
 }
-async function modelRound({payload, target, kind, provider, signal, onContent, onThought, onUsage}) {
+async function modelRound({payload, target, kind, provider, signal, onContent, onThought, onUsage, telemetry}) {
   const {adapter,url,headers,body} = prepareModelRequest(payload, provider, target, kind);
   let response;
   try {
@@ -229,7 +238,16 @@ async function modelRound({payload, target, kind, provider, signal, onContent, o
     throw Object.assign(new Error('Не удалось подключиться к серверу модели.'), {type:'network',detail:error.cause?.message||error.message});
   }
   if (!response.ok) {
-    const message = friendlyError(await response.text(), response.status);
+    const raw=await response.text();
+    if (telemetry) {
+      try {
+        const packet=JSON.parse(raw);
+        const usage=providerUsage(packet,adapter);
+        onUsage?.(usage);
+        telemetry.usage({...usage,total:packet.usage?.total_tokens??packet.usageMetadata?.totalTokenCount});
+      } catch {}
+    }
+    const message = friendlyError(raw, response.status);
     if ([400,422].includes(response.status) && !toolCallingUnsupported(message,response.status) && /reasoning[_ .]|thinking|think\b|budget_tokens|effort/i.test(message) &&
         ['think','reasoning','reasoning_effort','thinking','enable_thinking','thinkingConfig','output_config'].some(key=>Object.hasOwn(payload,key))) {
       throw Object.assign(new Error('Провайдер отклонил параметр мышления. Выберите другой режим в настройках модели.'),
@@ -245,16 +263,23 @@ async function modelRound({payload, target, kind, provider, signal, onContent, o
   const reasoning = toolMarkupFilter(text=>{thought+=text;onThought?.(text);});
   const usage={};
   const handle = packet => {
+    for (const [key,value] of Object.entries(providerUsage(packet,adapter))) {
+      if (value!==undefined) usage[key]=value;
+    }
+    onUsage?.(usage);
+    telemetry?.usage({...usage,total:packet.usage?.total_tokens??packet.usageMetadata?.totalTokenCount});
+    if (telemetry && adapter==='ollama') telemetry.timing(providerTimings(packet,adapter));
     if (packet.error) {
       const message = safeText(packet.error?.message || packet.error,600);
       throw Object.assign(new Error(message), {upstreamStatus:200,
         unsupportedTools:!!payload.tools&&!content&&!thought&&toolCallingUnsupported(message,400)});
     }
     const part = native ? native.consume(packet) : extractChatPacket(packet);
-    for (const [key,value] of Object.entries(providerUsage(packet,adapter))) {
-      if (value!==undefined) usage[key]=value;
-    }
-    onUsage?.(usage);
+    if (telemetry && (part.content?.trim()||part.thought?.trim()||
+        (Array.isArray(part.calls)&&part.calls.some(call=>call?.function?.name||call?.function?.arguments))||
+        packet.content_block?.type==='tool_use'||
+        (Array.isArray(packet.candidates?.[0]?.content?.parts)&&packet.candidates[0].content.parts.some(block=>block?.functionCall))||
+        (Array.isArray(packet.content)&&packet.content.some(block=>block?.type==='tool_use')))) telemetry.fragment();
     if (part.content) visible.push(part.content);
     if (part.thought) reasoning.push(part.thought);
     finishReason=part.finishReason||finishReason;
@@ -329,15 +354,16 @@ async function fallbackPlan({model,messages,previousSources,target,kind,provider
     messages:[{role:'system',content:instruction},...messages.slice(1,-1).slice(-11),...metadata,messages.at(-1)]};
   if (kind==='ollama') {candidate.format='json';candidate.options={num_predict:640,temperature:0};}
   else candidate.outputTokens=900;
-  const reply=await runModel({payload:candidate,target,kind,provider,signal});
+  const reply=await runModel({payload:candidate,target,kind,provider,signal,role:'plan'});
   const obj=extractPlannerJson(reply.content);
   if(!obj || typeof obj.search!=='boolean')throw Error('Модель не вернула корректное решение о поиске.');
   return obj;
 }
 
 async function chatStream(req, res) {
+  const started=performance.now();
   let input=await requestJson(req);
-  const started=Date.now(), chatId=validWorkspaceId(input.chatId)?input.chatId:'';
+  const chatId=validWorkspaceId(input.chatId)?input.chatId:'';
   const chat=chats.find(item=>item.id===chatId);
   if (chatId&&tasks.running(chatId)) throw err('В этом диалоге уже выполняется задача.',409);
   const previousTask=chatId?tasks.get(chatId):null;
@@ -443,6 +469,10 @@ async function chatStream(req, res) {
       workspace:input.workspace,searchMode:selectedMode,limits},controller,resume);
   }
   const task=runner?.task, requestSignal=deadline?AbortSignal.any([controller.signal,deadline]):controller.signal;
+  const generation=createGenerationStats(started);
+  const statsIdentity={requestId:randomUUID(),taskId:task?.id,modelId:redact(input.model),
+    modelName:redact(selected.name||input.model),provider:kind==='ollama'?'Ollama':redact(provider?.name||adapterFor(provider))};
+  const sendStats=(status,reason)=>emit(res,{type:'metrics',...generation.snapshot(statsIdentity,status,reason)});
   function taskPacket() {
     if (!task) return;
     const {id,replyId,state,stage,reason,steps,fromStep,context,usage,lastUsage,limits,cost,projectId}=task;
@@ -477,12 +507,16 @@ async function chatStream(req, res) {
       taskPacket();
     }
     if (failure && !res.headersSent) throw failure;
+    const fault=failure&&!controller.signal.aborted? (folderSignal?.aborted ?
+      {type:'error',category:'server',text:folderSignal.reason.message} :
+      failure.taskReason ? {type:'error',category:'task',reason:failure.taskReason,text:failure.message} :
+      faultPacket(deadline?.aborted?deadline.reason:failure,{adapter:kind==='ollama'?'ollama':adapterFor(provider),secrets})) : null;
+    const status=task?.state||(controller.signal.aborted?'cancelled':failure||outcome==='tool'?'failed':outcome==='length'?'paused':'completed');
+    sendStats(status,task?.reason||fault?.category||(controller.signal.aborted?'interrupted':outcome||undefined));
     if (failure && !controller.signal.aborted) {
-      emit(res,folderSignal?.aborted ? {type:'error',category:'server',text:folderSignal.reason.message} :
-        failure.taskReason ? {type:'error',category:'task',reason:failure.taskReason,text:failure.message} :
-        faultPacket(deadline?.aborted?deadline.reason:failure,{adapter:kind==='ollama'?'ollama':adapterFor(provider),secrets}));
+      emit(res,fault);
     } else if (!failure && (!task||task.state==='completed')) {
-      emit(res,{type:'done',reason:outcome||undefined});
+      emit(res,{type:'done',reason:outcome==='length'?outcome:undefined});
     }
   } finally {
     releaseOrdinary?.();
@@ -492,7 +526,8 @@ async function chatStream(req, res) {
   async function executeTurn() {
   res.writeHead(200,{'Content-Type':'application/x-ndjson; charset=utf-8','Cache-Control':'no-cache, no-transform','X-Accel-Buffering':'no',Connection:'keep-alive'});
   taskPacket();
-  journal=workJournal(event=>emit(res,{type:'work_event',event}),redact,requestSignal);
+  sendStats();
+  journal=workJournal(event=>{generation.work(event);emit(res,{type:'work_event',event});},redact,requestSignal);
   const casualTurn=isCasualVerificationTurn(latestRequest);
   const intent=searchIntent(casualTurn?'':latestRequest);
   if (casualTurn) intent.greeting=true;
@@ -551,15 +586,11 @@ async function chatStream(req, res) {
   const planningStarted=performance.now();
   const researchPlan=makeResearchPlan(latestRequest,intent,queryLimit(searchSettings.maxQueries),{privateTurn});
   researchMetrics.add('planning',performance.now()-planningStarted);
+  generation.span('plan',planningStarted-started);
   const budget=researchPlan.budget;
   const researchQueries=researchPlan.queries;
   const researchActive=researchPlan.planned&&budget>0;
-  const researchModelRound=async options=>{
-    researchMetrics.model(options.payload);
-    const answer=await researchMetrics.measure('model',()=>runModel(options));
-    researchMetrics.usage(answer.usage);
-    return answer;
-  };
+  const researchModelRound=options=>runModel(options);
   const localWorkspaceTask = !!workspaceGoal && selectedMode!=='on' &&
     !/(?:найди|поищи|веб-поиск|в интернете|источник|search|look up)/iu.test(latestRequest);
   const available = extensions.enabled('web_search') && searchSettings.enabled && selectedMode !== 'off' && budget > 0 && !localWorkspaceTask &&
@@ -573,7 +604,7 @@ async function chatStream(req, res) {
       excerpt: source.quote && !excerpt.includes(source.quote) ? source.quote + '\n' + excerpt : excerpt };
   });
   const evidence = new Map(contextSources.map(source => [source.reference, source]));
-  let queriesUsed = 0, count = 0, firstTokenMs = null, completionReason = '';
+  let queriesUsed = 0, count = 0, completionReason = '';
   const reading = createReadingBudget(task?{onDrain:drain=>pendingReads.push(drain)}:undefined);
   const recentResearch=contextSources.length>0&&wantsSavedVerification(latestRequest);
   const sourceGuide = 'Сначала дай полезный ответ по самым релевантным прочитанным страницам. Отделяй спорные сведения, пробелы и общие знания. При расхождениях объясни позиции источников. Отделяй исторические условия и планы от актуального статуса. Отсутствие даты окончания не означает бессрочность. Описывай, что сообщает источник, и оставь отметки о подтверждении приложению. Для ссылки используй [Sab12cd34] рядом с утверждением. Для дословной цитаты используй только [Sab12cd34: точный отрывок из excerpt].';
@@ -586,7 +617,6 @@ async function chatStream(req, res) {
   const safeExternalQueries = queries=>privateTurn ? queries.filter(query=>researchPlan.promoted(query)||publicFolderQueries([query],latestRequest).length) : queries;
   let planAttempted = false, earlyReviews = 0;
   const onContent = text => {
-    firstTokenMs ??= Date.now() - started;
     count += text.length;
     if (task) {task.partial=(task.partial+text).slice(0,140000);runner.schedule();}
     emit(res, { type: 'delta', text });
@@ -642,10 +672,19 @@ async function chatStream(req, res) {
     payload.thinkingConfig = { ...payload.thinkingConfig,includeThoughts:effectiveMode!=='none' };
   }
   applyModelSettings(payload,customSettings,connection,selected);
+  generation.span('prepare',0);
 
   const stopError=error=>requestSignal.aborted||folderSignal?.aborted||!!error?.taskReason;
+  const trackedModel=options=>{
+    researchMetrics.model(options.payload);
+    return generation.model(options.role||'answer',options.retry,
+      telemetry=>researchMetrics.measure('model',()=>modelRound({...options,telemetry})),()=>sendStats()).then(answer=>{
+      researchMetrics.usage(answer.usage);
+      return answer;
+    });
+  };
   async function runModel(options) {
-    if (!task) return modelRound(options);
+    if (!task) return trackedModel(options);
     const signal=options.signal?AbortSignal.any([options.signal,requestSignal]):requestSignal;
     signal.throwIfAborted();
     const candidate={...options.payload};
@@ -664,7 +703,9 @@ async function chatStream(req, res) {
       delete caps.sampling;
       Object.assign(candidate,caps);
     }
+    const contextStart=generation.elapsed();
     const fitted=fitContext(candidate.messages,candidate.tools,{...task.limits,output:outputLimit},task.contextScale||1);
+    generation.span('context',contextStart);
     candidate.messages=fitted.messages;
     runner.beforeStep({window:task.limits.window,input:fitted.estimate,inputEstimated:true,
       outputLimit:task.limits.outputEnforced?outputLimit:null,reserve:fitted.toolReserve,omitted:fitted.omitted});
@@ -678,7 +719,7 @@ async function chatStream(req, res) {
     taskPacket();
     let measured={}, generated=0, reply;
     try {
-      reply=await modelRound({...options,payload:candidate,
+      reply=await trackedModel({...options,payload:candidate,
         signal,
         onContent:value=>{generated+=estimateTokens(value);options.onContent?.(value);},
         onThought:value=>{generated+=estimateTokens(value);options.onThought?.(value);},
@@ -717,9 +758,10 @@ async function chatStream(req, res) {
   function researchMaterials(sources) {
     const ordered = [...sources].sort((a,b) => Number(!!b.excerpt)-Number(!!a.excerpt) || Number(byUrl.has(b.url))-Number(byUrl.has(a.url)) ||
       sourceWeight(b, sourcePolicy())-sourceWeight(a, sourcePolicy()));
-    const started=performance.now();
+    const contextStart=generation.elapsed(), started=performance.now();
     const material=compactResearchSources(ordered,evidenceForModel,{local:kind==='ollama',planned:researchActive});
     researchMetrics.add('context',performance.now()-started);
+    generation.span('context',contextStart);
     return material;
   }
   async function readPages(candidates, requested, breadth) {
@@ -728,14 +770,16 @@ async function chatStream(req, res) {
     emit(res, {type:'status',stage:'read',text:'Изучаю источники'});
     const pending = candidates.filter(source=>source.readStatus==='snippet');
     const results = await journal.run('read_pages',()=>researchMetrics.measure('read',()=>reading.read(candidates.map(source => ({ ...source, query: candidateQueries.get(source.url) })),
-      { signal:requestSignal, policy:sourcePolicy(), requested, breadth, onTiming:researchMetrics.add })),{items:pending.slice(0,12).map(source=>source.title||source.domain||'Страница')});
+      { signal:requestSignal, policy:sourcePolicy(), requested, breadth, onTiming:researchMetrics.operation })),{items:pending.slice(0,12).map(source=>source.title||source.domain||'Страница')});
     for (const {query, ...record} of results) {
       const source = byUrl.get(record.url);
       Object.assign(source, record);
       if (source.excerpt || !evidence.has(source.reference)) evidence.set(source.reference, source);
     }
     emitSources();
-    emit(res, {type:'pages_read',count:allSources.filter(source => source.readStatus==='read').length});
+    const read=allSources.filter(source=>source.readStatus==='read').length;
+    generation.search({read});
+    emit(res, {type:'pages_read',count:read});
     return results;
   }
 
@@ -756,26 +800,28 @@ async function chatStream(req, res) {
     emit(res, {type:'search_decision',mode:selectedMode,enabled:true,reason:requested.purpose});
     emit(res, {type:'status',stage:'search',text:'Ищу информацию'});
     queriesUsed += requested.queries.length;
+    generation.search({searchQueries:queriesUsed});
     emit(res, {type:'search_budget',limit:budget,remaining:budget-queriesUsed,available:true,used:queriesUsed});
     const records = [];
     for (let i = 0; i < requested.queries.length; i += 3) {
       const batch = requested.queries.slice(i, i + 3);
-      const rows = await journal.run('search_batch',async ()=>{
+      const rows = await journal.run('search_batch',()=>researchMetrics.measure('search',async ()=>{
         const results = await Promise.all(batch.map(async query => {
         emit(res, {type:'search_query',query});
         try {
-          const items = await researchMetrics.measure('search',()=>performSearch(searchSettings,query,AbortSignal.any([requestSignal,AbortSignal.timeout(11000)]),sourcePolicy()));
+          const items = await performSearch(searchSettings,query,AbortSignal.any([requestSignal,AbortSignal.timeout(11000)]),sourcePolicy());
           return { query, items };
         } catch (error) {
           if (requestSignal.aborted) return {query,items:[]};
           const message = redact(error.message).slice(0,300);
+          generation.note('SEARCH_FAILED');
           emit(res, {type:'search_error',category:'search',text:query + ': ' + message});
           return { query, error: message, items: [] };
         }
         }));
         requestSignal.throwIfAborted();
         return {results,...(results.every(result=>result.error)?{error:{message:'Поисковый сервис не вернул результаты запросов.'}}:{})};
-      },{items:batch,count:batch.length});
+      }),{items:batch,count:batch.length});
       records.push(...rows.results);
     }
     const localSources = new Set(), fresh = [];
@@ -797,6 +843,7 @@ async function chatStream(req, res) {
       }
     }
     for (const source of allSources) source.preferred = requestedSource(source.url,sourcePolicy());
+    generation.search({found:allSources.length,read:allSources.filter(source=>source.readStatus==='read').length});
     emitSources();
     emit(res, {type:'search_complete',count:allSources.length,queries:queriesUsed});
     await readPages(fresh,false,researchActive?Math.max(researchPlan.depth,requested.queries.length):requested.queries.length);
@@ -841,7 +888,7 @@ async function chatStream(req, res) {
         return payload;
       },
       async review(payload,signal) {
-        try {return await researchModelRound({payload,target,kind,provider,signal});}
+        try {return await researchModelRound({payload,target,kind,provider,signal,role:'verify'});}
         catch(error) {
           if (stopError(error)) throw error;
           if(overflowError(error)) throw Object.assign(new Error('Провайдер отклонил размер контекста.'),{code:'VERIFICATION_CONTEXT_LIMIT'});
@@ -870,6 +917,7 @@ async function chatStream(req, res) {
 
   const linkedSources = new Set();
   function publishOutput(draft, references = []) {
+    const from=generation.elapsed();
     const validated = validateCitations(draft, evidence);
     const extra = [];
     for (const reference of [...references,...validated.cited.keys()]) linkedSources.add(reference);
@@ -882,10 +930,10 @@ async function chatStream(req, res) {
       else extra.push({...source,number:allSources.length+extra.length+1,fromContext:true,...citation});
     }
     if (linkedSources.size) emitSources(extra);
-    if (validated.text) firstTokenMs ??= Date.now() - started;
     if (task) task.partial=validated.text.slice(0,140000);
     emit(res,{type:'validated_output',text:validated.text});
     count = validated.text.length;
+    generation.span('finalize',from);
   }
 
   async function executeImageSearch(args) {
@@ -897,6 +945,7 @@ async function chatStream(req, res) {
     if(!reservation.queries.length) throw toolProblem('SEARCH_LIMIT','query','unused query within the limit','duplicate or exhausted',
       'Лимит исчерпан или поисковый запрос уже выполнялся.',false);
     queriesUsed++;
+    generation.search({searchQueries:queriesUsed});
     emit(res,{type:'search_decision',mode:selectedMode,enabled:true,reason:'Модель вызвала поиск изображения'});
     emit(res,{type:'search_budget',limit:budget,remaining:budget-queriesUsed,available:true,used:queriesUsed});
     emit(res,{type:'search_query',query:'Изображение: '+query,fromContext:false});
@@ -908,6 +957,7 @@ async function chatStream(req, res) {
       return item?{found:true,description:item.alt,source:item.sourceUrl}:{found:false,message:'Подходящее изображение не найдено.'};
     } catch(e){
       if(requestSignal.aborted)throw e;
+      generation.note('SEARCH_FAILED');
       emit(res,{type:'search_error',category:'search',text:redact(e.message).slice(0,250)});
       emit(res,{type:'search_complete',count:allSources.length,queries:queriesUsed});
       throw toolProblem('SEARCH_FAILED','query','available image search','search failed','Поиск изображения не завершился.',false);
@@ -946,7 +996,7 @@ async function chatStream(req, res) {
       const result = await executeSearch({queries:researchQueries,purpose:'Проверить исходную тему запроса'});
       if (result.queries?.length && !allSources.length && queriesUsed<budget && latestRequest.length<=350) {
         const retry = await executeSearch({queries:[latestRequest],purpose:'Поиск по полной исходной формулировке'});
-        if (retry.queries?.length) result.retry = retry;
+        if (retry.queries?.length) {result.retry = retry;generation.search({retries:1});}
       }
       addEvidenceMessage('Результаты поиска по исходному запросу:', result);
     } else if (selectedMode==='on') {
@@ -957,6 +1007,7 @@ async function chatStream(req, res) {
       }
       planAttempted = true;
       if (latestRequest.trim().length>350 || !latestRequest.trim()) {
+        generation.note('SEARCH_FAILED');
         emit(res,{type:'search_error',category:'search',text:'Не удалось выделить краткую поисковую формулировку.'});
         return;
       }
@@ -1116,7 +1167,7 @@ async function chatStream(req, res) {
     const available=entry.available;
     return {...entry,available:()=>extensions.enabled(entry.name)&&available()};
   }),permissions,{chatId:chatId||null,provider:adapterFor(connection),model:redact(input.model),signal:requestSignal,
-    log:record=>{extensions.record(record);console.log(JSON.stringify(customNames.has(record.tool)?{event:record.event,tool:record.tool,callId:record.callId,code:record.code,durationMs:record.durationMs,outcome:record.outcome}:record));},
+    log:record=>{generation.tool(record);extensions.record(record);console.log(JSON.stringify(customNames.has(record.tool)?{event:record.event,tool:record.tool,callId:record.callId,code:record.code,durationMs:record.durationMs,outcome:record.outcome}:record));},
     observe({id,tool,phase,args,result}) {
       const path = /^(?:folder|workspace)_/u.test(tool) && typeof args?.path==='string' && args.path &&
         !/^[./\\]|(?:^|\/)\.\.(?:\/|$)|[:\\\x00-\x1f]/u.test(args.path) ? args.path : '';
@@ -1154,7 +1205,8 @@ async function chatStream(req, res) {
       await runner.save();
       requestSignal.throwIfAborted();
     }
-    const exchange=await registry.invoke(call,offered,{projectId:activeProject?.id});
+    const exchange=await generation.measure('tool',()=>registry.invoke(call,offered,{projectId:activeProject?.id}));
+    sendStats();
     requestSignal.throwIfAborted();
     if (task && exchange.call.ledgerKey &&
         ['TOOL_EXECUTION_FAILED','TOOL_OUTCOME_UNKNOWN'].includes(exchange.result.error?.code)) {
@@ -1190,7 +1242,7 @@ async function chatStream(req, res) {
         delete request.outputTokens;
       } else if (adapterFor(connection)==='gemini') request.format=tool.function.parameters;
       const signal=AbortSignal.any([requestSignal,AbortSignal.timeout(35000)]);
-      const answer=await researchModelRound({payload:request,target,kind,provider,signal});
+      const answer=await researchModelRound({payload:request,target,kind,provider,signal,role:'recovery',retry:!!previousError});
       const args=strictPlannerJson(answer.content);
       const wrapped=objectArguments(args)&&Object.keys(args).length===1&&Object.hasOwn(args,'arguments');
       const rawArguments=wrapped?args.arguments:objectArguments(args)?args:answer.content;
@@ -1225,6 +1277,7 @@ async function chatStream(req, res) {
 
   {
     let useFallback = selected?.capabilities.tools === false, recoveredFinal = false, nativeSearch = false, reasoningTokens = 0;
+    let retryModel=false;
     let workspaceRecoveryAttempted = false, sawToolCalls = false;
     let folderRetried = false, folderResults = 0, folderFailures = 0, folderFailure;
     const folderFailureText = () => folderFailure ?
@@ -1272,7 +1325,8 @@ async function chatStream(req, res) {
         AbortSignal.timeout((provider?.timeoutSeconds || 300)*1000)]);
       let answer;
       const buffered = searchReports.length > 0 || publishedSections.length > 0;
-      try{answer=await journal.run('answer',()=>researchModelRound({payload:request,target,kind,provider,signal,
+      const retry=retryModel;retryModel=false;
+      try{answer=await journal.run('answer',()=>researchModelRound({payload:request,target,kind,provider,signal,retry,
         onContent:folder||buffered||contextSources.length||workspaceGoal?undefined:onContent,onThought:folder?undefined:onThought}));}
       catch(e){
         if (stopError(e)) throw e;
@@ -1280,6 +1334,7 @@ async function chatStream(req, res) {
           if(customTools.length)emit(res,{type:'warning',text:'Провайдер отклонил поддержку вызовов инструментов для этой модели.'});
           if (folder) throw err('Модель отклонила вызов инструментов. Выберите другую модель для изучения папки.');
           useFallback=true;
+          retryModel=true;
           try{
             if (available) await planSearch(remaining);
           }catch(error){
@@ -1338,7 +1393,6 @@ async function chatStream(req, res) {
             if (await planSearch(remaining)) {
               useFallback = true;
               if (count && !publishedSections.length) resetOutput();
-              firstTokenMs = null;
               count = 0;
               continue;
             }
@@ -1350,8 +1404,8 @@ async function chatStream(req, res) {
         if(!explicitPrimary && !answer.content.trim() && answer.thought && kind==='ollama' && !recoveredFinal &&
            (capability.off || legacy?.modes.includes('none')) && !customSettings.maxOutput){
           recoveredFinal = true;
+          retryModel=true;
           if (answer.content) resetOutput();
-          firstTokenMs = null;
           count = 0;
           emit(res,{type:'warning',text:'Модель вернула только рассуждения. Повторяем генерацию итогового текста.'});
           continue;
@@ -1361,8 +1415,8 @@ async function chatStream(req, res) {
           if (!explicitPrimary && nativeSearch && kind==='ollama' && effectiveMode==='auto' && !recoveredFinal &&
               (capability.off || legacy?.modes.includes('none')) && !customSettings.maxOutput && answer.thought.length > answer.content.length) {
             recoveredFinal = true;
+            retryModel=true;
             resetOutput();
-            firstTokenMs = null;
             count = 0;
             continue;
           }
@@ -1409,11 +1463,11 @@ async function chatStream(req, res) {
       }
       if (answer.content && !folder && !buffered && !recentResearch && !workspaceGoal) {
         resetOutput();
-        firstTokenMs = null;
         count = 0;
       }
       if(!explicitPrimary && !folder && !hasTools && nativeSearch && kind === 'ollama' && !recoveredFinal) {
         recoveredFinal = true;
+        retryModel=true;
         continue;
       }
       if (answer.calls.length>32) throw Error('Модель передала слишком много вызовов инструментов за один шаг.');
@@ -1458,15 +1512,14 @@ async function chatStream(req, res) {
       'Операция в Workspace выполнена. Результат доступен в правой панели.':workspaceMessage());
     else if (!count&&sawToolCalls&&!completionReason) {
       publishOutput(webRetries>=2&&searchReports.length?'Модель повторила недоступный поиск. Итоговый ответ не получен. Найденные материалы доступны в журнале.':'Модель не завершила работу с инструментами в пределах доступных попыток.');
-      if (task) completionReason='tool';
+      completionReason='tool';
     }
-    if (task && !completionReason && ((workspaceGoal&&!workspaceDone()) ||
+    if (!completionReason && ((workspaceGoal&&!workspaceDone()) ||
         (folder&&(folderFailure||(folderNeedsEvidence&&!folderResults))))) completionReason='tool';
     if (available && (queriesUsed||researchActive)) emit(res,{type:'research_metrics',...researchMetrics.snapshot({
       searchQueries:queriesUsed,found:allSources.length,read:allSources.filter(source=>source.readStatus==='read').length
     })});
     journal.close('cancelled');
-    emit(res,{type:'metrics',totalMs:Date.now()-started,firstTokenMs,outputCharacters:count,searchQueries:queriesUsed});
     return completionReason;
   }
   }
@@ -1509,6 +1562,7 @@ async function route(req, res) {
     '/src/response-format.mjs':['src/response-format.mjs','text/javascript'],
     '/src/work-events.mjs':['src/work-events.mjs','text/javascript'],
     '/src/chat-presentation.mjs':['src/chat-presentation.mjs','text/javascript'],
+    '/src/generation-stats.mjs':['src/generation-stats.mjs','text/javascript'],
     '/interface.css':['interface.css','text/css'],
     '/src/extensions-ui.mjs':['src/extensions-ui.mjs','text/javascript'],
     '/extensions.css':['extensions.css','text/css'],
@@ -1591,6 +1645,7 @@ async function route(req, res) {
     }
     if (input.systemPrompt !== undefined) config.systemPrompt = safeText(input.systemPrompt, 5000);
     if (input.answerDepth !== undefined && ['brief','balanced','detailed'].includes(input.answerDepth)) config.answerDepth=input.answerDepth;
+    if (input.generationStatsMode !== undefined) config.generationStatsMode=statsMode(input.generationStatsMode);
     await saveConfig(); return httpJson(res, 200, visibleConfig());
   }
   if (req.method === 'PUT' && path === '/api/ollama') {
@@ -1721,6 +1776,7 @@ async function route(req, res) {
         citationFormat: m.citationFormat === 1 ? 1 : undefined,
         media: (Array.isArray(m.media)?m.media:[]).filter(x=>x?.kind==='image'&&typeof x.url==='string'&&typeof x.sourceUrl==='string').slice(0,6).map(x=>({id:safeText(x.id,100),kind:'image',url:safeText(x.url,1100),sourceUrl:safeText(x.sourceUrl,1100),alt:safeText(x.alt,180),label:safeText(x.label,100)})),
         metrics: m.metrics&&typeof m.metrics==='object'?{totalMs:Math.max(0,Math.min(600000,Number(m.metrics.totalMs)||0)),firstTokenMs:m.metrics.firstTokenMs==null?null:Math.max(0,Math.min(600000,Number(m.metrics.firstTokenMs)||0)),outputCharacters:Math.max(0,Number(m.metrics.outputCharacters)||0)}:null,
+        generationStats: m.role==='assistant'?historyGeneration(m.generationStats):undefined,
         model: safeText(m.model, 180), error: safeText(m.error, 450), warning: safeText(m.warning, 500), time: m.time,
         completion:['stopped','limit'].includes(m.completion)?m.completion:undefined,
         project:validWorkspaceId(m.project?.id)&&projects.some(project=>project.id===m.project.id&&project.chatId===c.id)?

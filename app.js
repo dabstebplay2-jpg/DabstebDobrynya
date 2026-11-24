@@ -2,6 +2,7 @@ import {cleanReasoningChoice,currentReasoning,validReasoningChoice} from './src/
 import {renderReasoningChoices,reasoningLabel,capabilityEditor} from './src/model-control-ui.mjs';
 import {createExtensionsUI,extensionApproval} from './src/extensions-ui.mjs';
 import {keepWorkEvent,settleWork,workView,resizePanel} from './src/chat-presentation.mjs';
+import {cleanGenerationStats,clockText,phaseLabels,statsMode,summarizeGeneration} from './src/generation-stats.mjs';
 import { decodeResponseBlock } from './src/response-format.mjs';
 import { workspaceUI } from './src/workspace-ui.mjs';
 import { localFolderUI } from './src/local-folder-ui.mjs';
@@ -39,6 +40,8 @@ import { localFolderUI } from './src/local-folder-ui.mjs';
   const sizeFormat = size => size < 1024 ? size + ' Б' : size < 1048576 ? Math.round(size / 1024) + ' КБ' : (size/1048576).toFixed(1) + ' МБ';
   const selectionKey = 'aether-selected-model';
   const openDetails = new Set();
+  const statsExpanded = new Map(), responseClocks = new WeakMap();
+  const generationMode = () => statsMode(state.config?.generationStatsMode);
   const displayMode = mode=>mode==='off'?'off':'auto';
   const effortLabels = { auto:'Авто', none:'Выключено', minimal:'Минимальное', low:'Низкое', medium:'Среднее', high:'Высокое', xhigh:'Очень высокое', max:'Максимальное', on:'Включено' };
   const state = { config: null, chats: [], selected: null, models: [], modelInfo:null, catalogStatus:new Map(),
@@ -863,6 +866,10 @@ function renderCurrentSettings() {
           <summary><span></span>${icon('chevron-down')}</summary><div data-source-groups></div>
         </details>
         <div class="message-project" data-project-link hidden></div>
+        <details class="generation-stats" data-keep="stats" ${(statsExpanded.get(m.id)??(generationMode()==='detailed'))?'open':''} hidden>
+          <summary><span>Статистика генерации</span><span data-stats-status></span><time data-stats-clock></time>${icon('chevron-down')}</summary>
+          <div data-stats-body></div>
+        </details>
         <p class="answer-note" role="status" hidden></p><div class="error-text" role="alert" hidden></div><details class="error-detail" hidden><summary>Технические подробности</summary><pre></pre></details>${!live ? messageActions(m, index) : ''}</article>`;
     }).join('');
     [...root.children].forEach((article, index) => {
@@ -881,6 +888,71 @@ function renderCurrentSettings() {
     const title=esc(item.alt||'Изображение'), domain=esc(new URL(source).hostname.replace(/^www\./u,''));
     return '<figure class="response-image"><button type="button" class="media-open" data-media-src="'+esc(url)+'" data-media-source="'+esc(source)+'" aria-label="Увеличить изображение"><img src="'+esc(url)+'" alt="'+title+'" loading="lazy" referrerpolicy="no-referrer"></button>'+
       '<figcaption><strong>'+title+'</strong><a href="'+esc(source)+'" target="_blank" rel="noopener noreferrer">'+domain+' ↗</a><small hidden>Изображение не загрузилось</small></figcaption></figure>';
+  }
+  const statsNumber = new Intl.NumberFormat('ru', {maximumFractionDigits:1});
+  const statsSeconds = new Intl.NumberFormat('ru',{maximumFractionDigits:2});
+  const formatDuration = value => value==null?'Нет данных':value<1000?statsNumber.format(value)+' мс':statsSeconds.format(value/1000)+' с';
+  const statsStatus = {running:'Выполняется',completed:'Готово',failed:'Ошибка',paused:'Приостановлено',cancelled:'Остановлено'};
+  const statsReasons={length:'Лимит вывода',steps:'Лимит раундов',context:'Лимит контекста',timeout:'Тайм-аут',
+    budget:'Бюджет расходов',pricing:'Требуются тарифы',stopped:'Остановка пользователем',interrupted:'Поток прерван',
+    tool:'Ошибка инструмента',provider:'Ошибка провайдера',network:'Ошибка сети',server:'Ошибка сервера',
+    internal:'Внутренняя ошибка',storage:'Ошибка сохранения',reasoning:'Ошибка настроек рассуждения',
+    ollama:'Ошибка Ollama',gpu:'Ошибка GPU'};
+  function updateStatsClock(article, message) {
+    const node=article?.querySelector('[data-stats-clock]');
+    if (!node) return;
+    const start=responseClocks.get(message), stats=message.generationStats;
+    const time=stats?.clientTotalMs??(start!==undefined?performance.now()-start:stats?.totalMs);
+    if (time!=null) {
+      const value=clockText(time);
+      if (node.textContent!==value) node.textContent=value;
+    }
+  }
+  function updateGenerationStats(article,message) {
+    const panel=article.querySelector('[data-keep=stats]'), stats=message.generationStats;
+    panel.hidden=!stats||generationMode()==='hidden';
+    if (panel.hidden) return;
+    updateStatsClock(article,message);
+    if (panel.record===stats) return;
+    panel.record=stats;
+    panel.querySelector('[data-stats-status]').textContent=stats.status==='running'&&!responseClocks.has(message)?'Прервано':statsStatus[stats.status]||'';
+    const summary=summarizeGeneration(stats);
+    const amount=({value,partial},suffix='')=>value==null?'Нет данных':statsNumber.format(value)+suffix+(partial?' · частично':'');
+    const rows=[
+      ['Модель',stats.modelName||stats.modelId||message.model],
+      ['ID модели',stats.modelName&&stats.modelName!==stats.modelId?stats.modelId:null],
+      ['Провайдер',stats.provider],['Запрос',stats.requestId],['Задача',stats.taskId],
+      ['Причина завершения',statsReasons[stats.reason]],
+      ['На сервере',stats.totalMs==null?null:clockText(stats.totalMs)],
+      ['Первый фрагмент провайдера',formatDuration(stats.firstProviderMs)],
+      ['До показа текста',formatDuration(stats.firstVisibleMs)],
+      ['Входные токены',amount(summary.tokens.input)],['Выходные токены',amount(summary.tokens.output)],
+      ['Всего токенов',amount(summary.tokens.total)],['Токены рассуждений',summary.tokens.reasoning.value==null?null:amount(summary.tokens.reasoning)],
+      ['Скорость генерации',amount(summary.generation,' ток/с')],['Скорость входного контекста',summary.prompt.value==null?null:amount(summary.prompt,' ток/с')],
+      ['Генерация по данным провайдера',summary.generation.ms==null?null:formatDuration(summary.generation.ms)+(summary.generation.partial?' · частично':'')],
+      ['Загрузка модели',summary.loadMs==null?null:formatDuration(summary.loadMs)+(summary.loadPartial?' · частично':'')],
+      ['Модельные вызовы',stats.calls.length],['Вызовы инструментов',stats.tools?.calls],['Успешные вызовы',stats.tools?.success],
+      ['Ошибки инструментов',stats.tools?.errors],['Повторы модели',summary.modelRetries],['Повторы инструментов',stats.tools?.retries],
+      ['Поисковые запросы',stats.search?.searchQueries],['Повторы поиска',stats.search?.retries],
+      ['Найдено источников',stats.search?.found],['Прочитано источников',stats.search?.read]
+    ];
+    const list=items=>`<dl class="stats-grid">${items.filter(([,value])=>value!=null&&value!=='').map(([key,value])=>
+      `<div><dt>${esc(key)}</dt><dd>${esc(value)}</dd></div>`).join('')}</dl>`;
+    const phases=Object.entries(phaseLabels).filter(([key])=>stats.phases?.[key]!==undefined)
+      .map(([key,title])=>[title,formatDuration(stats.phases[key])]);
+    const issues=Object.entries(stats.issues||{});
+    const calls=stats.calls.map((call,index)=>[`${index+1}. ${phaseLabels[call.role]}`,[
+      call.status==='running'?'выполняется':formatDuration(call.durationMs),
+      call.status==='failed'?'ошибка':null,
+      call.status==='cancelled'?'остановлен':null,
+      call.retry?'повтор':null,
+      call.usage.input==null?null:statsNumber.format(call.usage.input)+' вх.',
+      call.usage.output==null?null:statsNumber.format(call.usage.output)+' вых.'
+    ].filter(Boolean).join(' · ')]);
+    panel.querySelector('[data-stats-body]').innerHTML=list(rows)+
+      (phases.length?`<h4>Этапы</h4>${list(phases)}`:'')+
+      (calls.length?`<h4>Модельные вызовы</h4>${list(calls)}`:'')+
+      (issues.length?`<h4>Диагностика</h4>${list(issues)}`:'');
   }
   function updateAnswer(article, message, live) {
     workView(article,message,live,sourceList,esc,openDetails);
@@ -933,6 +1005,12 @@ function renderCurrentSettings() {
       root.raw = message.content;
       root.sources = message.sources;
     }
+    const shownAt=responseClocks.get(message);
+    if (shownAt!==undefined && message.generationStats?.firstVisibleMs==null && root.textContent?.trim() && !document.hidden) {
+      message.generationStats={...message.generationStats,firstVisibleMs:Math.round(performance.now()-shownAt)};
+      if (!live) void saveNow().catch(()=>{});
+    }
+    updateGenerationStats(article,message);
     const media = article.querySelector('[data-stream-media]');
     if (media.items !== message.media) {
       media.innerHTML = message.localFolderAnswer ? '' : (message.media || []).map(mediaMarkup).join('');
@@ -1086,6 +1164,8 @@ function renderCurrentSettings() {
     const messages=modelHistory(c.messages);
     const localFolderId=localFolder.context();
     const assistant={id:newId(),role:'assistant',content:'',reasoning:'',sources:[],citationFormat:1,media:[],time:Date.now(),model:currentModel(),activity:{searchRequested:false,searchQueries:[],queriesUsed:0,queryLimit:0,searchError:'',stages:[]}};
+    assistant.generationStats=cleanGenerationStats({version:1,status:'running',modelId:currentModel()});
+    responseClocks.set(assistant,performance.now());
     if (localFolderId) assistant.localFolderAnswer=true;
     c.messages.push(assistant);
     state.busy=true;state.streamingId=assistant.id;state.status='Ожидание ответа…';state.controller=new AbortController();updateSendButton();renderChats();renderConversation();
@@ -1093,12 +1173,17 @@ function renderCurrentSettings() {
       reasoningChoice:chatReasoning()[identity(state.selected)]??null,searchMode:state.searchMode,messages,
       chatId:c.id,workspace:workspace.context(),...(localFolderId?{localFolderId}:{})};
     const controller=state.controller;
+    const timer=setInterval(()=>{
+      if (generationMode()!=='hidden' && !document.hidden) {
+        updateStatsClock($('conversation').querySelector('[data-id="'+assistant.id+'"]'),assistant);
+      }
+    },1000);
     const approvals=new Map();
     try {
       const options=jsonOpts('POST',payload);
       if (localFolderId) options.headers['X-Dabi-Folder']='1';
       const response=await fetch('/api/chat',{...options,signal:controller.signal});
-      if(!response.ok){const data=await response.json();throw Object.assign(Error(data.error||'Ошибка сервера Dabi.'),{detail:data.detail});}
+      if(!response.ok){const data=await response.json();throw Object.assign(Error(data.error||'Ошибка сервера Dabi.'),{detail:data.detail,category:data.category});}
       if(!response.body)throw Error('Сервер не вернул поток ответа.');
       const reader=response.body.getReader(),decode=new TextDecoder();let buf='', completed=false;
       const receive=line=>{if(!line.trim())return;const packet=JSON.parse(line);
@@ -1120,7 +1205,15 @@ function renderCurrentSettings() {
           case 'work_event':keepWorkEvent(assistant,packet.event);break;
           case 'extension_approval':approvals.set(packet.id,extensionApproval(packet,toast));break;
           case 'extension_approval_closed':approvals.get(packet.id)?.();approvals.delete(packet.id);break;
-          case 'metrics':assistant.metrics={totalMs:packet.totalMs,firstTokenMs:packet.firstTokenMs,outputCharacters:packet.outputCharacters};break;
+          case 'metrics': {
+            const stats=cleanGenerationStats({...packet,firstVisibleMs:assistant.generationStats.firstVisibleMs,
+              search:{...assistant.generationStats.search,...packet.search}});
+            if (stats) assistant.generationStats=stats;
+            break;
+          }
+          case 'research_metrics':
+            assistant.generationStats=cleanGenerationStats({...assistant.generationStats,search:{...assistant.generationStats.search,...packet}});
+            break;
           case 'delta':assistant.content+=packet.text||'';state.status='Формирую ответ';stage(assistant,'answer');break;
           case 'reset_output':assistant.content='';break;
           case 'validated_output':assistant.content=packet.text||'';if(assistant.content)stage(assistant,'answer');break;
@@ -1143,15 +1236,23 @@ function renderCurrentSettings() {
           case 'status':state.status=packet.text;if(stageNames[packet.stage]&&packet.stage!=='answer')stage(assistant,packet.stage);break;
           case 'warning':assistant.warning=packet.text;break;
           case 'error':assistant.error=packet.text;assistant.errorDetail=packet.detail;assistant.errorType=packet.category;completed=true;break;
-           case 'done':assistant.completion=packet.reason==='length'?'limit':undefined;completed=true;break;
+          case 'task':if(packet.task?.state!=='running')completed=true;break;
+          case 'done':assistant.completion=packet.reason==='length'?'limit':undefined;completed=true;break;
         }requestRender();};
       while(true){const {value,done}=await reader.read();if(done)break;buf+=decode.decode(value,{stream:true});let at;while((at=buf.indexOf('\n'))>=0){const line=buf.slice(0,at);buf=buf.slice(at+1);receive(line);}}
       buf+=decode.decode();if(buf.trim())receive(buf);
       if(!completed)throw Error('Поток ответа прервался.');
     } catch(e) {
       if(controller.signal.aborted){assistant.completion='stopped';}
-      else {assistant.error=e instanceof TypeError?'Связь с сервером Dabi прервалась.':e.message||'Сбой генерации.';assistant.errorDetail=e.detail;}
+      else {assistant.error=e instanceof TypeError?'Связь с сервером Dabi прервалась.':e.message||'Сбой генерации.';assistant.errorDetail=e.detail;assistant.errorType=e.category||'interrupted';}
     } finally{
+      clearInterval(timer);
+      const stats=assistant.generationStats;
+      const terminal=stats.status==='running';
+      assistant.generationStats=cleanGenerationStats({...stats,clientTotalMs:Math.round(performance.now()-responseClocks.get(assistant)),
+        calls:stats.calls.map(call=>call.status==='running'?{...call,status:controller.signal.aborted?'cancelled':'failed'}:call),
+        status:terminal?(controller.signal.aborted?'cancelled':assistant.error?'failed':assistant.completion==='limit'?'paused':'completed'):stats.status,
+        reason:terminal?(controller.signal.aborted?'stopped':assistant.errorType||undefined):stats.reason});
       localFolder.closeConsent();
       for (const close of approvals.values()) close();
       settleWork(assistant);
@@ -1177,6 +1278,7 @@ function renderCurrentSettings() {
     if(tab==='extensions')void extensionSettings.refresh();
     document.querySelectorAll('[data-tab]').forEach(el=>el.classList.toggle('active',el.dataset.tab===tab));document.querySelectorAll('[data-pane]').forEach(el=>el.classList.toggle('hidden',el.dataset.pane!==tab));if(tab==='presets')renderPresetCatalog();}
   function fillSettings(){const cfg=state.config;if(!cfg)return; $('answerDepth').value=cfg.answerDepth||'balanced';
+    $('generationStatsMode').value=generationMode();
     $('systemPrompt').value=cfg.systemPrompt||'';$('ollamaUrl').value=cfg.ollamaUrl||'';
     const s=cfg.search||{}; $('searchEnabled').checked=!!s.enabled;$('searchReadPages').checked=s.readPages!==false; $('searchAdapter').value=s.adapter||'searxng';$('searchUrl').value=s.url||'';$('searchMax').value=s.maxResults||5;$('searchQueriesMax').value=s.maxQueries??3;
     $('searchLanguage').value=s.language||'all';$('searchQueryParam').value=s.queryParam||'q';$('searchResultsPath').value=s.resultsPath||'results';
@@ -1306,6 +1408,7 @@ function renderCurrentSettings() {
     const detail=event.target, article=detail.closest('[data-id]');
     const id=detail.dataset.keep||detail.dataset.workDetail;
     if (!article||!id) return;
+    if (id==='stats') {if (!detail.hidden) statsExpanded.set(article.dataset.id,detail.open);return;}
     const key=article.dataset.id+':'+id;
     if (detail.open) openDetails.add(key);
     else openDetails.delete(key);
@@ -1345,7 +1448,13 @@ function renderCurrentSettings() {
     if(b.dataset.act==='copy')void copy(m.content);else if(b.dataset.act==='retry')void sendMessage({retryIndex:index});else if(b.dataset.act==='edit')editUser(index);
   });
   // Настройки и провайдеры.
-  $('saveGeneral').onclick=async()=>{try{state.config=await api('/api/preferences',jsonOpts('PUT',{systemPrompt:$('systemPrompt').value,answerDepth:$('answerDepth').value}));toast('Настройки сохранены.');}catch(e){toast(e.message);}};
+  $('saveGeneral').onclick=async()=>{try{
+    const previous=generationMode();
+    state.config=await api('/api/preferences',jsonOpts('PUT',{systemPrompt:$('systemPrompt').value,answerDepth:$('answerDepth').value,
+      generationStatsMode:$('generationStatsMode').value}));
+    if (generationMode()!==previous) {statsExpanded.clear();renderConversation();}
+    toast('Настройки сохранены.');
+  }catch(e){toast(e.message);}};
   $('saveOllama').onclick=async()=>{try{state.config=await api('/api/ollama',jsonOpts('PUT',{url:$('ollamaUrl').value}));await refreshOllama(true);toast('Адрес Ollama сохранён.');}catch(e){toast(e.message);}};
   $('refreshOllama').onclick=()=>void refreshOllama(true);
   $('providerAdd').onclick=()=>editProvider();$('providerCancel').onclick=()=>$('providerForm').classList.add('hidden');

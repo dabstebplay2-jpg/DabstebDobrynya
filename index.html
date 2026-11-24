@@ -135,6 +135,7 @@
         <section class="settings-pane" data-pane="general">
           <h3>Основные параметры</h3><p class="help">Информация и переписки остаются на этом компьютере.</p>
           <label class="field-label">Глубина ответов <select id="answerDepth"><option value="balanced">По сложности задачи</option><option value="brief">Предпочитать краткость</option><option value="detailed">Больше деталей в сложных задачах</option></select></label>
+          <label class="field-label">Статистика генерации <select id="generationStatsMode"><option value="hidden">Скрывать</option><option value="compact">Компактно</option><option value="detailed">Подробно</option></select></label>
           <label class="field-label">Дополнительные инструкции <small>(необязательно)</small><textarea id="systemPrompt" rows="4" placeholder="Предпочтения для ответов Dabi"></textarea></label>
           <div class="subheading">Управление данными</div><div class="horizontal-actions"><button class="button secondary" id="exportChats">Экспортировать чаты</button><button class="button secondary" id="importChats">Импортировать</button><input id="importInput" type="file" accept="application/json,.json" hidden></div>
           <p class="help">Чаты сохраняются в <code>data/chats.json</code>, настройки — в <code>data/config.json</code>. Не публикуйте конфигурацию: в ней находятся API-ключи.</p>
