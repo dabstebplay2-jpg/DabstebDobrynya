@@ -225,8 +225,10 @@ test('Ollama model chooses search with full conversation, 0/1/10 query budgets a
 });
 
 test('OpenAI-compatible SSE function call and unsupported-tools model fallback', {timeout:30000}, async()=>{
- const requests=[],searches=[];
+ const requests=[],searches=[],timeRanges=[];
+ let toolLogs='';
  let unsupported=false, silentTools=false, wrongTool=false, emptySearch=false;
+ let nativeFreshness=7, plannedFreshness;
  const api=createServer(async(req,res)=>{
    if(req.method==='GET' && req.url.startsWith('/v1/models/')){
      return writeJson(res,{id:decodeURIComponent(req.url.split('/').at(-1)),supported_reasoning_efforts:['high']});
@@ -254,7 +256,9 @@ test('OpenAI-compatible SSE function call and unsupported-tools model fallback',
    if(!b.stream){
      const changed=b.messages.at(-1)?.content==='Да, пожалуйста.';
      if(changed)assert.ok(b.messages.some(m=>m.content.includes('астрономии')));
-     const plan={search:true,queries:[changed?'Iapetus rotation period Saturn astronomy':'Aha background'],purpose:'Нужны актуальные факты'};
+     const example=JSON.parse(b.messages[0].content.match(/\{"search":true,[^\n]*?\}/u)?.[0]??'{}');
+     const plan={...example,search:true,queries:[changed?'Iapetus rotation period Saturn astronomy':'Aha background'],
+       purpose:'Проверить тему',...(plannedFreshness===undefined?{}:{freshnessDays:plannedFreshness})};
      return writeJson(res,{choices:[{message:{role:'assistant',content:JSON.stringify(plan)}}]});
    }
    const done=()=>res.end('data: [DONE]\n\n');
@@ -277,12 +281,14 @@ test('OpenAI-compatible SSE function call and unsupported-tools model fallback',
      return done();
    }
    emitSse({choices:[{delta:{tool_calls:[{index:0,id:'call_abc',type:'function',function:{name:'web_search',arguments:'{"queries":["Aha '}}]}}]});
-   emitSse({choices:[{delta:{tool_calls:[{index:0,function:{arguments:'build"]}'}}]}}]});
+   const freshness=nativeFreshness===undefined?'':',"freshnessDays":'+nativeFreshness;
+   emitSse({choices:[{delta:{tool_calls:[{index:0,function:{arguments:'build"]'+freshness+'}'}}]}}]});
    done();
  });
  const search=createServer((req,res)=>{
    const u=new URL(req.url,'http://localhost');
    searches.push(u.searchParams.get('q'));
+   timeRanges.push(u.searchParams.get('time_range'));
    writeJson(res,{results:emptySearch?[]:[{title:'Aha build',url:'https://guide.example.org/aha',content:'Guide to Aha from HSR'}]});
  });
  let dir,child;
@@ -295,7 +301,8 @@ test('OpenAI-compatible SSE function call and unsupported-tools model fallback',
    await mkdir(join(dir,'data'));
    await writeFile(join(dir,'data','config.json'),JSON.stringify({ollamaUrl:'http://127.0.0.1:11434',search:{enabled:true,readPages:false,adapter:'searxng',url:`http://127.0.0.1:${searchPort}`,maxQueries:2,maxResults:5},providers:[{id:'mock',name:'Mock API',baseUrl:`http://127.0.0.1:${apiPort}/v1`,apiKey:'test',modeParam:'reasoning',timeoutSeconds:1}]}));
    const port=40000+Math.floor(Math.random()*16000);
-   child=spawn(process.execPath,['server.mjs'],{cwd:dir,env:{...process.env,PORT:String(port)},stdio:'ignore'});
+   child=spawn(process.execPath,['server.mjs'],{cwd:dir,env:{...process.env,PORT:String(port)},stdio:['ignore','pipe','ignore']});
+   child.stdout.setEncoding('utf8').on('data',chunk=>{toolLogs+=chunk;});
    const base=`http://127.0.0.1:${port}`;
    let ready=false;
    for(let i=0;i<90;i++){try{const r=await fetch(base+'/api/config');if(r.ok){ready=true;break;}}catch{}await delay(80);}
@@ -306,14 +313,47 @@ test('OpenAI-compatible SSE function call and unsupported-tools model fallback',
    assert.match(native.find(e=>e.type==='validated_output').text,/В общих чертах явление связано с вращением/);
    assert.doesNotMatch(native.find(e=>e.type==='validated_output').text,/example\.org\/invented|\[1\]/);
    assert.equal(searches.length,1);
+   assert.deepEqual(timeRanges,['week']);
    assert.ok(requests[1].messages.some(m=>m.role==='tool'&&m.tool_call_id==='call_abc'));
-   unsupported=true;searches.length=0;requests.length=0;
+   nativeFreshness=undefined;searches.length=0;timeRanges.length=0;
+   assert.ok((await ask()).some(e=>e.type==='done'));
+   assert.deepEqual(searches,['Aha build']);
+   assert.deepEqual(timeRanges,[null]);
+   nativeFreshness=7;unsupported=true;searches.length=0;timeRanges.length=0;requests.length=0;
    const fallback=await ask();
-   assert.ok(fallback.some(e=>e.type==='validated_output'&&e.text.includes('отключено чтение')));
    assert.deepEqual(searches,['Aha background']);
-   assert.ok(requests.some(m=>!m.tools&&m.stream===false));
+   assert.deepEqual(timeRanges,[null]);
+   assert.ok(fallback.some(e=>e.type==='validated_output'&&e.text.includes('отключено чтение')));
+   const planner=requests.find(m=>!m.tools&&m.stream===false);
+   assert.ok(planner);
+   assert.match(planner.messages[0].content,/freshnessDays — целое число от 1 до 365/);
+   assert.match(planner.messages[0].content,/опусти поле freshnessDays/);
+   assert.doesNotMatch(planner.messages[0].content,/"freshnessDays"\s*:\s*0\b/);
    assert.equal(requests.at(-1).messages.filter(m=>m.role==='system').length,1);
    assert.equal(requests.at(-1).messages.at(-1).content,'Найди Aha build');
+   searches.length=0;timeRanges.length=0;requests.length=0;plannedFreshness=7;
+   const forced=await ask({searchMode:'on'});
+   assert.deepEqual(searches,['Aha background']);
+   assert.deepEqual(timeRanges,['week']);
+   assert.ok(forced.some(e=>e.type==='search_decision'&&e.mode==='on'&&e.enabled));
+   assert.ok(forced.some(e=>e.type==='done'));
+   searches.length=0;timeRanges.length=0;toolLogs='';plannedFreshness=null;
+   const corrected=await ask();
+   assert.deepEqual(searches,['Aha background']);
+   assert.deepEqual(timeRanges,[null]);
+   assert.ok(corrected.some(e=>e.type==='done'));
+   for(let i=0;i<50&&!/"action":"omit_null"}\r?\n/.test(toolLogs);i++) await delay(10);
+   const diagnostics=toolLogs.split('\n').slice(0,-1).filter(line=>line.startsWith('{"event":"dtr.')).map(JSON.parse);
+   const rejection=diagnostics.find(e=>e.event==='dtr.tool'&&e.code==='INVALID_TOOL_ARGUMENTS');
+   assert.equal(rejection?.field,'freshnessDays');
+   assert.equal(rejection.received,'null');
+   assert.ok(diagnostics.some(e=>e.event==='dtr.planner_correction'&&e.callId===rejection.callId&&e.action==='omit_null'));
+   plannedFreshness=undefined;searches.length=0;requests.length=0;
+   const disabled=await ask({searchMode:'off',messages:[{role:'user',content:'Объясни, что такое орбита.'}]});
+   assert.deepEqual(searches,[]);
+   assert.ok(requests.length>0&&requests.every(m=>m.stream&&!m.tools?.some(t=>t.function.name==='web_search')));
+   assert.ok(disabled.some(e=>e.type==='delta'&&e.text==='Ответ без поиска.'));
+   assert.ok(disabled.some(e=>e.type==='done'));
    unsupported=false;silentTools=true;searches.length=0;requests.length=0;
    const replanned=await ask();
    assert.deepEqual(searches,['Aha background']);

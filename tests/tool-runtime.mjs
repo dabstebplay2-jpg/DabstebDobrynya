@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {toolRegistry} from '../src/tool-registry.mjs';
 import {normalizeToolArguments} from '../src/tool-arguments.mjs';
 import {workspaceTools,validateWorkspaceArguments,newProject,writeProjectFiles} from '../src/workspace.mjs';
-import {ToolCallCollector,strictPlannerJson} from '../src/model-tools.mjs';
+import {searchTool,ToolCallCollector,strictPlannerJson} from '../src/model-tools.mjs';
 import {createNativeDecoder,inboundToolCalls,prepareModelRequest,toolExchange} from '../src/model-protocol.mjs';
 
 const definition=workspaceTools.write;
@@ -63,6 +63,33 @@ test('DTR distinguishes parsing, normalization and every required input constrai
   }
   const {invoke}=runtime();
   assert.equal((await invoke({},'unsupported')).result.error.code,'UNKNOWN_TOOL');
+});
+
+test('web_search enforces optional freshnessDays at the tool boundary',async()=>{
+  const name='web_search';
+  for (const [value,valid] of [
+    [undefined,true],[0,false],[1,true],[7,true],[365,true],
+    [366,false],[-1,false],['7',false],[1.5,false],[null,false]
+  ]) {
+    const args={queries:['Saturn rings'],...(value===undefined?{}:{freshnessDays:value})};
+    for (const rawArguments of [args,JSON.stringify(args)]) {
+      const executed=[], diagnostics=[];
+      const registry=toolRegistry([{name,permission:name,available:()=>true,
+        describe:()=>searchTool(1),run:input=>{executed.push(input);}}],
+        new Set([name]),{log:record=>diagnostics.push(record)});
+      const {result}=await registry.invoke({name,rawArguments},registry.offer());
+      const label=JSON.stringify(rawArguments);
+      assert.equal(result.ok,valid,label);
+      assert.deepEqual(executed,valid?[args]:[],label);
+      if (!valid) {
+        assert.equal(result.error.code,'INVALID_TOOL_ARGUMENTS',label);
+        assert.equal(result.error.field,'freshnessDays',label);
+        assert.equal(diagnostics[0].event,'dtr.tool',label);
+        assert.equal(diagnostics[0].code,result.error.code,label);
+        assert.equal(diagnostics[0].field,result.error.field,label);
+      }
+    }
+  }
 });
 
 test('DTR bounds corrections and never executes malformed or repeated successful calls',async()=>{
