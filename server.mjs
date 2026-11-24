@@ -25,7 +25,7 @@ import { objectArguments,toolProblem } from './src/tool-arguments.mjs';
 import { searchIntent } from './src/search-intent.mjs';
 import { settingsKey, modelSettingsSchema, cleanModelSettings, applyModelSettings } from './src/model-settings.mjs';
 import {cleanChatReasoning,cleanReasoningChoice,currentReasoning,validReasoningChoice,resolveReasoning,resolvedParameters,capabilityControlsFor} from './src/model-control.mjs';
-import { validWorkspaceId, projectPath, projectSummary, projectFile, newProject, writeProjectFiles,
+import { validWorkspaceId, projectPath, projectSummary, projectFile, newProject, writeProjectFiles, patchProjectFile,
   removeProjectFile, restoreProjectFile, workspaceTools, validateWorkspaceArguments } from './src/workspace.mjs';
 import { localFolders, localFolderPermission, folderRecipient, folderToolInstructions } from './src/local-folders.mjs';
 import { pickLocalFolder } from './src/local-folder-fs.mjs';
@@ -123,6 +123,7 @@ function changeWorkspace(chatId, input, receipt) {
       const previous = workspaceProject(chatId,input.projectId);
       switch (input.action) {
         case 'write': project=writeProjectFiles(previous,input.files,{checkRevision:true});break;
+        case 'patch': project=patchProjectFile(previous,input,input.read);break;
         case 'remove': project=removeProjectFile(previous,input.path,input.revision);break;
         case 'restore': project=restoreProjectFile(previous,input.path);break;
         default: throw err('Неизвестное действие с проектом.');
@@ -940,7 +941,7 @@ async function chatStream(req, res) {
     for (const [action,definition] of Object.entries(workspaceTools)) {
       workspaceEntries.push({name:definition.function.name,permission:'workspace.chat',
         available:()=>action==='create'||!!activeProject&&(action!=='remove'||canDelete),
-        mutates:['create','write','remove'].includes(action),mutationGroup:'workspace',scope:action==='create'?'chat':'project',
+        mutates:['create','write','patch','remove'].includes(action),mutationGroup:'workspace',scope:action==='create'?'chat':'project',
         describe:()=>definition,validate:validateWorkspaceArguments,
         async run(args,call) {
           let project = action==='create' ? await changeWorkspace(chatId,{action,name:args.name,files:args.files}) :
@@ -959,21 +960,29 @@ async function chatStream(req, res) {
           }
           if (action==='read') {
             file = projectFile(project,args.path);
-            result = {...file,content:file.content.slice(0,readLimit),truncated:file.content.length>readLimit};
+            const offset = Math.min(args.offset??0,file.content.length);
+            const end = Math.min(offset+Math.min(args.limit??readLimit,readLimit),file.content.length);
+            result = {...file,content:file.content.slice(offset,end),offset,end,truncated:end<file.content.length};
             workspaceReads.set(file.path,result);
             knownRevisions.set(file.path,file.revision);
             if (['WORKSPACE_VERSION_CONFLICT','WORKSPACE_READ_REQUIRED'].includes(workspaceFailure?.code)) workspaceFailure=undefined;
           } else if (action==='write') {
             const files = args.files.map((entry,index)=>{
               const field='files['+index+'].path';
-              if (workspaceReads.get(entry.path)?.truncated) {
+              const read = workspaceReads.get(entry.path);
+              if (read && (read.offset>0||read.truncated)) {
                 throw toolProblem('WORKSPACE_PARTIAL_READ',field,'complete file read','truncated file',
-                  'Файл слишком велик для полной замены в текущем контексте.',false);
+                  'Для полной замены прочитайте файл целиком. Для правки фрагмента используйте workspace_patch.',false);
               }
               return {...entry,revision:requireRead(entry.path,field)};
             });
             project = await changeWorkspace(chatId,{action,projectId:project.id,files});
             for (const edit of files) knownRevisions.set(edit.path,projectFile(project,edit.path).revision);
+          } else if (action==='patch') {
+            project = await changeWorkspace(chatId,{action,projectId:project.id,...args,read:workspaceReads.get(args.path)});
+            file = projectFile(project,args.path);
+            knownRevisions.delete(file.path);
+            workspaceReads.delete(file.path);
           } else if (action==='remove') {
             project = await changeWorkspace(chatId,{action,projectId:project.id,path:args.path,
               revision:requireRead(args.path,'path')});
@@ -991,7 +1000,7 @@ async function chatStream(req, res) {
           activeProject = project;
           call.projectId = project.id;
           const summary = projectSummary(project);
-          workspaceCompleted.add(action);
+          workspaceCompleted.add(action==='patch'?'write':action);
           emit(res,{type:'workspace',action,project:previewSummary(project),path:file?.path||args.path,mode,download});
           return {project:summary,...(file?{path:file.path}:{}),...(mode?{mode}:{}),
             ...(download?{downloadReady:true}:{}),...(result?{file:result}:{})};
@@ -1086,7 +1095,7 @@ async function chatStream(req, res) {
         {role:'user',content:JSON.stringify({request:latestRequest,operation:tool.function,
           project:activeProject ? {name:activeProject.name,files:activeProject.files.map(file=>file.path)}:null,
           selectedFile:input.workspace?.file,
-          filesRead:[...workspaceReads.values()].filter(file=>!file.truncated).slice(-2),
+          filesRead:[...workspaceReads.values()].filter(file=>file.offset===0&&!file.truncated).slice(-2),
           previousError:previousError||workspaceFailure})}
       ]};
       request.outputTokens=Math.min(customSettings.maxOutput||4096,4096);
@@ -1118,7 +1127,8 @@ async function chatStream(req, res) {
 
   const workspaceMessage = () => 'Операция в Workspace не завершена.'+
     (workspaceFailure ? ' '+workspaceFailure.message : ' Модель не подтвердила выполнение.');
-  const workspaceRecoveryBlocked = () => ['TOOL_RETRY_LIMIT','TOOL_OUTCOME_UNKNOWN','TOOL_EXECUTION_FAILED','TOOL_CANCELLED',
+  const workspaceRecoveryBlocked = () => workspaceFailure?.tool==='workspace_patch' ||
+    ['TOOL_RETRY_LIMIT','TOOL_OUTCOME_UNKNOWN','TOOL_EXECUTION_FAILED','TOOL_CANCELLED',
     'WORKSPACE_VERSION_CONFLICT','WORKSPACE_PARTIAL_READ'].includes(workspaceFailure?.code);
   let webRetries=0;
   const offerForRequest = name => {
@@ -1478,6 +1488,7 @@ async function route(req, res) {
   if (req.method==='POST' && path==='/api/workspace') {
     const input = await requestJson(req,4_000_000);
     if (!validWorkspaceId(input.chatId)) throw err('Диалог не выбран.');
+    if (input.action==='patch') throw err('Неизвестное действие с проектом.');
     return httpJson(res,200,previewSummary(await changeWorkspace(input.chatId,input)));
   }
   if (req.method === 'PUT' && path === '/api/preferences') {

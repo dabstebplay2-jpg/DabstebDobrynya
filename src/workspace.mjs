@@ -65,6 +65,32 @@ export function writeProjectFiles(project, edits, {checkRevision=false}={}) {
   }
   return changed(project,{files:entries});
 }
+export function patchProjectFile(project,{path,oldText,newText},read) {
+  const file = projectFile(project,path);
+  const readRequired = () => toolProblem('WORKSPACE_READ_REQUIRED','oldText','text from a range read in this turn',
+    'unread span','Сначала прочитайте диапазон с исходным фрагментом через workspace_read.');
+  if (!read) throw readRequired();
+  if (file.revision!==read.revision) {
+    throw revisionConflict('path','Файл изменился. Прочитайте текущую версию перед правкой.');
+  }
+  const start = file.content.indexOf(oldText);
+  if (start===-1) {
+    throw toolProblem('WORKSPACE_PATCH_NOT_FOUND','oldText','one exact match','no match','Исходный фрагмент в файле не найден.');
+  }
+  if (file.content.indexOf(oldText,start+1)!==-1) {
+    throw toolProblem('WORKSPACE_PATCH_AMBIGUOUS','oldText','one exact match','multiple matches',
+      'Исходный фрагмент повторяется. Укажите более точный фрагмент.');
+  }
+  const end = start+oldText.length;
+  if (start<read.offset||end>read.end) throw readRequired();
+  const content = file.content.slice(0,start)+newText+file.content.slice(end);
+  try {
+    return writeProjectFiles(project,[{path,content,revision:read.revision}],{checkRevision:true});
+  } catch (error) {
+    if (error.toolProblem||error.status!==400) throw error;
+    throw toolProblem('WORKSPACE_PATCH_LIMIT','newText','result within Workspace size limits','oversized result',error.message);
+  }
+}
 export function removeProjectFile(project,path,revision) {
   const file = projectFile(project,path);
   if (file.revision!==revision) throw revisionConflict('path','Файл изменился. Откройте текущую версию перед удалением.');
@@ -100,7 +126,7 @@ const workspaceTool = (action,description,properties={},required=[]) => ({
 export const workspaceTools = {
   create:workspaceTool('create','Create and open a project in this chat.',{name:{type:'string',minLength:1,maxLength:100,pattern:'\\S'},files:editList},['name']),
   list:workspaceTool('list','List files in the active project.'),
-  read:workspaceTool('read','Read a file or a range of UTF-16 characters. Use returned end as the next offset.',
+  read:workspaceTool('read','Read a file or a range in UTF-16 code units. Offset is zero-based. Use the exclusive end as the next offset.',
     {path:pathArg,offset:{type:'integer',minimum:0,maximum:250000},limit:{type:'integer',minimum:1,maximum:48000}},['path']),
   write:workspaceTool('write','Save full files. Read each existing file before replacing it. Provide files as an array of {path, content}.',
     {files:editList},['files']),
@@ -124,6 +150,12 @@ export function validateWorkspaceArguments(args) {
   if (args.path!==undefined) args.path=validatePath(args.path,'path');
   if (args.confirmPath!==undefined && validatePath(args.confirmPath,'confirmPath')!==args.path) {
     throw toolProblem('INVALID_TOOL_ARGUMENTS','confirmPath','same path as path','different path','Подтвердите точный путь файла.');
+  }
+  for (const field of ['oldText','newText']) {
+    if (args[field]!==undefined && !args[field].isWellFormed()) {
+      throw toolProblem('INVALID_TOOL_ARGUMENTS',field,'well-formed UTF-16 text','unpaired surrogate',
+        'Передайте полный символ Unicode. Прочитайте диапазон с обеими частями символа.');
+    }
   }
   const paths = new Set();
   for (const [index,edit] of (args.files||[]).entries()) {

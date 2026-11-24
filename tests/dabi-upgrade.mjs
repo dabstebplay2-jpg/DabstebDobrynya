@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
 import {spawn} from 'node:child_process';
-import {cp,mkdtemp,mkdir,writeFile,rm} from 'node:fs/promises';
+import {cp,mkdtemp,mkdir,readFile,rename,rmdir,writeFile,rm} from 'node:fs/promises';
 import {once} from 'node:events';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -56,8 +56,9 @@ test('project paths stay inside the project and remain portable',()=>{
   assert.equal(projectPath('src/Главная.js'),'src/Главная.js');
 });
 
-test('Dabi integrates presets, workspace tools, preview, archive and scoped writes', {timeout:30000},async()=>{
+test('Dabi integrates presets, workspace tools, preview, archive and scoped writes', {timeout:30000},async t=>{
   const calls=[], toolReplies=[], journal=[];
+  const workspaceSteps=new Map();
   let manualDuringRead;
   const model=createServer(async(req,res)=>{
     const send=value=>{res.setHeader('Content-Type','application/json');res.end(JSON.stringify(value));};
@@ -78,6 +79,12 @@ test('Dabi integrates presets, workspace tools, preview, archive and scoped writ
     }
     const invoke=(name,args)=>send({choices:[{message:{tool_calls:[{id:'tool_'+calls.length,type:'function',
       function:{name,arguments:JSON.stringify(args)}}]}}]});
+    if (workspaceSteps.has(question)) {
+      const replies=toolReplies.filter(reply=>reply.question===question).map(reply=>reply.result);
+      const step=workspaceSteps.get(question)[replies.length];
+      const action=typeof step==='function'?await step(replies):step;
+      if (action) return invoke(...action);
+    }
     if(question==='Создай сайт' && message.role==='user') {
       return invoke('workspace_create',{name:'Счётчик',files:[
         {path:'index.html',content:'<link rel="stylesheet" href="css/style.css"><button id="count">0</button><script src="src/main.js"></script>'},
@@ -159,8 +166,9 @@ test('Dabi integrates presets, workspace tools, preview, archive and scoped writ
     }
     const json=(path,method,body)=>fetch(base+path,{method,headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     const config=async()=>await (await fetch(base+'/api/config')).json();
-    const ask=async(content,workspace)=>{
-      const response=await json('/api/chat','POST',{...selection,chatId:'test-chat',workspace,searchMode:'off',messages:[{role:'user',content}]});
+    const ask=async(content,workspace,options={})=>{
+      const response=await json('/api/chat','POST',{...selection,chatId:'test-chat',workspace,searchMode:'off',
+        messages:[{role:'user',content}],...options});
       assert.equal(response.status,200);
       return (await response.text()).trim().split('\n').map(line=>JSON.parse(line));
     };
@@ -266,6 +274,150 @@ test('Dabi integrates presets, workspace tools, preview, archive and scoped writ
     const archive=await fetch(base+'/api/workspace/export?'+scope);
     const files=unzipSync(new Uint8Array(await archive.arrayBuffer()));
     assert.equal(strFromU8(files['css/style.css']),afterManual.content);
+    const large='аб🙂\r\nZ\n'.repeat(7250);
+    const projectPathOnDisk=join(root,'data','projects.json');
+    const storedProject=async(path=projectPathOnDisk)=>
+      JSON.parse(await readFile(path,'utf8')).find(project=>project.id===id);
+    const fixtureFiles=[{path:'notes.txt',content:'Начало\r\n🙂target\nrepeat repeat\rКонец'},
+      {path:'large.txt',content:large},{path:'empty.txt',content:''}];
+    assert.equal((await json('/api/workspace','POST',{action:'write',chatId:'test-chat',projectId:id,files:fixtureFiles})).status,200);
+    const runTools=async(question,steps,options)=>{
+      workspaceSteps.set(question,steps);
+      const events=await ask(question,view,options);
+      return {events,replies:toolReplies.filter(reply=>reply.question===question).map(reply=>reply.result)};
+    };
+    const read=(path,range)=>['workspace_read',{path,...range}];
+    const patch=(args={})=>['workspace_patch',{path:'notes.txt',oldText:'target',newText:'новое',...args}];
+
+    await t.test('Workspace reads exact UTF-16 ranges and paginates with end',async()=>{
+      const original=fixtureFiles[0].content;
+      const {replies}=await runTools('Чтение диапазонов',[
+        read('notes.txt'),read('notes.txt',{offset:0}),read('notes.txt',{limit:3}),
+        read('notes.txt',{offset:8,limit:5}),read('notes.txt',{offset:original.length-1,limit:5}),
+        read('notes.txt',{offset:250000})
+      ]);
+      assert.deepEqual(replies.map(({file})=>[file.content,file.offset,file.end,file.truncated]),[
+        [original,0,original.length,false],[original,0,original.length,false],[original.slice(0,3),0,3,true],
+        [original.slice(8,13),8,13,true],[original.at(-1),original.length-1,original.length,false],
+        ['',original.length,original.length,false]
+      ]);
+      assert.equal(new Set(replies.map(({file})=>file.revision)).size,1);
+      const empty=await runTools('Пустой документ',[read('empty.txt',{offset:15})]);
+      assert.deepEqual([empty.replies[0].file.content,empty.replies[0].file.end,empty.replies[0].file.truncated],['',0,false]);
+      const shape=await runTools('Проверка границ чтения',[
+        read('notes.txt',{offset:-1}),read('notes.txt',{limit:48001}),read('notes.txt',{limit:0})
+      ]);
+      assert.deepEqual(shape.replies.map(({error})=>[error.code,error.field]),[
+        ['INVALID_TOOL_ARGUMENTS','offset'],['INVALID_TOOL_ARGUMENTS','limit'],['INVALID_TOOL_ARGUMENTS','limit']
+      ]);
+      const invalidOffset=await runTools('Некорректные смещения',[
+        read('notes.txt',{offset:250001}),read('notes.txt',{offset:1.5})
+      ]);
+      assert.deepEqual(invalidOffset.replies.map(({error})=>[error.code,error.field]),
+        [['INVALID_TOOL_ARGUMENTS','offset'],['INVALID_TOOL_ARGUMENTS','offset']]);
+      const nextPage=replies=>replies.at(-1).file.truncated&&read('large.txt',{offset:replies.at(-1).file.end,limit:48000});
+      const pages=await runTools('Последовательные страницы',[
+        read('large.txt',{limit:3}),nextPage,nextPage,nextPage,nextPage
+      ]);
+      assert.equal(pages.replies.map(({file})=>file.content).join(''),large);
+      assert.equal(pages.replies.at(-1).file.end,large.length);
+      assert.equal(pages.replies.at(-1).file.truncated,false);
+      assert.ok(pages.replies.every(({file})=>file.content.length<=32000));
+    });
+
+    await t.test('Workspace patch persists exactly once and confirms a write goal',async()=>{
+      const before=await storedProject();
+      const {events,replies}=await runTools('Измени файл notes.txt через фрагмент',[
+        read('notes.txt',{offset:9,limit:9}),patch(),patch(),read('notes.txt')
+      ]);
+      assert.equal(replies[1].ok,true);
+      assert.equal(replies[1].project.version,before.version+1);
+      assert.equal(replies[2].project.version,replies[1].project.version);
+      assert.equal(events.filter(e=>e.action==='patch'&&e.project).length,1);
+      assert.ok(!events.some(e=>e.action==='write'||e.text==='Уточняю операцию Workspace…'));
+      const confirmed=replies[3].file;
+      assert.equal(confirmed.content,fixtureFiles[0].content.replace('target','новое'));
+      assert.notEqual(confirmed.revision,replies[0].file.revision);
+      assert.equal(replies[1].project.files.find(file=>file.path===confirmed.path).revision,confirmed.revision);
+      assert.deepEqual((await storedProject()).files.find(file=>file.path===confirmed.path),
+        {path:confirmed.path,content:confirmed.content,revision:confirmed.revision},
+        'the read result and disk content must agree');
+    });
+
+    await t.test('Workspace rejects unverified, ambiguous, stale and unsafe patches',async()=>{
+      const before=await storedProject();
+      const {replies}=await runTools('Проверка фрагментов',[
+        patch({oldText:'новое'}),read('notes.txt'),patch(),patch({oldText:'repeat'}),
+        patch({path:'missing.txt'}),patch({oldText:''})
+      ]);
+      assert.deepEqual(replies.filter(reply=>!reply.ok).map(({error})=>error.code),[
+        'WORKSPACE_READ_REQUIRED','WORKSPACE_PATCH_NOT_FOUND','WORKSPACE_PATCH_AMBIGUOUS',
+        'WORKSPACE_FILE_NOT_FOUND','INVALID_TOOL_ARGUMENTS'
+      ]);
+      const uncovered=await runTools('Проверка прочитанной части',[
+        read('notes.txt',{offset:20}),patch({oldText:'новое'}),
+        ['workspace_write',{files:[{path:'notes.txt',content:'invalid replacement'}]}]
+      ]);
+      assert.deepEqual(uncovered.replies.slice(1).map(({error})=>error.code),
+        ['WORKSPACE_READ_REQUIRED','WORKSPACE_PARTIAL_READ']);
+      const unsafe=await runTools('Проверка изоляции',[patch({path:'../config.json'})]);
+      assert.equal(unsafe.replies[0].error.code,'INVALID_TOOL_ARGUMENTS');
+      const invalidUnicode=await runTools('Проверка целого символа',[
+        patch({oldText:'🙂'.slice(0,1)}),patch({newText:'🙂'.slice(1)})
+      ]);
+      assert.deepEqual(invalidUnicode.replies.map(({error})=>[error.code,error.field]),
+        [['INVALID_TOOL_ARGUMENTS','oldText'],['INVALID_TOOL_ARGUMENTS','newText']]);
+      const denied=await runTools('Проверка разрешений',[patch({oldText:'новое'})],{chatId:undefined});
+      assert.equal(denied.replies[0].error.code,'UNKNOWN_TOOL');
+      assert.ok(!calls.find(call=>call.messages.at(-1).content==='Проверка разрешений').tools?.some(tool=>tool.function.name==='workspace_patch'));
+      assert.equal((await json('/api/workspace','POST',{action:'patch',chatId:'test-chat',projectId:id,...patch()[1]})).status,400);
+      const failed=await runTools('Измени файл notes.txt, заменив отсутствующую строку',[read('notes.txt'),patch()]);
+      assert.equal(failed.replies[1].error.code,'WORKSPACE_PATCH_NOT_FOUND');
+      assert.ok(failed.events.some(e=>e.type==='validated_output'&&e.text.includes('Операция в Workspace не завершена')));
+      assert.ok(!failed.events.some(e=>e.action==='write'||e.text==='Уточняю операцию Workspace…'));
+      assert.deepEqual(await storedProject(),before);
+      const stale=await runTools('Проверка ревизии фрагмента',[
+        read('notes.txt'),
+        async([reply])=>{
+          const {path,content,revision}=reply.file;
+          assert.equal((await json('/api/workspace','POST',{action:'write',chatId:'test-chat',projectId:id,
+            files:[{path,content:content+'!',revision}]})).status,200);
+          return patch({oldText:'новое'});
+        }
+      ]);
+      assert.equal(stale.replies[1].error.code,'WORKSPACE_VERSION_CONFLICT');
+      assert.equal((await storedProject()).files.find(file=>file.path==='notes.txt').content,stale.replies[0].file.content+'!');
+    });
+
+    await t.test('Workspace patch leaves memory and disk intact when saving fails',async()=>{
+      const before=await storedProject();
+      const parked=join(root,'data','projects-test-original.json');
+      let blocked=false;
+      try {
+        const {events,replies}=await runTools('Измени файл notes.txt при сбое сохранения',[
+          read('notes.txt'),
+          async()=>{
+            await rename(projectPathOnDisk,parked);
+            await mkdir(projectPathOnDisk);
+            blocked=true;
+            return patch({oldText:'новое'});
+          },
+          patch({oldText:'новое'}),patch({oldText:'repeat'}),read('notes.txt')
+        ]);
+        assert.deepEqual(replies.slice(1,4).map(({error})=>error.code),
+          ['TOOL_EXECUTION_FAILED','TOOL_EXECUTION_FAILED','TOOL_OUTCOME_UNKNOWN']);
+        assert.ok(!events.some(event=>event.action==='patch'&&event.project));
+        assert.equal(replies[4].file.content,replies[0].file.content);
+        assert.equal(replies[4].file.revision,replies[0].file.revision);
+        assert.deepEqual(await storedProject(parked),before);
+      } finally {
+        if (blocked) {
+          await rmdir(projectPathOnDisk);
+          await rename(parked,projectPathOnDisk);
+        }
+      }
+      assert.deepEqual(await storedProject(),before);
+    });
     await stop();
   }finally{
     if(child?.exitCode===null){const exit=once(child,'exit');child.kill();await exit;}
