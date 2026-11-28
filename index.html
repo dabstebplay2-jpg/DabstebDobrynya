@@ -150,16 +150,19 @@
           <h3>Локальная Ollama</h3><p class="help">Для локальных моделей нужна запущенная Ollama.</p>
           <label class="field-label">Адрес Ollama <input id="ollamaUrl" type="url" placeholder="http://127.0.0.1:11434"></label>
           <div class="horizontal-actions"><button class="button primary" id="saveOllama">Сохранить</button><button class="button secondary" id="refreshOllama">Обновить модели</button></div><p class="inline-status" id="ollamaStatus"></p>
-          <div class="subheading">API-провайдеры <button id="providerAdd" class="button small secondary">+ Добавить</button></div>
+          <div class="subheading">API-провайдеры</div>
+          <div class="horizontal-actions"><button id="llamaProviderAdd" class="button small secondary">Подключить llama.cpp</button><button id="providerAdd" class="button small secondary">+ Добавить провайдера</button></div>
           <p class="help">Выберите протокол подключения. Каталог обновляется отдельно для каждого адреса и ключа.</p>
           <div id="providerList"></div>
           <form id="providerForm" class="provider-form hidden">
             <input id="providerId" type="hidden"><h4 id="providerFormHeading">Добавление провайдера</h4>
             <label class="field-label">Название <input id="providerName" required placeholder="Например: Polza AI"></label>
-            <label class="field-label">Протокол <select id="providerAdapter"><option value="openai">OpenAI Chat Completions / совместимый API</option><option value="polza">Polza AI</option><option value="anthropic">Anthropic Messages</option><option value="gemini">Google Gemini API</option><option value="ollama">Ollama API</option></select></label>
-            <label class="field-label">Base URL <input id="providerUrl" type="url" required placeholder="https://api.example.com/v1"></label>
-            <label class="field-label">API-ключ <input id="providerKey" type="password" placeholder="Ключ доступа" autocomplete="off"></label>
-            <label class="field-label">Модели вручную <small>(список ID через запятую)</small><textarea id="providerModels" rows="2" placeholder="model-id-1, model-id-2"></textarea></label>
+            <label class="field-label">Протокол <select id="providerAdapter"><option value="openai">OpenAI Chat Completions / совместимый API</option><option value="polza">Polza AI</option><option value="anthropic">Anthropic Messages</option><option value="gemini">Google Gemini API</option><option value="ollama">Ollama API</option><option value="llamacpp">llama.cpp · llama-server</option></select></label>
+            <label class="field-label">Адрес сервера (Base URL) <input id="providerUrl" type="url" required placeholder="https://api.example.com/v1"></label>
+            <label class="field-label">API-ключ <small>(необязательно)</small><input id="providerKey" type="password" placeholder="Ключ доступа" autocomplete="off"></label>
+            <label id="providerClearKeyRow" class="check-row hidden"><input id="providerClearKey" type="checkbox"><span>Удалить сохранённый ключ</span></label>
+            <label id="providerModelsRow" class="field-label">Модели вручную <small>(список ID через запятую)</small><textarea id="providerModels" rows="2" placeholder="model-id-1, model-id-2"></textarea></label>
+            <p id="llamaCatalogHelp" class="help hidden">Используйте адрес запущенного llama-server. Приложение получит список моделей автоматически. Параметры генерации доступны в разделе «Модели и пресеты».</p>
             <details class="connection-advanced"><summary>Дополнительные параметры</summary>
               <label class="field-label">Роль инструкций в совместимом API <select id="providerSystemRole"><option value="system">system</option><option value="developer">developer</option></select></label>
               <label class="field-label">Передача режима мышления <select id="providerModeParam"><option value="auto">По метаданным модели</option><option value="reasoning_effort">reasoning_effort</option><option value="reasoning">reasoning.effort</option><option value="polza_adaptive">Polza adaptive + effort_level</option><option value="thinking">thinking + budget_tokens</option><option value="anthropic_effort">Anthropic adaptive + effort</option><option value="gemini_level">Gemini thinkingLevel</option><option value="gemini_budget">Gemini thinkingBudget</option><option value="enable_thinking">enable_thinking</option><option value="off">Не отправлять параметр</option></select></label>

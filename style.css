@@ -1061,6 +1061,10 @@ dialog::backdrop {
 .provider-card .horizontal-actions .button {
   padding:7px 10px
 }
+.provider-card .button[aria-disabled="true"] {
+  opacity:.65;
+  cursor:wait
+}
 .provider-form {
   border:1px solid var(--line);
   padding:18px;

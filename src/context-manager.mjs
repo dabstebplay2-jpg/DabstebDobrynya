@@ -24,14 +24,14 @@ export function taskPreferences(raw,fields=[...taskFields,...billingFields]) {
   return result;
 }
 
-export function resolveLimits({local,runtimeWindow,modelWindow,profile,dialog,maxOutput,canLimitOutput}) {
+export function resolveLimits({local,runtimeWindow,serverWindow,modelWindow,profile,dialog,maxOutput,canLimitOutput}) {
   const prefs={...taskPreferences(profile),...taskPreferences(dialog)};
   const configured=prefs.taskContext||profile.contextWindow;
-  const baseline=number(runtimeWindow)|| (local?4096:(number(modelWindow)||16384));
-  const window=Math.min(configured||baseline,number(modelWindow)||2000000);
+  const baseline=number(serverWindow)||number(runtimeWindow)|| (local?4096:(number(modelWindow)||16384));
+  const window=Math.min(configured||baseline,number(serverWindow)||2000000,number(modelWindow)||2000000);
   const requested=prefs.taskOutput||profile.maxOutput||(local?2048:4096);
   const output=Math.min(requested,number(maxOutput)||262144,Math.max(16,Math.floor(window/2)));
-  return {window,windowSource:local?(configured?'configured':runtimeWindow?'ollama':'local-default'):
+  return {window,windowSource:local?(serverWindow&&window!==configured?'llamacpp':configured?'configured':runtimeWindow?'ollama':'local-default'):
       configured?'policy':modelWindow?'metadata':'estimate',
     output,outputEnforced:!!canLimitOutput,auto:prefs.taskContinuation==='auto',
     maxSteps:prefs.taskMaxSteps||8,seconds:prefs.taskSeconds||300,
@@ -64,7 +64,8 @@ export function providerUsage(packet,adapter) {
     return {input:input===undefined?undefined:input+(number(usage.cache_read_input_tokens)||0)+(number(usage.cache_creation_input_tokens)||0),
       output:number(usage.output_tokens),reasoning:number(usage.output_tokens_details?.reasoning_tokens)};
   }
-  return {input:number(usage.prompt_tokens),output:number(usage.completion_tokens),
+  return {input:number(usage.prompt_tokens),output:number(usage.completion_tokens) ??
+      (adapter==='llamacpp'?number(packet.timings?.predicted_n):undefined),
     reasoning:number(usage.completion_tokens_details?.reasoning_tokens??usage.reasoning_tokens)};
 }
 
@@ -134,7 +135,7 @@ export function fitContext(messages,tools,limits,scale=1) {
 }
 
 export function overflowError(error) {
-  return /context_length_exceeded|context.window|maximum.context|too many input tokens|prompt (?:is )?too long|input length exceeds/is
+  return /context_length_exceeded|exceed_context_size|context.window|maximum.context|too many input tokens|prompt (?:is )?too long|input length exceeds|exceeds? (?:the )?available context size/is
     .test(String(error?.detail||'')+' '+String(error?.message||''));
 }
 

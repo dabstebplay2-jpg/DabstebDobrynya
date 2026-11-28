@@ -8,7 +8,7 @@ const phases = Object.keys(phaseLabels);
 const roles = ['answer','plan','verify','recovery'];
 const statuses = ['running','completed','failed','cancelled','paused'];
 const counts = ['input','output','total','reasoning'];
-const timings = ['loadMs','promptMs','decodeMs','promptEvaluated'];
+const timings = ['loadMs','promptMs','decodeMs','promptEvaluated','decodeTokens','generationRate'];
 const reasons = ['length','steps','context','budget','pricing','timeout','stopped','interrupted','provider',
   'network','server','internal','storage','reasoning','ollama','gpu','tool','unknown'];
 const issueNames = ['SEARCH_FAILED','TOOL_ERROR','INVALID_TOOL_ARGUMENTS','INVALID_TOOL_JSON','TOOL_NOT_AVAILABLE',
@@ -20,6 +20,7 @@ const count = value => Number.isSafeInteger(value)&&value>=0?value:null;
 const ms = value => Math.round(Math.max(0,value));
 const label = (value,length) => typeof value==='string'?value.replace(/[\x00-\x1f\x7f]/g,'').slice(0,length):'';
 const id = value => typeof value==='string'&&/^[\w-]{1,80}$/u.test(value)?value:'';
+const finishCode = value => typeof value==='string'&&/^[\w-]{1,64}$/u.test(value)?value:undefined;
 const pick = (object,keys,parse) => Object.fromEntries(keys.flatMap(key=>{
   const value=parse(object?.[key]);
   return value===null?[]:[[key,value]];
@@ -35,6 +36,12 @@ export function unionMs(intervals) {
 }
 
 export function providerTimings(packet,adapter) {
+  if (adapter==='llamacpp') {
+    const timing=packet.timings;
+    return pick({promptMs:timing?.prompt_ms,decodeMs:timing?.predicted_ms,
+      promptEvaluated:timing?.prompt_n,decodeTokens:timing?.predicted_n,
+      generationRate:timing?.predicted_per_second},timings,number);
+  }
   if (adapter!=='ollama') return {};
   const result=Object.fromEntries(Object.entries({loadMs:packet.load_duration,promptMs:packet.prompt_eval_duration,
     decodeMs:packet.eval_duration}).filter(([,value])=>number(value,1e15)!==null)
@@ -48,7 +55,7 @@ export function createGenerationStats(start,clock=()=>performance.now()) {
   const calls=[], intervals=new Map(), active=new Map(), issues={};
   const tools={calls:0,success:0,errors:0,retries:0};
   const search={};
-  let firstProviderMs=null;
+  let firstProviderMs=null, modelFinishReason;
   const elapsed=()=>Math.max(0,clock()-start);
   function span(phase,from,to=elapsed()) {
     if (!intervals.has(phase)) intervals.set(phase,[]);
@@ -104,21 +111,24 @@ export function createGenerationStats(start,clock=()=>performance.now()) {
         timing(value) {Object.assign(call.timing,value);}
       });
       call.status='completed';
+      call.finishReason=finishCode(result?.finishReason);
+      if (role==='answer'&&call.finishReason) modelFinishReason=call.finishReason;
       return result;
     } catch (error) {
-      call.status='failed';
+      call.status=['AbortError','ClientDisconnected'].includes(error.name)?'cancelled':'failed';
       throw error;
     } finally {
       call.durationMs=ms(elapsed()-from);
       span(role,from);
       if (call.usage.total===undefined&&call.usage.input!==undefined&&call.usage.output!==undefined) {
         call.usage.total=call.usage.input+call.usage.output;
+        call.totalCalculated=true;
       }
       progress?.();
     }
   }
   function snapshot(identity,status='running',reason) {
-    return {version:1,...identity,status,reason,totalMs:ms(elapsed()),firstProviderMs,calls:[...calls],
+    return {version:1,...identity,status,reason,modelFinishReason,totalMs:ms(elapsed()),firstProviderMs,calls:[...calls],
       phases:Object.fromEntries([...intervals].map(([key,rows])=>[key,unionMs(rows)])),
       tools:{...tools},issues:{...issues},search:{...search}};
   }
@@ -129,10 +139,13 @@ export function cleanGenerationStats(raw) {
   if (raw?.version!==1||!statuses.includes(raw.status)) return null;
   const calls = (Array.isArray(raw.calls)?raw.calls:[]).slice(0,64).filter(call=>roles.includes(call?.role)).map(call=>({
     role:call.role,retry:call.retry===true,status:['running','completed','cancelled'].includes(call.status)?call.status:'failed',
+    ...(finishCode(call.finishReason)?{finishReason:call.finishReason}:{}),
+    ...(call.totalCalculated===true?{totalCalculated:true}:{}),
     ...pick(call,['offsetMs','durationMs','firstFragmentMs'],number),usage:pick(call.usage,counts,count),
     timing:pick(call.timing,timings,number)
   }));
   return {version:1,status:raw.status,...(reasons.includes(raw.reason)?{reason:raw.reason}:{}),
+    ...(finishCode(raw.modelFinishReason)?{modelFinishReason:raw.modelFinishReason}:{}),
     ...pick(raw,['totalMs','clientTotalMs','firstProviderMs','firstVisibleMs'],number),
     requestId:id(raw.requestId),taskId:id(raw.taskId),modelId:label(raw.modelId,180),
     modelName:label(raw.modelName,120),provider:label(raw.provider,120),
@@ -154,7 +167,15 @@ export function summarizeGeneration(stats) {
     return {value:duration?1000*tokens/duration:null,partial:known.length>0&&known.length<calls.length,ms:duration||null};
   };
   const load=calls.filter(call=>number(call.timing.loadMs)!==null);
-  return {tokens,generation:rate(call=>call.usage.output,'decodeMs'),prompt:rate(call=>call.timing.promptEvaluated,'promptMs'),
+  const generation=rate(call=>call.timing.decodeTokens??call.usage.output,'decodeMs');
+  const nativeRates=calls.filter(call=>call.timing.generationRate>0);
+  const generationNative=nativeRates.length===1&&(calls.length===1||generation.value===null);
+  if (generationNative) {
+    generation.value=nativeRates[0].timing.generationRate;
+    generation.partial=calls.length>1;
+  }
+  return {tokens,generation,generationNative,totalCalculated:calls.some(call=>call.totalCalculated),
+    prompt:rate(call=>call.timing.promptEvaluated,'promptMs'),
     loadMs:load.length?load.reduce((sum,call)=>sum+call.timing.loadMs,0):null,
     loadPartial:load.length>0&&load.length<calls.length,modelRetries:calls.filter(call=>call.retry).length};
 }

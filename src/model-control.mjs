@@ -10,7 +10,7 @@ const choiceKeys = ['reasoningMode','thinkingMode','reasoningBudget'];
 const adapterControls = {
   ollama:['ollama'], openai:['reasoning_effort','reasoning','enable_thinking','thinking'],
   polza:['reasoning','polza_adaptive'], anthropic:['thinking','anthropic_effort'],
-  gemini:['gemini_level','gemini_budget']
+  gemini:['gemini_level','gemini_budget'], llamacpp:['reasoning_effort']
 };
 
 const integer = value => Number.isSafeInteger(value);

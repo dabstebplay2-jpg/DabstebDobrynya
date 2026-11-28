@@ -1,6 +1,6 @@
 import {catalogReasoning,reasoningCapability,cleanReasoningBudget} from './model-control.mjs';
 
-export const ADAPTERS = ['openai', 'polza', 'anthropic', 'gemini', 'ollama'];
+export const ADAPTERS = ['openai', 'polza', 'anthropic', 'gemini', 'ollama', 'llamacpp'];
 export const REASONING_CONTROLS = ['auto','off','reasoning_effort','reasoning','polza_adaptive','thinking','enable_thinking','anthropic_effort','gemini_level','gemini_budget','ollama'];
 export const REASONING_MODES = ['none','minimal','low','medium','high','xhigh','max','on'];
 export const CAPABILITIES = ['text','imageInput','imageOutput','audioInput','audioOutput','videoInput','videoOutput','tools','reasoning'];
@@ -25,6 +25,36 @@ export function endpoint(base, path) {
   const url = new URL(base);
   url.pathname = url.pathname.replace(/\/$/, '') + path;
   return url.href;
+}
+
+export function llamaBaseUrl(base) {
+  const url = new URL(base);
+  if (!['http:','https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+    throw Error('Укажите HTTP(S) адрес llama-server без учётных данных, параметров и фрагмента.');
+  }
+  const path = url.pathname.replace(/\/+$/, '');
+  url.pathname = path.endsWith('/v1') ? path : path + '/v1';
+  return url.href;
+}
+
+function llamaServerEndpoint(provider,path) {
+  const url = new URL(provider.baseUrl);
+  url.pathname = url.pathname.replace(/\/v1\/?$/, '') + path;
+  return url;
+}
+
+export async function checkProvider(provider, {fetcher=fetch,signal=AbortSignal.timeout(6500)}={}) {
+  if (adapterFor(provider)==='llamacpp') {
+    const response = await fetcher(llamaServerEndpoint(provider,'/health'),
+      {headers:headersFor(provider),signal,redirect:'error'});
+    // A proxy may expose only the OpenAI API.
+    if (![404,405].includes(response.status)) {
+      if (response.status===503) throw Error('llama-server ещё загружает модель или временно недоступен (HTTP 503).');
+      if (!response.ok) throw Error('Проверка llama-server · HTTP '+response.status);
+      if ((await response.json())?.status!=='ok') throw Error('llama-server вернул неизвестный статус готовности.');
+    }
+  }
+  return fetchCatalog(provider,{fetcher,signal});
 }
 
 export function headersFor(provider) {
@@ -96,6 +126,7 @@ export function catalogRecord(raw, adapter) {
     developer:typeof developer === 'string' ? developer.slice(0,100) : '',
     ...(adapter==='ollama' && typeof raw.details?.family==='string' ? {family:raw.details.family} : {}),
     ...(parameters ? {parameters:parameters.filter(value=>typeof value==='string')} : {}),
+    ...(adapter==='llamacpp' ? {runtimeContext:tokens(raw.meta?.n_ctx)} : {}),
     ...(adapter==='ollama' && typeof raw.parameters==='string' ?
       {runtimeContext:tokens(Number(raw.parameters.match(/^\s*num_ctx\s+(\d+)/m)?.[1]))}:{}),
     ...(adapter==='gemini' ? {sampling:Object.keys({temperature:0,topP:0,topK:0}).filter(key=>typeof raw[key]==='number')} : {}),
@@ -111,6 +142,7 @@ export function catalogRecord(raw, adapter) {
       reasoning
     },
     contextWindow:tokens(firstKnown(raw.context_length, raw.context_window, raw.inputTokenLimit, raw.max_input_tokens,
+      adapter==='llamacpp'?raw.meta?.n_ctx_train:null,
       Object.entries(raw.model_info || {}).find(([key]) => key.endsWith('.context_length'))?.[1])),
     maxOutput:tokens(firstKnown(raw.max_completion_tokens, raw.outputTokenLimit, raw.max_tokens)),
     reasoning:catalogReasoning(raw,adapter,{control,modes:[...new Set(reasoningModes)],visible})
@@ -149,6 +181,7 @@ export function effectiveModel(provider, model, detail) {
   const manual = Object.hasOwn(provider.modelOverrides || {},model) ? provider.modelOverrides[model] : {};
   const known = Object.fromEntries(Object.entries(detail?.capabilities || {}).filter(([,v])=>v!=null));
   const capabilities = { ...saved?.capabilities,...known,...manual.capabilities };
+  if (adapter==='llamacpp' && known.tools===false) capabilities.tools=false;
   const manualModes = modesOf(provider.modeOverrides);
   const modes = manual.reasoning?.modes ?? (manualModes.length?manualModes:null) ??
     (detail?.reasoning?.modes?.length ? detail.reasoning.modes : saved?.reasoning?.modes) ?? [];
@@ -204,7 +237,10 @@ export async function fetchCatalog(provider, {fetcher=fetch, signal=AbortSignal.
     if (!reply.ok) throw Error('Не удалось получить каталог · HTTP '+reply.status);
     const document = await reply.json();
     const records = Array.isArray(document)?document:document?.data??document?.models;
-    if (!Array.isArray(records)) throw Error('API вернул каталог в неизвестном формате.');
+    if (!Array.isArray(records) || (adapter==='llamacpp' &&
+        (!Array.isArray(document?.data) || records.some(raw=>typeof raw?.id!=='string'||!raw.id.trim()||raw.id.length>500)))) {
+      throw Error('API вернул каталог в неизвестном формате.');
+    }
     for (const raw of records) {
       const model = catalogRecord(raw,adapter);
       if (model) models.set(model.id,model);
@@ -216,6 +252,31 @@ export async function fetchCatalog(provider, {fetcher=fetch, signal=AbortSignal.
 
 export async function fetchModelInfo(provider, id, {fetcher=fetch,signal=AbortSignal.timeout(6500)}={}) {
   const adapter = adapterFor(provider);
+  if (adapter==='llamacpp') {
+    const url=llamaServerEndpoint(provider,'/props');
+    url.searchParams.set('model',id);
+    const [models,props] = await Promise.all([
+      fetchCatalog(provider,{fetcher,signal}),
+      fetcher(url,{headers:headersFor(provider),signal,redirect:'error'})
+        .then(response=>response.ok?response.json():null).catch(()=>null)
+    ]);
+    const record=models.find(model=>model.id===id);
+    if (!record || !props || (props.model_alias && props.model_alias!==id)) return record;
+    const caps=props.chat_template_caps || {};
+    const tools=caps.supports_tools===false||caps.supports_tool_calls===false ? false :
+      caps.supports_tools===true&&caps.supports_tool_calls===true ? true : record.capabilities.tools;
+    const levels=modesOf(caps.reasoning_effort_levels).filter(mode=>!['none','on'].includes(mode));
+    const rejected=listOrNull(caps.reasoning_effort_rejected) || [];
+    const efforts=[...(caps.supports_reasoning_effort===true&&!rejected.includes('none')?['none']:[]),
+      ...levels.filter(level=>!rejected.includes(level))];
+    return {...record,
+      runtimeContext:tokens(props.default_generation_settings?.n_ctx) ?? record.runtimeContext,
+      capabilities:{...record.capabilities, tools,
+        imageInput:firstKnown(supported(props.modalities?.vision),record.capabilities.imageInput),
+        reasoning:efforts.length?true:record.capabilities.reasoning},
+      reasoning:efforts.length?{...record.reasoning,source:'provider_metadata',control:'reasoning_effort',modes:efforts}:record.reasoning
+    };
+  }
   const path = (adapter==='polza'?id.split('/').map(encodeURIComponent).join('/'):encodeURIComponent(id));
   const response = await fetcher(endpoint(provider.baseUrl,adapter==='ollama'?'/api/show':'/models/'+path),{
     headers:adapter==='polza'?{'Content-Type':'application/json'}:headersFor(provider),signal,redirect:'error',

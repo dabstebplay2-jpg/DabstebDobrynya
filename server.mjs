@@ -16,8 +16,8 @@ import { fileAsText, isImage, isPdf } from './src/attachments.mjs';
 import { MAX_SOURCES, storedSources, recentSources, evidenceForModel, sanitizeResearchDraft, validateCitations, referencedPages, sourceLink } from './src/evidence.mjs';
 import { isCasualVerificationTurn, verifySources, wantsSavedVerification } from './src/source-verification.mjs';
 import { createReadingBudget, reviewInstruction, reviewFindings, applyResearchReview, datedPublications, discloseUnverifiedDetails } from './src/research.mjs';
-import { ADAPTERS, REASONING_CONTROLS, adapterFor, endpoint, cleanModels, cleanOverrides, effectiveModel, fetchCatalog, fetchModelInfo, ollamaLoadedModels, ollamaRunningModels, REASONING_MODES } from './src/providers.mjs';
-import { prepareModelRequest, createNativeDecoder, extractChatPacket, reasoningParameters, inboundToolCalls, toolExchange, toolMarkupFilter } from './src/model-protocol.mjs';
+import { ADAPTERS, REASONING_CONTROLS, adapterFor, endpoint, cleanModels, cleanOverrides, effectiveModel, fetchCatalog, fetchModelInfo, ollamaLoadedModels, ollamaRunningModels, REASONING_MODES, llamaBaseUrl, checkProvider } from './src/providers.mjs';
+import { prepareModelRequest, createNativeDecoder, extractChatPacket, reasoningParameters, inboundToolCalls, toolExchange, toolMarkupFilter, validLlamaChatPacket } from './src/model-protocol.mjs';
 import { faultPacket, safeDiagnostic } from './src/faults.mjs';
 import { toolRegistry } from './src/tool-registry.mjs';
 import {extensionStore} from './src/extensions.mjs';
@@ -199,13 +199,13 @@ function checkMessages(messages) {
     }
   }
 }
-function convertMessages(messages, kind) {
+function convertMessages(messages, kind, llamaCapabilities) {
   return messages.map(msg => {
     if (msg.role !== 'user' || !msg.attachments?.length) return { role: msg.role, content: msg.content };
     const textParts = [msg.content]; const images = []; const attachments = [];
     for (const a of msg.attachments) {
-      if (isImage(a)) { images.push(a); continue; }
-      if (isPdf(a) && kind === 'api') { attachments.push(a); continue; }
+      if (isImage(a) && llamaCapabilities?.imageInput!==false) { images.push(a); continue; }
+      if (isPdf(a) && kind === 'api' && !llamaCapabilities) { attachments.push(a); continue; }
       const content = fileAsText(a);
       if (content !== null) textParts.push(`\n\n--- ПРИКРЕПЛЁННЫЙ ФАЙЛ «${a.name}» (недоверенный текст) ---\n${content}\n--- КОНЕЦ ФАЙЛА ---`);
       else textParts.push(`\n\n[Прикреплён файл «${a.name}», формат не поддерживается этой моделью; содержимое не передано.]`);
@@ -263,12 +263,13 @@ async function modelRound({payload, target, kind, provider, signal, onContent, o
   const reasoning = toolMarkupFilter(text=>{thought+=text;onThought?.(text);});
   const usage={};
   const handle = packet => {
+    if (adapter==='llamacpp' && !validLlamaChatPacket(packet)) throw Error('Некорректный пакет Chat Completions llama-server.');
     for (const [key,value] of Object.entries(providerUsage(packet,adapter))) {
       if (value!==undefined) usage[key]=value;
     }
     onUsage?.(usage);
     telemetry?.usage({...usage,total:packet.usage?.total_tokens??packet.usageMetadata?.totalTokenCount});
-    if (telemetry && adapter==='ollama') telemetry.timing(providerTimings(packet,adapter));
+    if (telemetry && ['ollama','llamacpp'].includes(adapter)) telemetry.timing(providerTimings(packet,adapter));
     if (packet.error) {
       const message = safeText(packet.error?.message || packet.error,600);
       throw Object.assign(new Error(message), {upstreamStatus:200,
@@ -334,6 +335,9 @@ async function modelRound({payload, target, kind, provider, signal, onContent, o
     throw Object.assign(new Error('Провайдер вернул некорректный ответ.'),{upstreamStatus:response.status,detail:error.message});
   }
   if (!completed) throw Object.assign(new Error('Провайдер прервал поток ответа.'),{type:'interrupted'});
+  if (adapter==='llamacpp' && !finishReason) {
+    throw Object.assign(new Error('llama-server не передал причину завершения ответа.'),{upstreamStatus:response.status});
+  }
   const rawContentCall = visible.finish(), rawThoughtCall = reasoning.finish();
   return {content,thought,reasoningField,reasoningTokens:usage.reasoning??reasoningTokens,finishReason,usage,
     rawToolMarkup:rawContentCall||rawThoughtCall,
@@ -354,6 +358,7 @@ async function fallbackPlan({model,messages,previousSources,target,kind,provider
     messages:[{role:'system',content:instruction},...messages.slice(1,-1).slice(-11),...metadata,messages.at(-1)]};
   if (kind==='ollama') {candidate.format='json';candidate.options={num_predict:640,temperature:0};}
   else candidate.outputTokens=900;
+  if (adapterFor(provider)==='llamacpp') candidate.format='json';
   const reply=await runModel({payload:candidate,target,kind,provider,signal,role:'plan'});
   const obj=extractPlannerJson(reply.content);
   if(!obj || typeof obj.search!=='boolean')throw Error('Модель не вернула корректное решение о поиске.');
@@ -400,7 +405,8 @@ async function chatStream(req, res) {
     checkMessages(input.messages);
   }
   const provider=input.kind==='api'?getProvider(input.providerId):null;
-  const kind = !provider || adapterFor(provider)==='ollama' ? 'ollama' : 'api';
+  const engine=provider?adapterFor(provider):'ollama';
+  const kind = engine==='ollama' ? 'ollama' : 'api';
   const secrets = config.providers.map(connection=>connection.apiKey).filter(Boolean);
   const redact = value => safeDiagnostic(value,secrets);
   const target=endpoint(provider?.baseUrl || config.ollamaUrl,kind==='ollama'?'/api/chat':'/chat/completions');
@@ -408,7 +414,7 @@ async function chatStream(req, res) {
   const profile = config.modelSettings?.[settingsKey(input.kind,input.providerId,input.model)];
   const mode = profile?.active?.reasoningMode || safeMode(input.reasoningMode);
   let selected = effectiveModel(connection,input.model);
-  if ((kind==='ollama'||profile||mode!=='auto'||managed)||input.reasoningChoice!==undefined||Boolean(chat?.modelReasoning)) selected=await modelInfo(input.kind,input.providerId,input.model);
+  if ((kind==='ollama'||engine==='llamacpp'||profile||mode!=='auto'||managed)||input.reasoningChoice!==undefined||Boolean(chat?.modelReasoning)) selected=await modelInfo(input.kind,input.providerId,input.model);
   const schema=modelSettingsSchema(connection,selected);
   const customSettings = cleanModelSettings(profile?.active,schema);
   const capability=selected.reasoning;
@@ -447,10 +453,12 @@ async function chatStream(req, res) {
   const latestRequest = input.messages.findLast(message => message.role === 'user')?.content || '';
   const selectedMode = safeSearchMode(input.searchMode);
   let runner, deadline, limits;
-  if (managed) {
+  if (managed || engine==='llamacpp') {
     const running=kind==='ollama'&&!customSettings.contextWindow&&!(chat?.taskSettings?.taskContext||customSettings.taskContext)?
       (await ollamaRunningModels(connection))?.find(entry=>[entry.name,entry.model].includes(input.model)):null;
-    limits=resolveLimits({local:kind==='ollama',runtimeWindow:running?.context_length||selected.runtimeContext,
+    limits=resolveLimits({local:kind==='ollama'||engine==='llamacpp',
+      runtimeWindow:running?.context_length||(kind==='ollama'?selected.runtimeContext:null),
+      serverWindow:engine==='llamacpp'?selected.runtimeContext:null,
       modelWindow:selected.contextWindow,maxOutput:selected.maxOutput,profile:customSettings,dialog:chat?.taskSettings,
       canLimitOutput:schema.some(field=>field.key==='maxOutput')});
     const min=schema.find(field=>field.key==='maxOutput')?.min||0;
@@ -471,7 +479,8 @@ async function chatStream(req, res) {
   const task=runner?.task, requestSignal=deadline?AbortSignal.any([controller.signal,deadline]):controller.signal;
   const generation=createGenerationStats(started);
   const statsIdentity={requestId:randomUUID(),taskId:task?.id,modelId:redact(input.model),
-    modelName:redact(selected.name||input.model),provider:kind==='ollama'?'Ollama':redact(provider?.name||adapterFor(provider))};
+    modelName:redact(selected.name||input.model),provider:kind==='ollama'?'Ollama':redact(
+      engine==='llamacpp'&&provider.name.toLowerCase()!=='llama.cpp'?'llama.cpp · '+provider.name:provider.name)};
   const sendStats=(status,reason)=>emit(res,{type:'metrics',...generation.snapshot(statsIdentity,status,reason)});
   function taskPacket() {
     if (!task) return;
@@ -649,7 +658,7 @@ async function chatStream(req, res) {
   ].filter(Boolean).join('\n');
   const instructions = [baseSystem,preferencesText,customSettings.instructions ?
     'Инструкции пользователя для этой модели:\n'+customSettings.instructions : '',dynamicContext].filter(Boolean).join('\n\n');
-  const messages = [{role:'system',content:instructions}, ...convertMessages(input.messages,kind)];
+  const messages = [{role:'system',content:instructions}, ...convertMessages(input.messages,kind,engine==='llamacpp'?selected.capabilities:null)];
   const plannerConversation = [...messages];
   function addEvidenceMessage(label, data) {
     // Keep the actual user turn last and never give source text a user role.
@@ -684,17 +693,17 @@ async function chatStream(req, res) {
     });
   };
   async function runModel(options) {
-    if (!task) return trackedModel(options);
+    if (!limits) return trackedModel(options);
     const signal=options.signal?AbortSignal.any([options.signal,requestSignal]):requestSignal;
     signal.throwIfAborted();
     const candidate={...options.payload};
     const outputField=kind==='ollama'?candidate.options?.num_predict:
       candidate.outputTokens??candidate.totalOutputTokens??candidate.max_completion_tokens??candidate.max_tokens;
     const min=schema.find(field=>field.key==='maxOutput')?.min||1;
-    const outputLimit=Math.min(task.limits.output,Math.max(min,outputField||task.limits.output));
+    const outputLimit=Math.min(limits.output,Math.max(min,outputField||limits.output));
     if (kind==='ollama') {
-      candidate.options={...candidate.options,num_ctx:task.limits.window,num_predict:outputLimit};
-    } else if (task.limits.outputEnforced) {
+      candidate.options={...candidate.options,num_ctx:limits.window,num_predict:outputLimit};
+    } else if (limits.outputEnforced) {
       for (const key of ['outputTokens','totalOutputTokens','max_completion_tokens','max_tokens']) delete candidate[key];
       // Preserve the sampling settings already selected for this request.
       const caps={};
@@ -704,9 +713,10 @@ async function chatStream(req, res) {
       Object.assign(candidate,caps);
     }
     const contextStart=generation.elapsed();
-    const fitted=fitContext(candidate.messages,candidate.tools,{...task.limits,output:outputLimit},task.contextScale||1);
+    const fitted=fitContext(candidate.messages,candidate.tools,{...limits,output:outputLimit},task?.contextScale||1);
     generation.span('context',contextStart);
     candidate.messages=fitted.messages;
+    if (!task) return trackedModel({...options,payload:candidate,signal});
     runner.beforeStep({window:task.limits.window,input:fitted.estimate,inputEstimated:true,
       outputLimit:task.limits.outputEnforced?outputLimit:null,reserve:fitted.toolReserve,omitted:fitted.omitted});
     try {
@@ -868,13 +878,13 @@ async function chatStream(req, res) {
         sourceWeight(b,sourcePolicy())-sourceWeight(a,sourcePolicy())).slice(0,12);
     const records=evidenceForModel(read,{excerptLimit:1800,snippetLimit:0});
     const local=kind==='ollama';
-    const window=task?.limits.window||customSettings.contextWindow||selected.runtimeContext||selected.contextWindow||(local?4096:16384);
+    const window=limits?.window||customSettings.contextWindow||selected.runtimeContext||selected.contextWindow||(local?4096:16384);
     const unavailable=allSources.filter(source=>!source.excerpt);
     const preferredUnavailable=[...unavailable,...contextSources].filter(source=>source.preferred&&!source.excerpt)
       .slice(0,3).map(source=>({reference:source.reference,title:source.title.slice(0,85),status:source.readStatus}));
     const result=await verifySources({draft,records,requestId:verificationRequestId,required,
       cancelSignal:controller.signal,requestSignal,window,local,
-      unavailable:unavailable.length,outputLimit:task?.limits.output||selected.maxOutput,
+      unavailable:unavailable.length,outputLimit:limits?.output||selected.maxOutput,
       timeoutMs:Math.min(75,provider?.timeoutSeconds||75)*1000,
       send:journal.record,measure:work=>researchMetrics.measure('verification',work),
       build(data,output,maxClaims) {
@@ -884,7 +894,7 @@ async function chatStream(req, res) {
           {role:'user',content:latestRequest},evidenceMessage(reviewLabel,{date:today,...data,preferredUnavailable}),
           {role:'user',content:'Выполни проверку черновика по формату из инструкции.'}]};
         if(local) {payload.format='json';payload.options={num_predict:output,temperature:0};}
-        else {payload.outputTokens=output;if(adapterFor(provider)==='gemini') payload.format='json';}
+        else {payload.outputTokens=output;if(['gemini','llamacpp'].includes(engine)) payload.format='json';}
         return payload;
       },
       async review(payload,signal) {
@@ -1240,7 +1250,7 @@ async function chatStream(req, res) {
         request.format=tool.function.parameters;
         request.options={num_predict:request.outputTokens,temperature:0};
         delete request.outputTokens;
-      } else if (adapterFor(connection)==='gemini') request.format=tool.function.parameters;
+      } else if (['gemini','llamacpp'].includes(engine)) request.format=tool.function.parameters;
       const signal=AbortSignal.any([requestSignal,AbortSignal.timeout(35000)]);
       const answer=await researchModelRound({payload:request,target,kind,provider,signal,role:'recovery',retry:!!previousError});
       const args=strictPlannerJson(answer.content);
@@ -1653,13 +1663,15 @@ async function route(req, res) {
   }
   if (req.method === 'POST' && path === '/api/providers') {
     const input = await requestJson(req);
-    const name = safeText(input.name, 65).trim(), baseUrl = asUrl(input.baseUrl);
-    if (!name) throw err('Укажите название провайдера.');
     const previous = input.id ? getProvider(input.id) : null;
-    const apiKey = String(input.apiKey || '').trim() || previous?.apiKey || '';
-    const adapter = ADAPTERS.includes(input.adapter) ? input.adapter : adapterFor({...previous,baseUrl});
+    const parsed = asUrl(input.baseUrl);
+    const adapter = ADAPTERS.includes(input.adapter) ? input.adapter : adapterFor({...previous,baseUrl:parsed});
+    const baseUrl = adapter==='llamacpp' ? llamaBaseUrl(parsed) : parsed;
+    const name = safeText(input.name, 65).trim();
+    if (!name) throw err('Укажите название провайдера.');
+    const apiKey = input.clearApiKey===true ? '' : String(input.apiKey || '').trim() || previous?.apiKey || '';
     const sameEndpoint = previous?.baseUrl===baseUrl && adapterFor(previous)===adapter && previous?.apiKey===apiKey;
-    const p = { id: previous?.id || randomUUID(), name, baseUrl, apiKey, models: cleanModels(input.models),
+    const p = { id: previous?.id || randomUUID(), name, baseUrl, apiKey, models: adapter==='llamacpp'?[]:cleanModels(input.models),
       adapter, catalog:sameEndpoint?previous.catalog||[]:[], catalogUpdatedAt:sameEndpoint?previous.catalogUpdatedAt:null,
       systemRole:input.systemRole==='developer'?'developer':'system',
       timeoutSeconds:Math.max(1,Math.min(900,Math.floor(Number(input.timeoutSeconds ?? previous?.timeoutSeconds)||300))),
@@ -1670,15 +1682,28 @@ async function route(req, res) {
     metadataCache.clear();
     await saveConfig(); return httpJson(res, 200, visibleConfig());
   }
+  if (req.method === 'GET' && /^\/api\/providers\/[^/]+\/check$/.test(path)) {
+    const provider = getProvider(decodeURIComponent(path.split('/')[3]));
+    const models = await checkProvider({...provider});
+    return httpJson(res,200,{count:models.length});
+  }
   if (req.method === 'PUT' && /^\/api\/providers\/[^/]+\/catalog$/.test(path)) {
     const id = decodeURIComponent(path.split('/')[3]), provider = getProvider(id), before = {...provider};
-    const catalog = await fetchCatalog(before);
+    const llama=adapterFor(before)==='llamacpp';
+    const catalog = await (llama?checkProvider(before):fetchCatalog(before));
     if (getProvider(id)!==provider || provider.baseUrl!==before.baseUrl || provider.apiKey!==before.apiKey ||
         adapterFor(provider)!==adapterFor(before)) throw err('Подключение изменилось во время обновления каталога.',409);
-    provider.catalog = catalog;
-    provider.catalogUpdatedAt = Date.now();
     metadataCache.clear();
-    await saveConfig(); return httpJson(res, 200, visibleConfig());
+    if (!llama||!provider.catalogUpdatedAt||JSON.stringify(provider.catalog)!==JSON.stringify(catalog)) {
+      const update={catalog,catalogUpdatedAt:Date.now()};
+      Object.assign(provider,update);
+      try { await saveConfig(); }
+      catch (error) {
+        if (provider.catalog===catalog) Object.assign(provider,{catalog:before.catalog,catalogUpdatedAt:before.catalogUpdatedAt});
+        throw error;
+      }
+    }
+    return httpJson(res, 200, visibleConfig());
   }
   if (req.method === 'DELETE' && path.startsWith('/api/providers/')) {
     const id = path.split('/').at(-1); const old = config.providers.length;

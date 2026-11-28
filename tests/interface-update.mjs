@@ -51,13 +51,18 @@ test('DTR observer distinguishes rejected, successful and failed operations',asy
 
 test('HTTP emits real search actions, streams text, preserves journal and honours off',async t=>{
   const root=await mkdtemp(join(tmpdir(),'dabi-interface-'));
-  t.after(()=>rm(root,{recursive:true,force:true}));
+  let provider, child, exited;
+  t.after(async()=>{
+    if (child) { child.kill(); await exited; }
+    if (provider?.listening) await new Promise(resolve=>provider.close(resolve));
+    await rm(root,{recursive:true,force:true,maxRetries:3});
+  });
   for(const path of ['server.mjs','src','prompts','app.js','index.html','interface.css']) {
     await cp(new URL('../'+path,import.meta.url),join(root,path),{recursive:true});
   }
   await mkdir(join(root,'data'));
   let webRequests=0;
-  const provider=createServer(async(req,res)=>{
+  provider=createServer(async(req,res)=>{
     if(req.url?.startsWith('/search')) {
       webRequests++;
       await delay(15);
@@ -84,7 +89,6 @@ test('HTTP emits real search actions, streams text, preserves journal and honour
   });
   provider.listen(0,'127.0.0.1');
   await once(provider,'listening');
-  t.after(()=>provider.close());
   const endpoint='http://127.0.0.1:'+provider.address().port;
   const portProbe=createServer().listen(0,'127.0.0.1');
   await once(portProbe,'listening');
@@ -92,9 +96,8 @@ test('HTTP emits real search actions, streams text, preserves journal and honour
   await new Promise(resolve=>portProbe.close(resolve));
   await writeFile(join(root,'data','config.json'),JSON.stringify({ollamaUrl:endpoint,providers:[],
     search:{enabled:true,adapter:'searxng',url:endpoint,readPages:false,maxQueries:3}}));
-  const child=spawn(process.execPath,['server.mjs'],{cwd:root,env:{...process.env,PORT:String(port)},stdio:'ignore'});
-  const exited=once(child,'exit');
-  t.after(async()=>{child.kill();await exited;});
+  child=spawn(process.execPath,['server.mjs'],{cwd:root,env:{...process.env,PORT:String(port)},stdio:'ignore'});
+  exited=once(child,'exit');
   const base='http://127.0.0.1:'+port;
   const get=path=>fetch(base+path);
   for(let attempt=0;;attempt++) {

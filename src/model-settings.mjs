@@ -17,18 +17,19 @@ export function modelSettingsSchema(provider, info) {
   if (info.capabilities?.text===false) return [];
   const adapter = adapterFor(provider), advertised = info.parameters || [];
   const fields = sampling.filter(({key}) => {
-    if (adapter==='ollama') return true;
+    if (adapter==='ollama'||adapter==='llamacpp') return true;
     if (adapter==='gemini') return info.sampling?.includes(geminiFields[key]);
     return ['polza','openai'].includes(adapter) && advertised.includes(key);
   });
   if (adapter==='ollama') {
     fields.push(field('contextWindow','Контекстное окно',128,info.contextWindow || 262144,1));
   }
-  if (adapter==='ollama'||adapter==='anthropic'||adapter==='gemini'||
+  if (adapter==='ollama'||adapter==='llamacpp'||adapter==='anthropic'||adapter==='gemini'||
       advertised.includes('max_completion_tokens')||advertised.includes('max_tokens')||
       (adapter==='openai'&&new URL(provider.baseUrl).hostname==='api.openai.com')) {
     const min = adapter==='anthropic'&&info.reasoning?.control==='thinking'?1025:1;
-    fields.push(field('maxOutput','Лимит вывода, токенов',min,info.maxOutput || 262144,1));
+    fields.push(field('maxOutput','Лимит вывода, токенов',min,Math.min(info.maxOutput || 262144,
+      adapter==='llamacpp' && info.runtimeContext ? Math.floor(info.runtimeContext/2) : Infinity),1));
   }
   if (info.reasoning?.modes.length>1) {
     fields.push({key:'reasoningMode',label:'Уровень / политика мышления по умолчанию',choices:[...info.reasoning.modes,...(info.reasoning.automatic?['dabi_auto']:[])],defaultValue:'auto'});
@@ -41,7 +42,7 @@ export function modelSettingsSchema(provider, info) {
     fields.push(field('reasoningBudget','Бюджет мышления по умолчанию, токены',min,max,1));
   }
   fields.push({key:'instructions',label:'Дополнительные инструкции',maxLength:5000});
-  fields.push(...taskFields,...(adapter==='ollama'?[]:billingFields));
+  fields.push(...taskFields,...(['ollama','llamacpp'].includes(adapter)?[]:billingFields));
   return fields;
 }
 

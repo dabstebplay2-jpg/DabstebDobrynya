@@ -17,7 +17,7 @@ export function faultPacket(error, {adapter, secrets = []} = {}) {
     else category='server';
   }
   const status = error?.upstreamStatus;
-  const label = adapter==='ollama'?'Ollama':'API-провайдер';
+  const label = adapter==='ollama'?'Ollama':adapter==='llamacpp'?'llama.cpp':'API-провайдер';
   const messages = {
     reasoning:'Провайдер отклонил режим мышления. Измените настройку и отправьте сообщение снова.',
     network:'Не удалось подключиться к '+label+'.',
@@ -25,8 +25,8 @@ export function faultPacket(error, {adapter, secrets = []} = {}) {
     timeout:'Модель не успела завершить ответ. Повторите запрос или выберите другую модель.',
     gpu:'Ollama не смогла запустить или продолжить расчёт на GPU. Повторите запрос или выберите другую модель.',
     ollama:'Ollama не смогла завершить ответ. Вы можете повторить запрос.',
-    provider:status===401 || status===403 ? 'API-провайдер отклонил доступ. Проверьте ключ и разрешения модели.' :
-      status===429 ? 'API-провайдер ограничил частоту запросов. Повторите позже.' : 'API-провайдер не смог завершить ответ.',
+    provider:status===401 || status===403 ? label+' отклонил доступ. Проверьте ключ и разрешения модели.' :
+      status===429 ? label+' ограничил частоту запросов. Повторите позже.' : label+' не смог завершить ответ.',
     search:'Поиск временно недоступен.',
     server:'Dabi не смог обработать запрос.'
   };

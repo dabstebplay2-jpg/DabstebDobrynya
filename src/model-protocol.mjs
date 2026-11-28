@@ -109,9 +109,13 @@ export function prepareModelRequest(payload, provider, target, kind) {
   if (adapter==='ollama') return {adapter,url:target,headers,body:payload};
   if (!['anthropic','gemini'].includes(adapter)) {
     const {outputTokens,format,...body}=payload;
-    if (provider.systemRole==='developer') body.messages=body.messages.map(message=>message.role==='system'?{...message,role:'developer'}:message);
-    if (outputTokens) body[adapter==='polza'||new URL(provider.baseUrl).hostname==='api.openai.com'?'max_completion_tokens':'max_tokens']=outputTokens;
-    if (adapter==='polza' && payload.stream) body.stream_options={include_usage:true};
+    if (provider.systemRole==='developer' && adapter!=='llamacpp') body.messages=body.messages.map(message=>message.role==='system'?{...message,role:'developer'}:message);
+    if (outputTokens) body[adapter==='polza'||(adapter!=='llamacpp'&&new URL(provider.baseUrl).hostname==='api.openai.com')?'max_completion_tokens':'max_tokens']=outputTokens;
+    if (['llamacpp','polza'].includes(adapter) && payload.stream) body.stream_options={include_usage:true};
+    if (adapter==='llamacpp' && format) {
+      body.response_format = format==='json' ? {type:'json_object'} :
+        {type:'json_schema',json_schema:{name:'dabi_result',schema:format}};
+    }
     return {adapter,url:target,headers,body};
   }
   const {system,result}=nativeConversation(payload.messages,adapter);
@@ -260,4 +264,17 @@ export function extractChatPacket(packet) {
     list(part.content).filter(item=>['reasoning','thinking'].includes(item.type)).map(item=>item.text||'').join('');
   return {content,thought,reasoningField:visible?.[0],calls:part.tool_calls,finishReason:finishReason(packet.done_reason||choice.finish_reason),
     reasoningTokens:packet.usage?.completion_tokens_details?.reasoning_tokens ?? packet.usage?.reasoning_tokens};
+}
+
+export function validLlamaChatPacket(packet) {
+  if (packet?.error) return true;
+  if (!Array.isArray(packet?.choices)) return false;
+  if (!packet.choices.length) return !!(objectArguments(packet.usage)||objectArguments(packet.timings));
+  const [choice]=packet.choices;
+  if (!objectArguments(choice)) return false;
+  if (choice.finish_reason!=null && (typeof choice.finish_reason!=='string'||!choice.finish_reason)) return false;
+  const part=choice.delta??choice.message;
+  if (part==null) return !!choice.finish_reason;
+  return !!objectArguments(part) && (part.content==null || typeof part.content==='string') &&
+    (part.tool_calls==null || Array.isArray(part.tool_calls));
 }
