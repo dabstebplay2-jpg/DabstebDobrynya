@@ -71,7 +71,8 @@
 :root[data-theme="light"] .context-meter[data-level="warning"] { --meter-color:#85530f; }
 :root[data-theme="light"] .context-meter[data-level="critical"] { --meter-color:#aa392f; }
 .context-meter-button { display:flex; align-items:center; justify-content:center; gap:5px; min-width:49px; min-height:40px;
-  padding:3px 5px; color:var(--muted); font:inherit; font-size:11px; font-variant-numeric:tabular-nums; border-radius:10px; }
+  padding:3px 5px; color:var(--muted); font:inherit; font-size:11px; font-variant-numeric:tabular-nums; border-radius:10px;
+  -webkit-tap-highlight-color:transparent; }
 .context-meter[data-level] .context-meter-button { color:var(--meter-color); }
 .context-meter-button:hover,.context-meter-button[aria-expanded="true"],.context-meter-close:hover { background:var(--hover); }
 .context-meter-button:focus-visible,.context-meter-close:focus-visible,.context-meter-panel summary:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }

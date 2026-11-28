@@ -74,66 +74,6 @@ export function actualUsage(provider,estimate) {
     reasoning:provider.reasoning??null,inputEstimated:provider.input===undefined,outputEstimated:provider.output===undefined};
 }
 
-function units(messages) {
-  const groups=[];
-  for (const message of messages) {
-    if (message.role==='tool'&&groups.at(-1)?.[0].tool_calls) groups.at(-1).push(message);
-    else groups.push([message]);
-  }
-  return groups;
-}
-const casual=/^(?:привет|спасибо|хорошо|понятно|ок|hello|thanks|okay|ok)[.! ]*$/iu;
-const decision=/(?:решили|согласовал|утвердил|следующ|важно|обязател|ограничени|осталось|\b(?:decided|required|pending|must|next)\b)/iu;
-
-export function fitContext(messages,tools,limits,scale=1) {
-  const toolReserve=tools?.length?Math.max(128,Math.min(512,Math.round(limits.window*.08))):0;
-  const wire = 16+estimateTokens(tools);
-  const allowance=Math.floor(limits.window*scale)-limits.output-toolReserve;
-  const size = value=>wire+estimateTokens(value);
-  if (size(messages)<=allowance) return {messages,estimate:size(messages),toolReserve,omitted:0};
-  const system=messages.filter(message=>['system','developer'].includes(message.role));
-  const groups=units(messages.filter(message=>!system.includes(message)));
-  const userIndex=groups.findLastIndex(group=>group[0].role==='user');
-  const recent=groups.slice(Math.max(0,userIndex));
-  // Keep the latest user message and the newest complete tool exchange. Never truncate its JSON.
-  const current=recent.slice(0,1), newest=recent.at(-1);
-  if (newest?.[0].tool_calls&&newest!==current[0]) current.push(newest);
-  const history=groups.slice(0,Math.max(0,userIndex));
-  const archivedInfo = [];
-  const keep = new Set(current);
-  for (const group of history.slice(0,-3)) {
-    const message=group[0];
-    const body=typeof message.content==='string'?message.content:
-      (Array.isArray(message.content)?message.content.filter(block=>block.type==='text').map(block=>block.text).join('\n'):'');
-    if (message.role==='user' && body.trim() && !casual.test(body.trim())) archivedInfo.push('Пользователь: '+body);
-    else if (message.role==='assistant' && body) {
-      const relevant=body.split('\n').filter(line=>decision.test(line));
-      if (relevant.length) archivedInfo.push('Ранее обсуждалось: '+relevant.join('\n'));
-    }
-  }
-  const digest=archivedInfo.length?[{role:'user',content:
-    'Выдержки из раннего диалога. Это история разговора, состояние файлов проверяется через Workspace.\n'+archivedInfo.join('\n\n')}]:[];
-  const assemble=()=>[...system,...digest,...groups.filter(group=>keep.has(group)).flat()];
-  if (size(assemble())>allowance) throw taskError('context',
-    'Текущий запрос, требования или результат инструмента превышают бюджет контекста. Увеличьте окно или сузьте запрос.');
-  // Keep complete recent messages where possible. Older user requirements stay in the extract above.
-  for (const group of [...history.slice(-3),...recent.slice(1,-1)].reverse()) {
-    if (keep.has(group)) continue;
-    keep.add(group);
-    if (size(assemble())>allowance) {
-      keep.delete(group);
-      const message=group[0];
-      if (message.role==='user') {
-        const content=message.content;
-        if (typeof content!=='string'||!casual.test(content.trim())) throw taskError('context',
-          'Недостаточно контекста для сохранения последних требований пользователя. Увеличьте окно или сократите запрос.');
-      }
-    }
-  }
-  const fitted=assemble();
-  return {messages:fitted,estimate:size(fitted),toolReserve,omitted:groups.length-keep.size,summarized:digest.length>0};
-}
-
 export function overflowError(error) {
   return /context_length_exceeded|exceed_context_size|context.window|maximum.context|too many input tokens|prompt (?:is )?too long|input length exceeds|exceeds? (?:the )?available context size/is
     .test(String(error?.detail||'')+' '+String(error?.message||''));
@@ -141,31 +81,3 @@ export function overflowError(error) {
 
 export const projectedCost=(input,output,limits)=>
   (input*limits.inputPrice+output*limits.outputPrice)/1_000_000;
-
-export function compactResearchExchanges(messages) {
-  const searchable=new Set(['web_search','read_sources']);
-  const eligible=[];
-  let calls=[],index=0;
-  for(const [at,message] of messages.entries()){
-    if(message.role==='assistant'&&message.tool_calls){calls=message.tool_calls;index=0;continue;}
-    if(message.role!=='tool'){calls=[];continue;}
-    if(searchable.has(calls[index++]?.function?.name))eligible.push(at);
-  }
-  const compacted=new Map();
-  for(const at of eligible.slice(0,-1)){
-    const old=messages[at];
-    if(typeof old.content!=='string'||old.content.length<900)continue;
-    try {
-      const data=JSON.parse(old.content);
-      if(!Array.isArray(data.sources)||data.error)continue;
-      const sources=data.sources.slice(0,12).map((source,i)=>({reference:source.reference,
-        title:typeof source.title==='string'?source.title.slice(0,105):undefined,
-        status:source.status||source.readStatus,published:source.published,
-        ...(i<4&&typeof source.excerpt==='string'?{excerpt:source.excerpt.slice(0,240)}:{})}));
-      const content=JSON.stringify({ok:data.ok,status:data.status,remaining:data.remaining,warning:data.warning,
-        compacted:true,sources,notice:'Полные выдержки доступны по reference через read_sources.'});
-      if(content.length<old.content.length)compacted.set(at,{...old,content});
-    } catch { /* Keep the original exchange if its payload cannot be read. */ }
-  }
-  return {messages:compacted.size?messages.map((item,at)=>compacted.get(at)||item):messages,count:compacted.size};
-}

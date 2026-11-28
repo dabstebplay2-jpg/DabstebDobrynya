@@ -187,8 +187,13 @@ test('Dabi integrates presets, workspace tools, preview, archive and scoped writ
     assert.equal(calls[0].min_p,undefined);
     assert.match(calls[0].messages[0].content,/Инструкция пресета/);
     const {id}=created.project, scope='chatId=test-chat&projectId='+id;
+    const remembered=[{id:'context-original',role:'user',content:'Обязательно сохрани исходное ограничение.'},
+      {id:'context-history',role:'assistant',content:'Исходные материалы. '.repeat(600)}];
+    assert.equal((await json('/api/chats','PUT',{chats:[{id:'test-chat',messages:remembered}]})).status,200);
     await stop();
     await start();
+    const restored=await (await fetch(base+'/api/chats')).json();
+    assert.deepEqual(restored.chats[0].messages.map(({id,role,content})=>({id,role,content})),remembered);
     const profile=(await config()).modelSettings[JSON.stringify(['api','test-api','example'])];
     assert.equal(profile.presets[0].name,'Тест');
     assert.equal(profile.activePreset,'one');

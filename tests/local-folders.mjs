@@ -345,6 +345,35 @@ test('HTTP handler, DTR and external model exchange work together without a sock
     return response;
   }
   const resultMessage = body=>JSON.parse(body.messages.at(-1).content);
+  await t.test('compacts large approved reads and returns a partial answer if the provider still refuses the prompt',async ()=>{
+    await writeFile(join(root,'large-context.txt'),'Control code A57.\n'+'Routine calibration data.\n'.repeat(370));
+    await writeFile(join(root,'large-second.txt'),'Control code B29.\n'+'Routine calibration data.\n'.repeat(370));
+    let step=0;
+    reply=(kind,body)=>{
+      switch(step++){
+        case 0:return toolStream(kind,{name:'folder_read',args:{path:'large-context.txt'}});
+        case 1:return toolStream(kind,{name:'folder_read',args:{path:'large-second.txt'}});
+        case 2: {
+          const results=body.messages.filter(message=>message.role==='tool').map(message=>JSON.parse(message.content));
+          assert.equal(results.length,2);
+          assert.match(results[0].text,/A57/);assert.ok(results[0].text.length<1000);
+          assert.match(results[1].text,/B29/);
+          assert.equal(body.messages.filter(message=>message.role==='system').length,1);
+          return Response.json({error:{message:'Maximum context exceeded'}},{status:400});
+        }
+        default:
+          assert.equal(body.tools,undefined);
+          return Response.json({error:{message:'Maximum context exceeded'}},{status:400});
+      }
+    };
+    const {body}=await askFolder('api','Прочитай большие файлы large-context.txt и large-second.txt, перечисли коды.');
+    const packets=body.trim().split('\n').map(JSON.parse);
+    const partial=packets.find(packet=>packet.type==='validated_output');
+    assert.match(partial.text,/анализ завершён частично/iu);
+    assert.match(partial.text,/large-context\.txt, large-second\.txt/);
+    assert.ok(packets.some(packet=>packet.type==='done'&&packet.reason==='context'));
+    assert.equal(step,4);
+  });
   for (const kind of ['ollama','api']) {
     await t.test(kind+' uses confirmed results for all four folder scenarios',async ()=>{
       const scenarios = [

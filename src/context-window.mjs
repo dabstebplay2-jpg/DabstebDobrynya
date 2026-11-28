@@ -52,7 +52,8 @@ export function contextBreakdown(messages,tools,{attachments,results,draft}={}) 
 }
 
 export function contextSnapshot({categories,count,source,output=0,generated=null,generatedExact=false,window,modelWindow,serverWindow,
-  configuredWindow,compression,omitted=0,role,phase,guard,outputEnforced,toolReserve=0}) {
+  configuredWindow,compression,omitted=0,role,phase,guard,outputEnforced,toolReserve=0,adjustment,compressionCount,
+  cumulativeInput,cumulativeInputEstimated}) {
   const estimate=Object.values(categories).reduce((sum,item)=>sum+item,0);
   const input=count??estimate;
   // BPE boundaries can cross fields. Apportion the exact total, while labeling the split approximate.
@@ -66,5 +67,7 @@ export function contextSnapshot({categories,count,source,output=0,generated=null
   return {input,output,generated,generatedExact,window,modelWindow:modelWindow??null,serverWindow:serverWindow??null,
     configuredWindow:configuredWindow??null,free:Math.max(0,window-input-reserved),toolReserve,
     percent:Math.round((input+reserved)*100/window),source:source||'estimate',outputEnforced,
-    categories:distribution,compression,omitted,role,phase,guard};
+    categories:distribution,compression,omitted,role,phase,guard,compressionCount,cumulativeInput,cumulativeInputEstimated,
+    adjustment:adjustment?{before:adjustment.before,after:adjustment.after,reason:adjustment.reason,
+      freed:adjustment.after==null?null:Math.max(0,adjustment.before-adjustment.after)}:undefined};
 }

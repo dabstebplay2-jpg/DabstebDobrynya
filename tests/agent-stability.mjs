@@ -9,7 +9,8 @@ import {tmpdir} from 'node:os';
 import {setTimeout as delay} from 'node:timers/promises';
 import {createSearchService} from '../src/search.mjs';
 import {createDiagnostics,diagnosticFailure} from '../src/diagnostics.mjs';
-import {compactResearchExchanges,estimateTokens} from '../src/context-manager.mjs';
+import {estimateTokens} from '../src/context-manager.mjs';
+import {createAdaptiveContext} from '../src/adaptive-context.mjs';
 import {toolMarkupFilter} from '../src/model-protocol.mjs';
 import {verifySources} from '../src/source-verification.mjs';
 import {pageExcerpt,readSearchPagesFast} from '../src/reader.mjs';
@@ -110,18 +111,19 @@ test('diagnostic history restores component recovery and strips raw upstream det
   assert.deepEqual(diagnosticFailure({code:'ENOSPC'}),{code:'FILESYSTEM_FULL',reason:'ENOSPC',httpStatus:undefined,retryable:false});
 });
 
-test('during research, earlier evidence shrinks while native call IDs and private tool results survive',()=>{
+test('during research, earlier evidence shrinks while native call IDs and private tool results survive',async()=>{
   const web={role:'assistant',tool_calls:[{function:{name:'web_search'}}]};
   const workspace={role:'assistant',tool_calls:[{function:{name:'workspace_read'}}]};
   const first={role:'tool',tool_call_id:'first',content:JSON.stringify({ok:true,sources:[{reference:'S12345678',title:'Guide',excerpt:'reference text '.repeat(200)}]})};
   const privateResult={role:'tool',tool_call_id:'private',content:'private data '.repeat(200)};
   const recent={...first,tool_call_id:'recent'};
   const history=[{role:'system',content:'Preserve permissions'},{role:'user',content:'Goal'},web,first,workspace,privateResult,web,recent];
-  const outcome=compactResearchExchanges(history);
-  assert.equal(outcome.count,1);assert.ok(estimateTokens(outcome.messages)<estimateTokens(history)*.8);
+  const outcome=await createAdaptiveContext()(history,[],{window:8192,output:512});
+  assert.equal(outcome.compacted,2);assert.ok(estimateTokens(outcome.messages)<estimateTokens(history)*.8);
   assert.equal(outcome.messages[3].tool_call_id,'first');
   assert.equal(JSON.parse(outcome.messages[3].content).sources[0].reference,'S12345678');
-  assert.equal(outcome.messages[0],history[0]);assert.equal(outcome.messages[5],privateResult);assert.equal(outcome.messages[7],recent);
+  assert.equal(outcome.messages[0],history[0]);assert.equal(outcome.messages[5].tool_call_id,'private');
+  assert.match(outcome.messages[5].content,/private data/);assert.equal(outcome.messages[7],recent);
   assert.ok(JSON.parse(first.content).sources[0].excerpt.length>2000);
 });
 

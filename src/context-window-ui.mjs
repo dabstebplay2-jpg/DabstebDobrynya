@@ -4,7 +4,9 @@ const labels={system:'Системные инструкции',history:'Исто
   results:'Результаты инструментов',attachments:'Вложения',template:'Служебное оформление'};
 const roles={answer:'Ответ',plan:'Планирование',verify:'Проверка источников',tool:'Инструменты',recovery:'Повторный вызов',fallback:'Резервный вызов'};
 const compression={needed:'Может потребоваться для следующего запроса',summarized:'Ранние реплики заменены выдержками',
-  trimmed:'Часть ранних реплик исключена',compacted:'Ранние результаты поиска сокращены',blocked:'Обязательные данные превышают окно',none:'Не применено'};
+  trimmed:'Часть ранних реплик исключена',compacted:'Результаты инструментов сокращены',blocked:'Обязательные данные превышают окно',none:'Не применено'};
+const adjustmentReasons={headroom:'Резерв для продолжения',repeated:'Повторная передача результатов',
+  history:'Длинная история диалога',limit:'Запрос превышал доступный бюджет',mandatory:'Обязательные данные требуют большего окна'};
 const countLabels={provider:'Токены по данным провайдера',tokenizer:'Подсчёт токенизатором llama-server',estimate:'Приблизительный расчёт'};
 const row=(label,value)=>'<dt>'+label+'</dt><dd>'+value+'</dd>';
 
@@ -30,7 +32,8 @@ export function contextWindowUI({root,read,preview,openSettings,reset}) {
     const data=current||projected||last;
     percent.textContent=data?(data.source==='estimate'?'≈':'')+format(data.percent)+'%':'—';
     root.style.setProperty('--meter-fill',(data?Math.min(100,data.percent):0)+'%');
-    const level=data?.percent>=100||data?.guard?.level==='critical'?'critical':data?.percent>=80||data?.guard?.level==='warning'?'warning':'normal';
+    const level=data?.compression==='blocked'||data?.percent>=100||data?.guard?.level==='critical'?'critical':
+      data?.percent>=80||data?.guard?.level==='warning'?'warning':'normal';
     root.dataset.level=level;
     tip.textContent=data?percent.textContent+' контекста · '+format(data.free)+' токенов свободно':failed?'Не удалось оценить контекст':'Расчёт контекста';
     if(panel.classList.contains('hidden'))return;
@@ -39,7 +42,7 @@ export function contextWindowUI({root,read,preview,openSettings,reset}) {
     const open=new Set([...details.querySelectorAll('details[open]')].map(element=>element.dataset.part));
     const active=document.activeElement?.closest('details')?.dataset.part;
     const section=(name,label,body,defaultOpen=false)=>'<details data-part="'+name+'"'+(open.has(name)||!details.childElementCount&&defaultOpen?' open':'')+'><summary>'+label+'</summary>'+body+'</details>';
-    const maximum=data.percent>=100?'Достигнут предел рабочего окна.':data.percent>=80?'Контекст приближается к пределу.':'';
+    const maximum=data.compression==='blocked'||data.percent>=100?'Достигнут предел рабочего окна.':data.percent>=80?'Контекст приближается к пределу.':'';
     const guard=data.guard?.level==='critical'?'Resource Guard сообщает о критическом дефиците памяти.':
       data.guard?.level==='warning'?'Resource Guard сообщает о дефиците памяти.':'';
     const facts=value=>row('Вход',format(value.input))+row('Свободно после резерва',format(value.free))+
@@ -47,6 +50,14 @@ export function contextWindowUI({root,read,preview,openSettings,reset}) {
       (value.toolReserve?row('Резерв инструментов',format(value.toolReserve)):'')+
       (value.generated!=null?row('Сгенерировано',(value.generatedExact?'':'≈')+format(value.generated)):'');
     const categories=value=>'<dl>'+Object.entries(labels).map(([id,label])=>row(label,format(value.categories[id]))).join('')+'</dl>';
+    const adjustment=value=>{
+      const change=value.adjustment;
+      const totals=Number.isFinite(value.cumulativeInput)?row('Вход за все завершённые вызовы',
+        (value.cumulativeInputEstimated?'≈':'')+format(value.cumulativeInput)):'';
+      return '<dl>'+(value.compressionCount!=null?row('Операций сжатия',format(value.compressionCount)):'')+
+        (change?row('Причина',adjustmentReasons[change.reason]||'—')+row('Вход до сжатия · оценка',format(change.before))+
+        (change.after==null?'':row('Вход после · оценка',format(change.after))+row('Освобождено · оценка',format(change.freed))):'')+totals+'</dl>';
+    };
     details.innerHTML='<p>'+(!current&&projected?'Следующий запрос':(data.phase==='running'?'Текущий вызов':'Последний вызов')+
       ' · '+(roles[data.role]||'Модель'))+
       ' · '+countLabels[data.source]+'</p>'+(maximum?'<p class="context-meter-warning">'+maximum+'</p>':'')+
@@ -54,11 +65,12 @@ export function contextWindowUI({root,read,preview,openSettings,reset}) {
       row('Заявленный максимум модели',format(data.modelWindow))+row('Фактическое окно сервера',format(data.serverWindow))+
       (data.configuredWindow?row('Окно в профиле запуска',format(data.configuredWindow)):'')+'</dl>'+
       '<p>Сжатие · '+(compression[data.compression]||compression.none)+(data.omitted?' · '+format(data.omitted)+' исключено':'')+'</p>'+
+      (data.compressionCount!=null||data.adjustment?section('adjustment','Сжатие и суммарный вход',adjustment(data),!!data.adjustment):'')+
       section('categories','Распределение · приблизительно',categories(data),true)+
       (!current&&projected&&last?section('last','Последний вызов · '+(roles[last.role]||'Модель'),
         '<p>'+countLabels[last.source]+' · '+format(last.percent)+'%</p><dl>'+facts(last)+'</dl><p>Сжатие · '+
-        (compression[last.compression]||compression.none)+'</p>'+categories(last)):'');
-    if(active==='categories'||active==='last')details.querySelector('details[data-part="'+active+'"] > summary')?.focus({preventScroll:true});
+        (compression[last.compression]||compression.none)+'</p>'+adjustment(last)+categories(last)):'');
+    if(['adjustment','categories','last'].includes(active))details.querySelector('details[data-part="'+active+'"] > summary')?.focus({preventScroll:true});
   }
 
   function schedule({runtime=false}={}) {

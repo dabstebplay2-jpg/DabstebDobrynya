@@ -1324,7 +1324,7 @@ function renderCurrentSettings() {
           case 'warning':assistant.warning=packet.text;break;
           case 'error':assistant.error=packet.text;assistant.errorDetail=packet.detail;assistant.errorType=packet.category;completed=true;break;
           case 'task':if(packet.task?.state!=='running')completed=true;break;
-          case 'done':assistant.completion=packet.reason==='length'?'limit':undefined;completed=true;break;
+          case 'done':assistant.completion=['length','context'].includes(packet.reason)?'limit':undefined;completed=true;break;
         }requestRender();};
       while(true){const {value,done}=await reader.read();if(done)break;buf+=decode.decode(value,{stream:true});let at;while((at=buf.indexOf('\n'))>=0){const line=buf.slice(0,at);buf=buf.slice(at+1);receive(line);}}
       buf+=decode.decode();if(buf.trim())receive(buf);

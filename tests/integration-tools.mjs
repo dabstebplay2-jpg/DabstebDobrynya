@@ -453,10 +453,10 @@ test('native Anthropic and Gemini endpoints keep reasoning, instructions and fin
    assert.ok(a.some(event=>event.type==='delta'&&event.text==='Ответ Anthropic.'));
    assert.doesNotMatch(JSON.stringify(a),/opaque-test-signature/);
    assert.equal(requests[0].headers['x-api-key'],'mock-a');
-   assert.match(requests[0].body.system,/Ты отвечаешь в Dabi/);
+   assert.match(requests[0].body.system,/Учитывай историю/);
    assert.deepEqual(requests[0].body.output_config,{effort:'high'});
    assert.equal(requests[1].headers['x-goog-api-key'],'mock-g');
-   assert.match(requests[1].body.systemInstruction.parts[0].text,/Ты отвечаешь в Dabi/);
+   assert.match(requests[1].body.systemInstruction.parts[0].text,/Учитывай историю/);
    assert.equal(requests[1].body.generationConfig.thinkingConfig.thinkingLevel,'HIGH');
    assert.ok(g.some(event=>event.type==='reasoning'&&event.text==='Проверяю Gemini.'));
    assert.ok(g.some(event=>event.type==='delta'&&event.text==='Ответ Gemini.'));
