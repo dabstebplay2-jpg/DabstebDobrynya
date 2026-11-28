@@ -30,6 +30,7 @@ import { validWorkspaceId, projectPath, projectSummary, projectFile, newProject,
   removeProjectFile, restoreProjectFile, workspaceTools, validateWorkspaceArguments } from './src/workspace.mjs';
 import { localFolders, localFolderPermission, folderRecipient, folderToolInstructions } from './src/local-folders.mjs';
 import { pickLocalFolder } from './src/local-folder-fs.mjs';
+import {localModelManager} from './src/local-model-manager.mjs';
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const baseSystem = (await readFile(join(ROOT,'prompts','base-system.md'),'utf8')).trim();
@@ -48,7 +49,7 @@ const DEFAULT_CONFIG = { ollamaUrl: 'http://127.0.0.1:11434', providers: [], sea
 let config = structuredClone(DEFAULT_CONFIG);
 let chats = [];
 let projects = [], workspaceWrite = Promise.resolve();
-let tasks, extensions;
+let tasks, extensions, localManager;
 
 const err = (message, status = 400) => Object.assign(new Error(message), { status });
 const asUrl = s => {
@@ -153,6 +154,7 @@ const exportProjectUrl = project => '/api/workspace/export?'+new URLSearchParams
 const previewSummary = project => ({...projectSummary(project),previewUrl:preview.url(project)});
 const visibleConfig = () => ({
   ollamaUrl: config.ollamaUrl, search: config.search, systemPrompt: config.systemPrompt, answerDepth: config.answerDepth || 'balanced',
+  localModels:localManager?.modelChoices()||[],
   generationStatsMode:statsMode(config.generationStatsMode),
   modelSettings: config.modelSettings,
   providers: config.providers.map(p => ({ id: p.id, name: p.name, baseUrl: p.baseUrl, models: p.models || [],
@@ -166,15 +168,22 @@ async function requestJson(req, max = 31_000_000) {
   for await (const part of req) { size += part.length; if (size > max) throw err('Слишком большой запрос. Уменьшите размер прикреплённых файлов.', 413); buffers.push(part); }
   try { return JSON.parse(Buffer.concat(buffers).toString()); } catch { throw err('Некорректный JSON.'); }
 }
-function getProvider(id) { const p = config.providers.find(p => p.id === id); if (!p) throw err('Провайдер не найден.', 404); return p; }
-function ollamaConnection() { return { id:'local-ollama',adapter:'ollama',baseUrl:config.ollamaUrl ,modelOverrides:config.ollamaModelOverrides||{}}; }
+function getProvider(id) {
+  const p=config.providers.find(p=>p.id===id)||localManager?.providerFor(id);
+  if (!p) throw err('Провайдер не найден.',404);
+  return p;
+}
+function ollamaConnection() {
+  return {id:'local-ollama',adapter:'ollama',baseUrl:localManager?.ollamaBase(config.ollamaUrl)||config.ollamaUrl,
+    modelOverrides:config.ollamaModelOverrides||{}};
+}
 const metadataCache = new Map();
-async function modelInfo(kind, id, model) {
+async function modelInfo(kind, id, model, connection) {
   if (!model) throw err('Модель не выбрана.');
-  const provider = kind === 'ollama' ? ollamaConnection() : getProvider(id);
-  const key = JSON.stringify([provider.id,provider.baseUrl,model]);
+  const provider = connection || (kind === 'ollama' ? ollamaConnection() : getProvider(id));
+  const key = JSON.stringify([provider.id,provider.baseUrl,model,provider.managerModel?provider.apiKey:null]);
   let entry = metadataCache.get(key);
-  if (!entry || entry.expires <= Date.now()) {
+  if ((!provider.managerModel||provider.online)&&(!entry || entry.expires <= Date.now())) {
     let detail;
     try { detail = await fetchModelInfo(provider, model); } catch {
       if (typeof diagnostics!=='undefined') diagnostics.report({component:'Settings',operation:'model_info',
@@ -183,9 +192,11 @@ async function modelInfo(kind, id, model) {
     entry = { detail, expires: Date.now() + (detail ? 300_000 : 15_000) };
     if (metadataCache.size >= 800) metadataCache.delete(metadataCache.keys().next().value);
     metadataCache.set(key,entry);
+    if (provider.managerModel&&detail) void localManager.observe(provider.managerModel,detail).catch(()=>{});
   }
-  const info=effectiveModel(provider,model,entry.detail);
-  return { ...info,settingsSchema:modelSettingsSchema(provider,info),modes:info.reasoning.modes,verified:!info.reasoning.configured && !!info.reasoning.control,
+  const info=effectiveModel(provider,model,entry?.detail);
+  return { ...info,...(provider.managerModel?{managerModel:true,name:provider.modelName}:{}),
+    settingsSchema:modelSettingsSchema(provider,info),modes:info.reasoning.modes,verified:!info.reasoning.configured && !!info.reasoning.control,
     vision:info.capabilities.imageInput ?? null ,
     reasoningOverride:provider.modelOverrides?.[model]?.reasoning,reasoningControls:capabilityControlsFor(adapterFor(provider)) };
 }
@@ -248,6 +259,7 @@ async function modelRound({payload, target, kind, provider, signal, onContent, o
       } catch {}
     }
     const message = friendlyError(raw, response.status);
+    if (adapter==='ollama'&&!provider&&localManager) await localManager.recordOllamaFailure(payload.model,message).catch(()=>{});
     if ([400,422].includes(response.status) && !toolCallingUnsupported(message,response.status) && /reasoning[_ .]|thinking|think\b|budget_tokens|effort/i.test(message) &&
         ['think','reasoning','reasoning_effort','thinking','enable_thinking','thinkingConfig','output_config'].some(key=>Object.hasOwn(payload,key))) {
       throw Object.assign(new Error('Провайдер отклонил параметр мышления. Выберите другой режим в настройках модели.'),
@@ -404,19 +416,27 @@ async function chatStream(req, res) {
       !message.localFolderAnswer&&!folderAnswers.has(message.content));
     checkMessages(input.messages);
   }
-  const provider=input.kind==='api'?getProvider(input.providerId):null;
+  const lease=await localManager?.leaseChat(input);
+  if(lease) {
+    let released=false;
+    const release=()=>{if(!released){released=true;lease.release();}};
+    res.once('finish',release);res.once('close',release);
+    if(res.destroyed){release();return;}
+  }
+  const provider=input.kind==='api'?(lease?.provider||getProvider(input.providerId)):null;
   const engine=provider?adapterFor(provider):'ollama';
   const kind = engine==='ollama' ? 'ollama' : 'api';
-  const secrets = config.providers.map(connection=>connection.apiKey).filter(Boolean);
+  const secrets = [...config.providers.map(connection=>connection.apiKey),lease?.provider?.apiKey].filter(Boolean);
   const redact = value => safeDiagnostic(value,secrets);
-  const target=endpoint(provider?.baseUrl || config.ollamaUrl,kind==='ollama'?'/api/chat':'/chat/completions');
   const connection = provider || ollamaConnection();
+  const target=endpoint(connection.baseUrl,kind==='ollama'?'/api/chat':'/chat/completions');
   const profile = config.modelSettings?.[settingsKey(input.kind,input.providerId,input.model)];
   const mode = profile?.active?.reasoningMode || safeMode(input.reasoningMode);
   let selected = effectiveModel(connection,input.model);
-  if ((kind==='ollama'||engine==='llamacpp'||profile||mode!=='auto'||managed)||input.reasoningChoice!==undefined||Boolean(chat?.modelReasoning)) selected=await modelInfo(input.kind,input.providerId,input.model);
+  if ((kind==='ollama'||engine==='llamacpp'||profile||mode!=='auto'||managed)||input.reasoningChoice!==undefined||Boolean(chat?.modelReasoning)) selected=await modelInfo(input.kind,input.providerId,input.model,connection);
   const schema=modelSettingsSchema(connection,selected);
   const customSettings = cleanModelSettings(profile?.active,schema);
+  if (customSettings.tools==='disabled') selected.capabilities.tools=false;
   const capability=selected.reasoning;
   const savedChoice=chat?.modelReasoning?.[settingsKey(input.kind,input.providerId,input.model)];
   const choice=input.reasoningChoice===undefined ? savedChoice : input.reasoningChoice;
@@ -480,7 +500,7 @@ async function chatStream(req, res) {
   const generation=createGenerationStats(started);
   const statsIdentity={requestId:randomUUID(),taskId:task?.id,modelId:redact(input.model),
     modelName:redact(selected.name||input.model),provider:kind==='ollama'?'Ollama':redact(
-      engine==='llamacpp'&&provider.name.toLowerCase()!=='llama.cpp'?'llama.cpp · '+provider.name:provider.name)};
+      engine==='llamacpp'&&!provider.name.toLowerCase().startsWith('llama.cpp')?'llama.cpp · '+provider.name:provider.name)};
   const sendStats=(status,reason)=>emit(res,{type:'metrics',...generation.snapshot(statsIdentity,status,reason)});
   function taskPacket() {
     if (!task) return;
@@ -685,6 +705,8 @@ async function chatStream(req, res) {
 
   const stopError=error=>requestSignal.aborted||folderSignal?.aborted||!!error?.taskReason;
   const trackedModel=options=>{
+    const keepAlive=input.kind==='ollama'?localManager?.keepAlive():null;
+    if(keepAlive!=null)options={...options,payload:{...options.payload,keep_alive:keepAlive}};
     researchMetrics.model(options.payload);
     return generation.model(options.role||'answer',options.retry,
       telemetry=>researchMetrics.measure('model',()=>modelRound({...options,telemetry})),()=>sendStats()).then(answer=>{
@@ -1564,6 +1586,19 @@ async function route(req, res) {
   if (origin && ![`http://${HOST}:${PORT}`, `http://localhost:${PORT}`].includes(origin)) return fail(res, 403, 'Запрос с другого сайта заблокирован.');
   if (path.startsWith('/api/extensions')&&await extensions.route(req,res,path,{json:httpJson,body:requestJson,
     secrets:config.providers.map(provider=>provider.apiKey).filter(Boolean)})) return;
+  if(path==='/api/local-models') {
+    if(!localManager) throw err('Локальный каталог не загрузился. Проверьте data/local-models.json.',503);
+    if(req.headers['x-dabi-local-manager']!=='1')throw err('Менеджер доступен из локального интерфейса My AI Hub.',403);
+    if(req.method==='GET') {
+      const view=url.searchParams.get('view');
+      return httpJson(res,200,view==='jobs'?{jobs:localManager.jobs()}:view==='resources'?await localManager.resources():await localManager.snapshot());
+    }
+    if(req.method==='POST') {
+      if(origin!==localOrigin&&origin!=='http://localhost:'+PORT)throw err('Нужен локальный запрос из интерфейса My AI Hub.',403);
+      return httpJson(res,200,await localManager.invoke(await requestJson(req,24576)));
+    }
+    return fail(res,405,'Операция не поддерживается.');
+  }
   const staticFiles = {
     '/src/model-control.mjs':['src/model-control.mjs','text/javascript'],
     '/src/model-control-ui.mjs':['src/model-control-ui.mjs','text/javascript'],
@@ -1573,7 +1608,8 @@ async function route(req, res) {
     '/src/work-events.mjs':['src/work-events.mjs','text/javascript'],
     '/src/chat-presentation.mjs':['src/chat-presentation.mjs','text/javascript'],
     '/src/generation-stats.mjs':['src/generation-stats.mjs','text/javascript'],
-    '/interface.css':['interface.css','text/css'],
+    '/interface.css':['interface.css','text/css'], '/local-models.css':['local-models.css','text/css'],
+    '/src/local-model-manager-ui.mjs':['src/local-model-manager-ui.mjs','text/javascript'],
     '/src/extensions-ui.mjs':['src/extensions-ui.mjs','text/javascript'],
     '/extensions.css':['extensions.css','text/css'],
     '/src/workspace-ui.mjs':['src/workspace-ui.mjs','text/javascript'],
@@ -1659,11 +1695,16 @@ async function route(req, res) {
     await saveConfig(); return httpJson(res, 200, visibleConfig());
   }
   if (req.method === 'PUT' && path === '/api/ollama') {
-    config.ollamaUrl = asUrl((await requestJson(req)).url); await saveConfig(); return httpJson(res, 200, visibleConfig());
+    const address=asUrl((await requestJson(req)).url);
+    await localManager?.useStandardOllamaAddress();
+    config.ollamaUrl=address;
+    await saveConfig();
+    return httpJson(res,200,visibleConfig());
   }
   if (req.method === 'POST' && path === '/api/providers') {
     const input = await requestJson(req);
-    const previous = input.id ? getProvider(input.id) : null;
+    const previous = input.id ? config.providers.find(provider=>provider.id===input.id) : null;
+    if(input.id&&!previous)throw err('Провайдер не найден.',404);
     const parsed = asUrl(input.baseUrl);
     const adapter = ADAPTERS.includes(input.adapter) ? input.adapter : adapterFor({...previous,baseUrl:parsed});
     const baseUrl = adapter==='llamacpp' ? llamaBaseUrl(parsed) : parsed;
@@ -1684,11 +1725,13 @@ async function route(req, res) {
   }
   if (req.method === 'GET' && /^\/api\/providers\/[^/]+\/check$/.test(path)) {
     const provider = getProvider(decodeURIComponent(path.split('/')[3]));
+    if(provider.managerModel)throw err('Проверьте движок в менеджере локальных моделей.',400);
     const models = await checkProvider({...provider});
     return httpJson(res,200,{count:models.length});
   }
   if (req.method === 'PUT' && /^\/api\/providers\/[^/]+\/catalog$/.test(path)) {
     const id = decodeURIComponent(path.split('/')[3]), provider = getProvider(id), before = {...provider};
+    if(provider.managerModel)throw err('Обновите локальный каталог в менеджере.',400);
     const llama=adapterFor(before)==='llamacpp';
     const catalog = await (llama?checkProvider(before):fetchCatalog(before));
     if (getProvider(id)!==provider || provider.baseUrl!==before.baseUrl || provider.apiKey!==before.apiKey ||
@@ -1726,6 +1769,7 @@ async function route(req, res) {
   }
   if (req.method === 'GET' && path === '/api/models') {
     const provider = url.searchParams.get('kind')==='ollama'?ollamaConnection():getProvider(url.searchParams.get('id'));
+    if(provider.managerModel&&!provider.online)return httpJson(res,200,{models:provider.catalog,scope:'managed'});
     const adapter = adapterFor(provider);
     const [models,loaded] = await Promise.all([
       fetchCatalog(provider,{signal:AbortSignal.timeout(adapter==='ollama'?5000:45000)}),
@@ -1741,6 +1785,7 @@ async function route(req, res) {
     const input=await requestJson(req,20_000), model=input.model;
     if (!['ollama','api'].includes(input.kind)||typeof model!=='string'||!model||model.length>500) throw err('Выберите модель.');
     const connection=input.kind==='ollama'?ollamaConnection():getProvider(input.providerId);
+    if(connection.managerModel)throw err('Для этой модели используются возможности активного шаблона llama-server.');
     const previous=connection.modelOverrides||{};
     const old=Object.hasOwn(previous,model)?previous[model]:{};
     if (input.reasoning!==null && (!input.reasoning || !capabilityControlsFor(adapterFor(connection)).includes(input.reasoning.control)||
@@ -1830,6 +1875,16 @@ async function route(req, res) {
   return fail(res, 404, 'Адрес не найден.');
 }
 await loadDisk();
+try {
+  localManager=await localModelManager({directory:DATA_DIR,write:atomicWrite,
+    app:()=>({port:PORT,ollama:config.ollamaUrl,search:config.search?.url,providers:config.providers})});
+} catch {
+  console.error('Не удалось открыть каталог локальных моделей. Существующие провайдеры доступны.');
+}
+if(localManager) {
+  process.once('exit',()=>localManager.shutdown());
+  for(const signal of ['SIGINT','SIGTERM'])process.once(signal,()=>process.exit(signal==='SIGINT'?130:143));
+}
 const preview = await startPreview({host:HOST,appPort:PORT,projectFor:workspaceProject});
 http.createServer((req, res) => route(req, res).catch(e => {
   const secrets=config.providers.map(p=>p.apiKey).filter(Boolean);

@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="/interface.css">
   <link rel="stylesheet" href="/model-control.css">
   <link rel="stylesheet" href="/extensions.css">
+  <link rel="stylesheet" href="/local-models.css">
   <script src="/vendor/marked.js" defer></script>
   <script src="/vendor/katex.min.js" defer></script>
   <script src="/vendor/auto-render.min.js" defer></script>
@@ -33,6 +34,7 @@
         <div id="chatList" class="chat-list"></div>
       </div>
       <div class="side-bottom">
+        <button class="nav-button" id="localModelsButton" title="Локальные модели"><span data-icon="server"></span><span class="side-text">Локальные модели</span></button>
         <button class="nav-button" id="settingsButton" title="Настройки"><span data-icon="settings"></span><span class="side-text">Настройки</span></button>
         <button class="nav-button" id="themeButton" title="Переключить тему"><span data-icon="moon"></span><span class="side-text" id="themeText">Тёмная тема</span></button>
       </div>
@@ -79,6 +81,7 @@
           <div class="popover model-popover hidden" id="modelPopup">
             <input id="modelFilter" class="popup-search" type="search" aria-label="Найти модель" placeholder="Найти модель…" autocomplete="off">
             <div id="modelOptions" class="model-options"></div>
+            <button class="pop-bottom-action" id="modelLocalManage">Локальные модели <span data-icon="arrow-up-right"></span></button>
             <button class="pop-bottom-action" id="modelManage">Настроить подключения <span data-icon="arrow-up-right"></span></button>
           </div>
         </div>
@@ -126,6 +129,86 @@
     <figure><img alt=""><figcaption></figcaption></figure>
     <a class="image-origin button secondary small" target="_blank" rel="noopener noreferrer">Открыть источник</a>
   </dialog>
+  <dialog id="localModelsModal" class="lmm-modal" aria-labelledby="lmm-title">
+    <header class="dialog-header">
+      <h2 id="lmm-title">Локальные модели</h2>
+      <form method="dialog"><button class="icon-button" aria-label="Закрыть"><span data-icon="x"></span></button></form>
+    </header>
+    <nav class="lmm-tabs" role="tablist" aria-label="Локальные модели">
+      <button type="button" data-lmm-tab="models" role="tab" id="lmm-tab-models" aria-controls="lmm-models" aria-selected="true">Модели</button>
+      <button type="button" data-lmm-tab="engines" role="tab" id="lmm-tab-engines" aria-controls="lmm-engines" aria-selected="false">Движки</button>
+      <button type="button" data-lmm-tab="resources" role="tab" id="lmm-tab-resources" aria-controls="lmm-resources" aria-selected="false">Ресурсы</button>
+      <button type="button" data-lmm-tab="jobs" role="tab" id="lmm-tab-jobs" aria-controls="lmm-jobs" aria-selected="false">Загрузки</button>
+    </nav>
+    <div class="lmm-content">
+      <p id="lmm-status" class="lmm-status" role="status" aria-live="polite" hidden></p>
+      <section id="lmm-models" role="tabpanel" aria-labelledby="lmm-tab-models">
+        <div class="lmm-toolbar">
+          <label>Найти модель<input id="lmm-filter" type="search" placeholder="Название, формат, движок" autocomplete="off"></label>
+          <label>Источник<select id="lmm-source"><option value="">Все источники</option><option value="gguf">Каталог GGUF</option><option value="ollama">Ollama</option></select></label>
+          <button class="button secondary" type="button" data-lmm-act="import-view">Импортировать</button>
+        </div>
+        <details id="lmm-import" class="lmm-card lmm-import">
+          <summary>Импорт GGUF</summary>
+          <div class="lmm-fields">
+            <label>Файл GGUF<input id="lmm-file" type="text" placeholder="Абсолютный путь"></label>
+            <button class="button secondary" type="button" data-lmm-act="pick" data-kind="weights" data-target="lmm-file">Выбрать файл</button>
+            <label>Каталог для поиска<input id="lmm-scan-path" type="text" placeholder="Абсолютный путь"></label>
+            <div class="horizontal-actions">
+              <button class="button secondary" type="button" data-lmm-act="pick" data-kind="folder" data-target="lmm-scan-path">Выбрать папку</button>
+              <button class="button secondary" type="button" data-lmm-act="scan">Найти GGUF</button>
+            </div>
+            <label>Файл проектора mmproj (необязательно)<input id="lmm-projector" type="text" placeholder="Абсолютный путь"></label>
+            <button class="button secondary" type="button" data-lmm-act="pick" data-kind="weights" data-target="lmm-projector">Выбрать mmproj</button>
+            <label>Хранение<select id="lmm-import-mode"><option value="reference">Использовать по текущему пути</option><option value="copy">Копировать в хранилище My AI Hub</option></select></label>
+            <button class="button primary" type="button" data-lmm-act="import">Добавить в каталог</button>
+          </div>
+          <div id="lmm-scan-results"></div>
+        </details>
+        <div class="lmm-model-layout">
+          <div id="lmm-model-list" class="lmm-model-list" aria-label="Каталог моделей"></div>
+          <div id="lmm-model-detail" class="lmm-detail"></div>
+        </div>
+      </section>
+      <section id="lmm-engines" role="tabpanel" aria-labelledby="lmm-tab-engines" hidden>
+        <div class="lmm-section-head"><h3>Серверы инференса</h3><button class="button primary" type="button" data-lmm-act="detect">Обнаружить движки</button></div>
+        <div id="lmm-engine-list" class="lmm-engine-list"></div>
+        <div id="lmm-engine-detail"></div>
+      </section>
+      <section id="lmm-resources" role="tabpanel" aria-labelledby="lmm-tab-resources" hidden>
+        <div class="lmm-section-head"><h3>Ресурсы компьютера</h3><button class="button secondary" type="button" data-lmm-act="resource-refresh">Обновить</button></div>
+        <div id="lmm-resources-detail"></div>
+        <article class="lmm-card">
+          <h4>Хранилище GGUF</h4>
+          <div id="lmm-storage-list"></div>
+          <label>Директория хранения<input id="lmm-storage-path" type="text" placeholder="Абсолютный путь"></label>
+          <div class="horizontal-actions">
+            <button class="button secondary" type="button" data-lmm-act="pick" data-kind="folder" data-target="lmm-storage-path">Выбрать папку</button>
+            <button class="button secondary" type="button" data-lmm-act="storage-add">Добавить</button>
+            <button class="button secondary" type="button" data-lmm-act="storage-primary">Сделать основной</button>
+          </div>
+        </article>
+      </section>
+      <section id="lmm-jobs" role="tabpanel" aria-labelledby="lmm-tab-jobs" hidden>
+        <div class="lmm-section-head"><h3>Загрузки</h3></div>
+        <div id="lmm-job-list"></div>
+        <div class="lmm-download-sources">
+          <article class="lmm-card">
+            <h4>Hugging Face</h4>
+            <label>Репозиторий или файл GGUF<input id="lmm-hf-url" type="url" placeholder="https://huggingface.co/организация/модель"></label>
+            <label>Токен доступа (необязательно)<input id="lmm-hf-token" type="password" autocomplete="off"></label>
+            <button class="button secondary" type="button" data-lmm-act="hf-files">Получить список файлов</button>
+            <div id="lmm-hf-files"></div>
+          </article>
+          <article class="lmm-card">
+            <h4>Ollama</h4>
+            <label>ID модели Ollama<input id="lmm-ollama-tag" type="text" placeholder="имя:тег" autocomplete="off"></label>
+            <button class="button secondary" type="button" data-lmm-act="ollama-pull">Скачать в Ollama</button>
+          </article>
+        </div>
+      </section>
+    </div>
+  </dialog>
   <dialog id="settingsModal" class="settings-modal">
     <div class="dialog-header"><h2>Настройки</h2><button class="icon-button" id="settingsClose" aria-label="Закрыть"><span data-icon="x"></span></button></div>
     <div class="dialog-layout">
@@ -147,6 +230,7 @@
           <div id="presetSettingsPanel"></div>
         </section>
         <section class="settings-pane hidden" data-pane="providers">
+          <button class="button secondary" type="button" id="openLocalModelsSettings"><span data-icon="server"></span> Локальные модели</button>
           <h3>Локальная Ollama</h3><p class="help">Для локальных моделей нужна запущенная Ollama.</p>
           <label class="field-label">Адрес Ollama <input id="ollamaUrl" type="url" placeholder="http://127.0.0.1:11434"></label>
           <div class="horizontal-actions"><button class="button primary" id="saveOllama">Сохранить</button><button class="button secondary" id="refreshOllama">Обновить модели</button></div><p class="inline-status" id="ollamaStatus"></p>

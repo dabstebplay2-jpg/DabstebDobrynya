@@ -7,7 +7,10 @@ const sampling = [
   field('top_p','Top P',0,1,0.01),
   field('top_k','Top K',0,1000,1),
   field('min_p','Min P',0,1,0.01),
-  field('repeat_penalty','Repeat penalty',0,3,0.01)
+  field('repeat_penalty','Repeat penalty',0,3,0.01),
+  field('presence_penalty','Presence penalty',-2,2,0.01),
+  field('frequency_penalty','Frequency penalty',-2,2,0.01),
+  field('seed','Seed',0,2147483647,1)
 ];
 const geminiFields = {temperature:'temperature',top_p:'topP',top_k:'topK'};
 
@@ -40,6 +43,9 @@ export function modelSettingsSchema(provider, info) {
   if (info.reasoning?.budget) {
     const {min,max}=info.reasoning.budget;
     fields.push(field('reasoningBudget','Бюджет мышления по умолчанию, токены',min,max,1));
+  }
+  if (['ollama','llamacpp'].includes(adapter)&&info.capabilities?.tools!==false) {
+    fields.push({key:'tools',label:'Структурированные вызовы инструментов',choices:['enabled','disabled'],defaultValue:'enabled'});
   }
   fields.push({key:'instructions',label:'Дополнительные инструкции',maxLength:5000});
   fields.push(...taskFields,...(['ollama','llamacpp'].includes(adapter)?[]:billingFields));

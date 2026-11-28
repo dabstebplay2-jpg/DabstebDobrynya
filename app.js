@@ -6,6 +6,7 @@ import {cleanGenerationStats,clockText,phaseLabels,statsMode,summarizeGeneration
 import { decodeResponseBlock } from './src/response-format.mjs';
 import { workspaceUI } from './src/workspace-ui.mjs';
 import { localFolderUI } from './src/local-folder-ui.mjs';
+import {localManagerUI} from './src/local-model-manager-ui.mjs';
 
 (() => {
   'use strict';
@@ -157,7 +158,8 @@ import { localFolderUI } from './src/local-folder-ui.mjs';
   }
   const sameModel = (a,b) => !!a && !!b && a.kind===b.kind && a.providerId===b.providerId && a.model===b.model;
   const validSelection = selection => selection?.model && (selection.kind==='ollama' ||
-    state.config?.providers.some(provider => provider.id===selection.providerId));
+    state.config?.providers.some(provider => provider.id===selection.providerId) ||
+    state.config?.localModels?.some(model=>model.id===selection.providerId&&model.id===selection.model));
   const identity = model => JSON.stringify([model.kind,model.providerId||'',model.model]);
   const providerLabel = provider => provider?.adapter==='llamacpp' && provider.name.toLowerCase()!=='llama.cpp'
     ? 'llama.cpp · '+provider.name : provider?.name;
@@ -187,6 +189,10 @@ import { localFolderUI } from './src/local-folder-ui.mjs';
       const records = new Map((provider.catalog || []).map(record=>[record.id,record]));
       for (const id of provider.models || []) if (!records.has(id)) records.set(id,{id});
       for (const [id,record] of records) models.push({kind:'api',model:id,providerId:provider.id,record,connection:providerLabel(provider)});
+    }
+    for (const model of state.config?.localModels||[]) {
+      models.push({kind:'api',model:model.id,providerId:model.id,record:{id:model.id,name:model.name},
+        connection:model.provider,managed:true});
     }
     for (const entry of models) entry.developer = developerFor(entry);
     state.models = models.sort((a,b) => Number(b.kind==='ollama')-Number(a.kind==='ollama') ||
@@ -220,7 +226,7 @@ import { localFolderUI } from './src/local-folder-ui.mjs';
       if (provider.adapter==='llamacpp') groups.set(provider.id,{label:providerLabel(provider),entries:[]});
     }
     for (const entry of state.models.filter(entry=>modelMatches(entry,filter))) {
-      const key = entry.providerId||entry.kind;
+      const key = entry.managed?'managed:'+entry.connection:entry.providerId||entry.kind;
       if (!groups.has(key)) groups.set(key,{label:entry.connection,entries:[]});
       groups.get(key).entries.push(entry);
     }
@@ -511,7 +517,7 @@ import { localFolderUI } from './src/local-folder-ui.mjs';
       details.append(heading,choices,visibility);
       root.append(details);
     }
-    capabilityEditor(root,{capability,configured:info.reasoningOverride,controls:info.reasoningControls||[],
+    if(!info.managerModel) capabilityEditor(root,{capability,configured:info.reasoningOverride,controls:info.reasoningControls||[],
       onSave:async reasoning=>{
         const updated=await api('/api/model-capabilities',jsonOpts('PUT',{...sel,reasoning}));
         if (sameModel(sel,state.selected)) {state.modelInfo=updated;renderCurrentSettings();}
@@ -628,7 +634,7 @@ function renderCurrentSettings() {
       const input = document.createElement(spec.choices?'select':spec.maxLength?'textarea':'input');
       input.name = spec.key;
       if (spec.choices) {
-        for (const mode of spec.choices) input.add(new Option(effortLabels[mode]||mode,mode));
+        for (const mode of spec.choices) input.add(new Option(effortLabels[mode]||{enabled:'Включены',disabled:'Отключены'}[mode]||mode,mode));
         input.value = spec.choices.includes(draft.values[spec.key]) ? draft.values[spec.key] : spec.defaultValue;
       } else if (spec.maxLength) {
         input.rows = 4;
@@ -1297,6 +1303,7 @@ function renderCurrentSettings() {
       settleWork(assistant);
       state.busy=false;state.streamingId=null;state.controller=null;state.status='';c.updatedAt=Date.now();updateSendButton();renderChats();patchStreamingMessage(assistant,false);void saveNow().catch(()=>{});
       if(payload.kind==='ollama')void refreshOllama();
+      else if(state.config?.localModels?.some(model=>model.id===payload.providerId))void loadModes();
     }
   }
   function editUser(index) {
@@ -1412,6 +1419,13 @@ function renderCurrentSettings() {
     }catch(e){toast('Ошибка запуска: '+e.message);$('currentModelLabel').textContent='Нет подключения к серверу';}
   }
   // Боковые панели, меню, выбор модели.
+  const localModels=localManagerUI({dialog:$('localModelsModal'),isBusy:()=>state.busy,
+    onChoose:selection=>void selectModel(selection),
+    onCatalog:models=>{if(state.config){state.config.localModels=models;renderModels();}}});
+  const openLocalModels=()=>{closePopups();closeMobile();localModels.open();};
+  $('localModelsButton').onclick=openLocalModels;
+  $('modelLocalManage').onclick=openLocalModels;
+  $('openLocalModelsSettings').onclick=()=>{$('settingsModal').close();openLocalModels();};
   $('toggleSidebar').onclick=toggleSidebar;
   $('openMobile').onclick=openMobile;$('closeMobile').onclick=closeMobile;$('mobileShade').onclick=closeMobile;
   matchMedia('(max-width: 720px)').addEventListener('change', closeMobile);

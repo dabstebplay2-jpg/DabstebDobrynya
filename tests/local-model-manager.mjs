@@ -1,0 +1,231 @@
+import assert from 'node:assert/strict';
+import {execFile,spawn} from 'node:child_process';
+import {createHash} from 'node:crypto';
+import {EventEmitter,once} from 'node:events';
+import {access,cp,mkdir,mkdtemp,readFile,rename,rm,writeFile} from 'node:fs/promises';
+import {createServer} from 'node:http';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {PassThrough} from 'node:stream';
+import {test} from 'node:test';
+import {setTimeout as delay} from 'node:timers/promises';
+import {fileURLToPath} from 'node:url';
+import {promisify} from 'node:util';
+import {downloadJobs,downloadRequest,hfSelection,transfer} from '../src/local-downloads.mjs';
+import {cleanLaunchProfile,createEngineRuntime,llamaArguments} from '../src/local-engines.mjs';
+import {decodeGguf,checkedPath,sha256File,siblingsFor} from '../src/local-weights.mjs';
+import {zipSync} from '../vendor/fflate.mjs';
+
+const long=value=>{const buffer=Buffer.alloc(8);buffer.writeBigUInt64LE(BigInt(value));return buffer;};
+const integer=value=>{const buffer=Buffer.alloc(4);buffer.writeUInt32LE(value);return buffer;};
+const string=value=>Buffer.concat([long(Buffer.byteLength(value)),Buffer.from(value)]);
+const fixture=Buffer.concat([Buffer.from('GGUF'),integer(3),long(0),long(5),string('general.architecture'),integer(8),string('qwen35'),
+  string('general.name'),integer(8),string('GGUF fixture'),
+  string('qwen35.context_length'),integer(4),integer(8192),string('general.file_type'),integer(4),integer(141),
+  string('tokenizer.ggml.tokens'),integer(9),integer(8),long(1),string('fixture')]);
+const dir=async t=>{
+  const path=await mkdtemp(join(tmpdir(),'local-models-'));
+  t.after(()=>rm(path,{recursive:true,force:true,maxRetries:3}));
+  return path;
+};
+const listen=async server=>{server.listen(0,'127.0.0.1');await once(server,'listening');return server.address().port;};
+const close=server=>new Promise(resolve=>{server.close(resolve);server.closeAllConnections();});
+
+test('GGUF metadata identifies the real format and rejects incomplete headers and shards',()=>{
+  const model=decodeGguf(fixture);
+  assert.equal(model.name,'GGUF fixture');
+  assert.equal(model.architecture,'qwen35');
+  assert.equal(model.context,8192);
+  assert.equal(model.quantization,'PQ2_0');
+  assert.equal(model.mtp,null);
+  assert.throws(()=>decodeGguf(fixture.subarray(0,40)),/заголовок/);
+  assert.throws(()=>siblingsFor('x-00001-of-00002.gguf',['x-00001-of-00002.gguf']),/отсутствуют/);
+  assert.deepEqual(siblingsFor('x-00002-of-00002.gguf'),['x-00001-of-00002.gguf','x-00002-of-00002.gguf']);
+});
+
+test('release and model fetches keep tokens on the official origin and validate HTTP Range and SHA-256',async t=>{
+  const root=await dir(t), destination=join(root,'fixture.gguf'), bytes=Buffer.from('123456789');
+  const expected=createHash('sha256').update(bytes).digest('hex');
+  await writeFile(destination,bytes.subarray(0,3));
+  const seen=[];
+  await transfer({url:'https://huggingface.co/a/b/resolve/main/test.gguf',bytes:9,sha256:expected},destination,
+    {hosts:hostname=>hostname==='huggingface.co'||hostname==='storage.hf.co',token:'private',fetcher:async(url,options)=>{
+      seen.push([url.hostname,options.headers.Authorization,options.headers.Range,options.redirect]);
+      if(url.hostname==='huggingface.co')return new Response(null,{status:302,headers:{Location:'https://storage.hf.co/model'}});
+      return new Response(bytes.subarray(3),{status:206,headers:{'Content-Range':'bytes 3-8/9'}});
+    }});
+  assert.deepEqual(seen,[['huggingface.co','Bearer private','bytes=3-','manual'],['storage.hf.co',undefined,'bytes=3-','manual']]);
+  assert.deepEqual(await readFile(destination),bytes);
+  await assert.rejects(downloadRequest('https://huggingface.co/a',{hosts:host=>host==='huggingface.co',fetcher:async()=>
+    new Response(null,{status:302,headers:{Location:'http://127.0.0.1:3000/internal'}})}),/официального источника/);
+  await assert.rejects(transfer({url:'https://huggingface.co/a',bytes:3,sha256:expected},join(root,'bad.gguf'),
+    {hosts:()=>true,fetcher:async()=>new Response('bad')}),/SHA-256/);
+  const catalog={files:['a-00001-of-00002.gguf','a-00002-of-00002.gguf','projector.gguf'].map(name=>({name,bytes:3}))};
+  assert.equal(hfSelection(catalog,catalog.files[1].name,catalog.files[2].name).entries.length,3);
+  const jobs=downloadJobs();
+  const id=jobs.add('one','fixture',async({signal})=>delay(60000,null,{signal})).id;
+  jobs.cancel(id);
+  for(let i=0;i<40&&jobs.list()[0].state==='running';i++)await delay(10);
+  assert.equal(jobs.list()[0].state,'cancelled');
+});
+
+test('profiles use a fixed argument array and protect active and external processes',async t=>{
+  const root=await dir(t), exe=join(root,process.platform==='win32'?'llama-server.exe':'llama-server');
+  await writeFile(exe,'fixture used only to verify the path and checksum');
+  const probe=createServer(), port=await listen(probe);
+  await close(probe);
+  const engine={path:exe,hash:await sha256File(exe),host:'127.0.0.1',port,
+    flags:['--alias','--api-key','--ctx-size','--parallel','--load-mode','--jinja','--spec-type'],
+    choices:{mtp:['draft-mtp']}};
+  const gguf=join(root,'test.gguf');
+  await writeFile(gguf,fixture);
+  const model={id:'managed-fixture',files:[gguf],meta:{},profile:{context:8192,idle:1}};
+  assert.throws(()=>cleanLaunchProfile({context:'8192 & arbitrary'},engine,{}),/Недоступное поле/);
+  assert.throws(()=>cleanLaunchProfile({mtp:'draft-mtp'},engine,{}),/MTP/);
+  assert.throws(()=>llamaArguments({...model,profile:{arbitrary:1}},engine,engine),/Недоступное поле/);
+  let launches=0, kills=0, child;
+  const launch=(file,args,options)=>{
+    launches++;
+    assert.equal(file,verifiedExe);
+    assert.equal(options.shell,false);
+    assert.equal(args[args.indexOf('--model')+1],gguf);
+    assert.equal(args[args.indexOf('--ctx-size')+1],'8192');
+    child=Object.assign(new EventEmitter(),{stdout:new PassThrough(),stderr:new PassThrough(),pid:7746,
+      kill(){kills++;setImmediate(()=>child.emit('close',0));}});
+    child.stdout.write('test log\n');
+    return child;
+  };
+  const runtime=createEngineRuntime({settings:()=>engine,app:()=>({port:3333,search:'http://localhost:8080'}),
+    launch,fetcher:async url=>String(url).endsWith('/health')?Response.json({status:'ok'}):Response.json({data:[{id:model.id}]})});
+  t.after(()=>runtime.shutdown());
+  const verifiedExe=(await checkedPath(exe)).path;
+  assert.equal((await runtime.status('prism')).owner,'external');
+  await assert.rejects(runtime.stop('prism'),/не управляет/);
+  await assert.rejects(runtime.start('prism',{...model,network:{host:'127.0.0.1',port:8080}}),/веб-поиск/);
+  const occupied=createServer();const used=await listen(occupied);
+  try {await assert.rejects(runtime.start('prism',{...model,network:{host:'127.0.0.1',port:used}}),/занят/);}
+  finally {await close(occupied);}
+  const lease=await runtime.retain('prism',model);
+  assert.equal(launches,1);
+  assert.equal((await runtime.status('prism')).state,'generating');
+  await assert.rejects(runtime.stop('prism'),/Дождитесь/);
+  assert.equal(kills,0);
+  lease.release();
+  await delay(1100);
+  assert.equal(kills,1);
+  await runtime.start('prism',model);
+  child.emit('close',42);
+  assert.match((await runtime.status('prism',false)).error,/42/);
+  await assert.rejects(runtime.retain('prism',model),/Предыдущий запуск/);
+});
+
+test('manager API requires the local UI and preserves the source across copy, move, restart and deletion', {timeout:14000},async t=>{
+  const root=await mkdtemp(join(tmpdir(),'local-models-http-'));
+  const run=join(root,'app');await mkdir(run);
+  for(const name of ['server.mjs','src','prompts'])await cp(new URL('../'+name,import.meta.url),join(run,name),{recursive:true});
+  let child,exited;
+  const stop=async()=>{if(child&&child.exitCode===null&&child.signalCode===null)child.kill();await exited;};
+  const server=createServer(),port=await listen(server);await close(server);
+  const base='http://127.0.0.1:'+port, url=base+'/api/local-models';
+  const upstream=createServer(async(req,res)=>{
+    if(req.url==='/api/pull') {
+      let raw='';
+      for await(const chunk of req)raw+=chunk;
+      const body=JSON.parse(raw);
+      res.writeHead(200,{'Content-Type':'application/x-ndjson'});
+      res.write(JSON.stringify({status:'downloading',digest:'one',completed:2,total:4})+'\n');
+      if(body.model==='slow-fixture:latest')return;
+      return res.end(JSON.stringify({status:'success',digest:'one',completed:4,total:4})+'\n');
+    }
+    res.setHeader('Content-Type','application/json');
+    res.end(JSON.stringify(req.url==='/api/version'?{version:'local-fixture'}:{models:[]}));
+  });
+  const ollama=await listen(upstream);
+  t.after(async()=>{await stop();await close(upstream);await rm(root,{recursive:true,force:true,maxRetries:3});});
+  const source=join(root,'source.gguf'), a=join(root,'weights-a'), b=join(root,'weights-b');
+  await writeFile(source,fixture);await mkdir(a);await mkdir(b);
+  async function start() {
+    child=spawn(process.execPath,['server.mjs'],{cwd:run,env:{...process.env,PORT:String(port),OLLAMA_MODELS:join(root,'absent')},stdio:'ignore'});
+    exited=once(child,'exit');
+    for(let i=0;i<100;i++){
+      if(await fetch(base+'/api/config').then(r=>r.ok,()=>false))return;
+      await delay(35);
+    }
+    assert.fail('app did not start');
+  }
+  const request=(action,body,headers={})=>fetch(url,{method:'POST',headers:{origin:base,'x-dabi-local-manager':'1',
+    'content-type':'application/json',...headers},body:JSON.stringify({action,...body})});
+  const read=async action=>{
+    const reply=await action,data=await reply.json();assert.ok(reply.ok,JSON.stringify(data));return data;
+  };
+  const invoke=(action,body)=>read(request(action,body));
+  const list=(view='')=>read(fetch(url+(view?'?view='+view:''),{headers:{'x-dabi-local-manager':'1'}}));
+  async function waitJob(id,state) {
+    for(let i=0;i<60;i++) {
+      const job=(await list('jobs')).jobs.find(v=>v.id===id);
+      if(job?.state===state)return job;
+      await delay(25);
+    }
+    assert.fail('unexpected job state: '+JSON.stringify((await list('jobs')).jobs));
+  }
+  await start();
+  assert.equal((await fetch(url)).status,403);
+  assert.equal((await request('detect',{}, {origin:'https://example.org'})).status,403);
+  assert.equal((await request('detect',{}, {origin:''})).status,403);
+  assert.equal((await request('engine-verify',{engine:'prism',path:'x'})).status,400);
+  assert.equal((await request('engine-settings',{engine:'prism',host:'0.0.0.0',port:8082})).status,400);
+  await invoke('engine-settings',{engine:'ollama',host:'127.0.0.1',port:ollama});
+  assert.equal((await invoke('engine-check',{engine:'ollama'})).owner,'external');
+  assert.equal((await request('engine-stop',{engine:'ollama'})).status,409);
+  const pulled=await invoke('ollama-pull',{model:'fixture:latest',confirm:true});
+  assert.equal((await waitJob(pulled.id,'completed')).received,4);
+  const slow=await invoke('ollama-pull',{model:'slow-fixture:latest',confirm:true});
+  await invoke('job-cancel',{id:slow.id});
+  assert.equal((await waitJob(slow.id,'cancelled')).state,'cancelled');
+  await invoke('storage-primary',{path:a});
+  await invoke('storage-add',{path:b});
+  const link=await invoke('import',{path:source,mode:'reference'});
+  const copied=await invoke('import',{path:source,mode:'copy'});
+  let job;
+  for(let i=0;i<60;i++) {
+    job=(await list('jobs')).jobs.find(v=>v.id===copied.id);
+    if(job?.state!=='running')break;
+    await delay(35);
+  }
+  assert.equal(job.state,'completed',job?.error);
+  const model=job.result.id;
+  assert.notEqual(model,link.id);
+  assert.equal((await request('remove',{id:link.id,confirm:true,deleteFiles:true})).status,403);
+  await invoke('move',{id:model,root:b,confirm:true});
+  const entry=JSON.parse(await readFile(join(run,'data','local-models.json'),'utf8')).models[model];
+  assert.equal(entry.storageRoot.toLowerCase(),(await checkedPath(b,true)).path.toLowerCase());
+  assert.deepEqual(await readFile(entry.files[0]),fixture);
+  await stop();
+  await start();
+  assert.equal((await list()).models.length,2);
+  const movedSource=join(root,'source-renamed.gguf');
+  await rename(source,movedSource);
+  await invoke('storage-add',{path:b});
+  assert.equal((await list()).models.find(item=>item.id===link.id).status,'unavailable');
+  await rename(movedSource,source);
+  await invoke('remove',{id:model,confirm:true,deleteFiles:true});
+  await assert.rejects(access(entry.files[0]),{code:'ENOENT'});
+  await invoke('remove',{id:link.id,confirm:true});
+  assert.deepEqual(await readFile(source),fixture);
+});
+
+test('Windows portable ZIP extraction rejects traversal and special file entries', {skip:process.platform!=='win32'},async t=>{
+  const root=await dir(t),out=join(root,'output'),bad=join(root,'bad.zip'),link=join(root,'link.zip'),valid=join(root,'valid.zip');
+  await mkdir(out);
+  await writeFile(bad,zipSync({'../escape.txt':Buffer.from('blocked')}));
+  await writeFile(link,zipSync({'target.txt':[Buffer.from('outside.txt'),{os:3,attrs:0xa1ff0000}]}));
+  await writeFile(valid,zipSync({'bin/fixture.txt':Buffer.from('works')}));
+  const script=fileURLToPath(new URL('../src/local-engine-unzip.ps1',import.meta.url));
+  const run=archive=>promisify(execFile)(join(process.env.SystemRoot||'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe'),
+    ['-NoProfile','-NonInteractive','-File',script,'-Archive',archive,'-Destination',out],{shell:false,windowsHide:true});
+  await assert.rejects(run(bad));
+  await assert.rejects(run(link));
+  await assert.rejects(access(join(root,'escape.txt')),{code:'ENOENT'});
+  await run(valid);
+  assert.equal(await readFile(join(out,'bin','fixture.txt'),'utf8'),'works');
+});
