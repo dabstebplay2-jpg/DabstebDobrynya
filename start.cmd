@@ -8,7 +8,7 @@ if errorlevel 1 (
     exit /b 1
 )
 echo.
-echo Dabi - local web chat
+echo DabstebDobrynya - local web chat
 echo Launching server... URL will appear below.
 echo Press Ctrl+C to stop.
 echo.

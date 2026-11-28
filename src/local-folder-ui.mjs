@@ -1,4 +1,4 @@
-export function localFolderUI({root,dialog,api,jsonOpts,toast,chatId,ensureChat,saveChat}) {
+export function localFolderUI({root,dialog,api,jsonOpts,toast,chatId,ensureChat,saveChat,onChange=()=>{}}) {
   root.innerHTML = '<form class="folder-form" data-connect>' +
     '<p class="help" role="status">Папка не подключена.</p>' +
     '<label>Путь к папке<input name="path" autocomplete="off" spellcheck="false" required></label>' +
@@ -40,6 +40,7 @@ export function localFolderUI({root,dialog,api,jsonOpts,toast,chatId,ensureChat,
     chip.textContent = active ? 'Доступ ИИ: вкл' : 'Доступ ИИ: выкл';
     chip.title = active ? 'Изучение подключённой папки включено. Нажмите для обычного чата.' :
       'Нажмите, чтобы дать модели доступ к подключённой папке.';
+    onChange();
   }
   chip.onclick = ()=>{
     const id = chatId();
@@ -284,6 +285,10 @@ export function localFolderUI({root,dialog,api,jsonOpts,toast,chatId,ensureChat,
       if (open) void refresh();
     },
     pick:chooseFolder,
+    summary() {
+      const resource=session();
+      return resource?{name:resource.name,connected:resource.status==='connected',allowed:resource.status==='connected'&&!muted.has(chatId())}:null;
+    },
     context() { return session()?.status==='connected'&&!muted.has(chatId()) ? session().id : null; },
     receive(packet,id) {
       if (packet.type==='folder_consent_closed') {

@@ -62,7 +62,7 @@ export function renderReasoningChoices(root,{capability,choice:stored,profile,di
     notice.setAttribute('role','status');
     controls.append(notice);
   }
-  const options = [['auto','По умолчанию'],...(capability.automatic?[['dabi_auto','Авто Dabi']]:[])];
+  const options = [['auto','По умолчанию'],...(capability.automatic?[['dabi_auto','Авто DD']]:[])];
   if (capability.adaptive) {
     const options=[['auto','По умолчанию'],['adaptive','Адаптивно'],...(capability.off?[['none','Выкл']]:[])];
     controls.append(radioRow('Режим мышления',options,choice.thinkingMode||
@@ -107,7 +107,7 @@ export function renderReasoningChoices(root,{capability,choice:stored,profile,di
     label.append(budget);
     controls.append(label);
   }
-  if (choice.reasoningMode==='dabi_auto') controls.append(element('p','Dabi выбирает уровень по запросу. При неопределённости действует настройка провайдера.'));
+  if (choice.reasoningMode==='dabi_auto') controls.append(element('p','Приложение выбирает уровень по запросу. При неопределённости действует настройка провайдера.'));
   root.append(controls);
 }
 

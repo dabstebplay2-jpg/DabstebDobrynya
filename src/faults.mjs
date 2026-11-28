@@ -29,7 +29,7 @@ export function faultPacket(error, {adapter, secrets = []} = {}) {
     provider:status===401 || status===403 ? label+' отклонил доступ. Проверьте ключ и разрешения модели.' :
       status===429 ? label+' ограничил частоту запросов. Повторите позже.' : label+' не смог завершить ответ.',
     search:'Поиск временно недоступен.',
-    server:'Dabi не смог обработать запрос.'
+    server:'Сервер DD не смог обработать запрос.'
   };
   const text = error?.status>=400 && error.status<500 ? safeDiagnostic(error.message,secrets) : messages[category]||messages.server;
   return { type:'error',category,text,...(detail&&detail!==text?{detail}:{}),...(status?{status}:{}) ,...(typeof error?.code==='string'&&/^(?:MODEL_REASONING_[A-Z_]+|RESOURCE_GUARD)$/.test(error.code)?{code:error.code}:{}) };

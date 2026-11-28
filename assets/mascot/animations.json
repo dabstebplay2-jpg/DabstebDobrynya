@@ -1,0 +1,227 @@
+{
+  "version": 1,
+  "frameWidth": 256,
+  "frameHeight": 256,
+  "columns": 4,
+  "rows": 2,
+  "frameOrder": "row-major",
+  "defaultState": "idle",
+  "animations": {
+    "idle": {
+      "label": "Ожидание",
+      "sprite": "idle.png",
+      "frameCount": 8,
+      "frameDurationsMs": [
+        500,
+        280,
+        280,
+        200,
+        120,
+        120,
+        160,
+        500
+      ],
+      "loop": true,
+      "nextState": null,
+      "frames": [
+        "frames/idle/01.png",
+        "frames/idle/02.png",
+        "frames/idle/03.png",
+        "frames/idle/04.png",
+        "frames/idle/05.png",
+        "frames/idle/06.png",
+        "frames/idle/07.png",
+        "frames/idle/08.png"
+      ]
+    },
+    "thinking": {
+      "label": "Рассуждение",
+      "sprite": "thinking.png",
+      "frameCount": 8,
+      "frameDurationsMs": [
+        300,
+        220,
+        220,
+        220,
+        220,
+        160,
+        180,
+        300
+      ],
+      "loop": true,
+      "nextState": null,
+      "frames": [
+        "frames/thinking/01.png",
+        "frames/thinking/02.png",
+        "frames/thinking/03.png",
+        "frames/thinking/04.png",
+        "frames/thinking/05.png",
+        "frames/thinking/06.png",
+        "frames/thinking/07.png",
+        "frames/thinking/08.png"
+      ]
+    },
+    "searching": {
+      "label": "Поиск информации",
+      "sprite": "searching.png",
+      "frameCount": 8,
+      "frameDurationsMs": [
+        240,
+        240,
+        240,
+        240,
+        240,
+        240,
+        240,
+        240
+      ],
+      "loop": true,
+      "nextState": null,
+      "frames": [
+        "frames/searching/01.png",
+        "frames/searching/02.png",
+        "frames/searching/03.png",
+        "frames/searching/04.png",
+        "frames/searching/05.png",
+        "frames/searching/06.png",
+        "frames/searching/07.png",
+        "frames/searching/08.png"
+      ]
+    },
+    "reading": {
+      "label": "Чтение страниц и файлов",
+      "sprite": "reading.png",
+      "frameCount": 8,
+      "frameDurationsMs": [
+        350,
+        250,
+        250,
+        130,
+        130,
+        220,
+        250,
+        350
+      ],
+      "loop": true,
+      "nextState": null,
+      "frames": [
+        "frames/reading/01.png",
+        "frames/reading/02.png",
+        "frames/reading/03.png",
+        "frames/reading/04.png",
+        "frames/reading/05.png",
+        "frames/reading/06.png",
+        "frames/reading/07.png",
+        "frames/reading/08.png"
+      ]
+    },
+    "coding": {
+      "label": "Работа с кодом",
+      "sprite": "coding.png",
+      "frameCount": 8,
+      "frameDurationsMs": [
+        160,
+        160,
+        160,
+        160,
+        160,
+        160,
+        160,
+        160
+      ],
+      "loop": true,
+      "nextState": null,
+      "frames": [
+        "frames/coding/01.png",
+        "frames/coding/02.png",
+        "frames/coding/03.png",
+        "frames/coding/04.png",
+        "frames/coding/05.png",
+        "frames/coding/06.png",
+        "frames/coding/07.png",
+        "frames/coding/08.png"
+      ]
+    },
+    "compacting": {
+      "label": "Сжатие контекста",
+      "sprite": "compacting.png",
+      "frameCount": 8,
+      "frameDurationsMs": [
+        240,
+        240,
+        240,
+        240,
+        240,
+        240,
+        240,
+        240
+      ],
+      "loop": true,
+      "nextState": null,
+      "frames": [
+        "frames/compacting/01.png",
+        "frames/compacting/02.png",
+        "frames/compacting/03.png",
+        "frames/compacting/04.png",
+        "frames/compacting/05.png",
+        "frames/compacting/06.png",
+        "frames/compacting/07.png",
+        "frames/compacting/08.png"
+      ]
+    },
+    "error": {
+      "label": "Ошибка",
+      "sprite": "error.png",
+      "frameCount": 8,
+      "frameDurationsMs": [
+        250,
+        250,
+        250,
+        300,
+        350,
+        300,
+        300,
+        650
+      ],
+      "loop": false,
+      "nextState": "idle",
+      "frames": [
+        "frames/error/01.png",
+        "frames/error/02.png",
+        "frames/error/03.png",
+        "frames/error/04.png",
+        "frames/error/05.png",
+        "frames/error/06.png",
+        "frames/error/07.png",
+        "frames/error/08.png"
+      ]
+    },
+    "success": {
+      "label": "Завершение задачи",
+      "sprite": "success.png",
+      "frameCount": 8,
+      "frameDurationsMs": [
+        200,
+        160,
+        160,
+        180,
+        180,
+        200,
+        250,
+        650
+      ],
+      "loop": false,
+      "nextState": "idle",
+      "frames": [
+        "frames/success/01.png",
+        "frames/success/02.png",
+        "frames/success/03.png",
+        "frames/success/04.png",
+        "frames/success/05.png",
+        "frames/success/06.png",
+        "frames/success/07.png",
+        "frames/success/08.png"
+      ]
+    }
+  }
+}

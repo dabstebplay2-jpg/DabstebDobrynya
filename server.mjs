@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { searchHealth, searchOutcome, readPriority, sourceDomains, requestedSource, sourceWeight, searchTerms } from './src/search.mjs';
 import {createDiagnostics,diagnosticFailure,components as diagnosticComponents} from './src/diagnostics.mjs';
-import { cleanWorkEvent, publicFolderQueries, workJournal } from './src/work-events.mjs';
+import { cleanAgentEvent, cleanWorkEvent, publicFolderQueries, workJournal } from './src/work-events.mjs';
 import { compactResearchSources, createResearchMetrics, evidenceMessage, factLedger, makeResearchPlan, researchCoverage } from './src/research-engine.mjs';
 import { pageExcerpt, readSearchPagesFast } from './src/reader.mjs';
 import { searchTool, imageSearchTool, readSourcesTool, publishSectionTool, queryLimit, reserveQueries, ToolCallCollector, toolCallingUnsupported, extractPlannerJson, strictPlannerJson } from './src/model-tools.mjs';
@@ -289,7 +289,7 @@ function estimateHistory(chat,kind,capabilities) {
 async function previewContext(input,signal) {
   if(!['api','ollama'].includes(input.kind)||typeof input.model!=='string'||input.model.length>255)throw err('Выберите модель.');
   const connection=input.kind==='api'?getProvider(input.providerId):ollamaConnection();
-  if(connection.managerModel&&connection.managerModel!==input.model)throw err('Выберите модель из каталога My AI Hub.');
+  if(connection.managerModel&&connection.managerModel!==input.model)throw err('Выберите модель из каталога DD.');
   const engine=adapterFor(connection), isLocal=['ollama','llamacpp'].includes(engine);
   const chat=validWorkspaceId(input.chatId)?chats.find(item=>item.id===input.chatId):null;
   const model=effectiveModel(connection,input.model,metadataCache.get(metadataKey(connection,input.model))?.detail);
@@ -510,7 +510,7 @@ async function chatStream(req, res) {
   }
   if(!['ollama','api'].includes(input.kind)||!String(input.model||'').trim())throw err('Выберите модель.');
   checkMessages(input.messages);
-  if (input.localFolderId && !folderClient(req)) throw err('Папка доступна только из интерфейса Dabi.',403);
+  if (input.localFolderId && !folderClient(req)) throw err('Папка доступна только из интерфейса DD.',403);
   const folder = input.localFolderId ? folders.require(chatId,input.localFolderId) : null;
   const folderSignal = folder?.controller.signal;
   const folderAnswers = new Set((chat?.messages||[]).filter(message=>message.localFolderAnswer).map(message=>message.content));
@@ -813,7 +813,7 @@ async function chatStream(req, res) {
   const attachmentsCost=new WeakMap(), resultMessages=new WeakSet();
   const system=userInstructions(customSettings);
   const simpleGreeting=intent.greeting&&!privateTurn&&input.messages.length===1;
-  const instructions = (simpleGreeting?['Ты отвечаешь в Dabi. Ответь кратко на языке пользователя.',...system.slice(1)]:
+  const instructions = (simpleGreeting?['Ты — универсальный ИИ-ассистент приложения DabstebDobrynya (DD). Dabi — визуальный маскот интерфейса. Отвечай кратко и естественно на языке пользователя.',...system.slice(1)]:
     [...system,dynamicContext]).filter(Boolean).join('\n\n');
   const messages = [{role:'system',content:instructions}, ...convertMessages(input.messages,kind,engine==='llamacpp'?selected.capabilities:null,attachmentsCost)];
   const draftMessage=messages.findLast(message=>message.role==='user');
@@ -967,7 +967,7 @@ async function chatStream(req, res) {
     } catch (error) {
       if (overflowError(error)) {
         task.contextScale=Math.max(.55,(task.contextScale||1)-.12);
-        throw taskError('context','Провайдер отклонил объём контекста. При продолжении Dabi использует меньший бюджет.');
+        throw taskError('context','Провайдер отклонил объём контекста. При продолжении DD использует меньший бюджет.');
       }
       throw error;
     } finally {
@@ -1995,18 +1995,29 @@ async function route(req, res) {
     secrets:config.providers.map(provider=>provider.apiKey).filter(Boolean)})) return;
   if(path==='/api/local-models') {
     if(!localManager) throw err('Локальный каталог не загрузился. Проверьте data/local-models.json.',503);
-    if(req.headers['x-dabi-local-manager']!=='1')throw err('Менеджер доступен из локального интерфейса My AI Hub.',403);
+    if(req.headers['x-dabi-local-manager']!=='1')throw err('Менеджер доступен из локального интерфейса DD.',403);
     if(req.method==='GET') {
       const view=url.searchParams.get('view');
       return httpJson(res,200,view==='jobs'?{jobs:localManager.jobs()}:view==='resources'?await localManager.resources():await localManager.snapshot());
     }
     if(req.method==='POST') {
-      if(origin!==localOrigin&&origin!=='http://localhost:'+PORT)throw err('Нужен локальный запрос из интерфейса My AI Hub.',403);
+      if(origin!==localOrigin&&origin!=='http://localhost:'+PORT)throw err('Нужен локальный запрос из интерфейса DD.',403);
       return httpJson(res,200,await localManager.invoke(await requestJson(req,24576)));
     }
     return fail(res,405,'Операция не поддерживается.');
   }
   const staticFiles = {
+    '/obsidian.css':['obsidian.css','text/css'],
+    '/src/obsidian-work.mjs':['src/obsidian-work.mjs','text/javascript'],
+    '/src/dabi-mascot.mjs':['src/dabi-mascot.mjs','text/javascript'],
+    '/assets/obsidian/dd-dark.webp':['assets/obsidian/dd-dark.webp','image/webp'],
+    '/assets/obsidian/dd-light.webp':['assets/obsidian/dd-light.webp','image/webp'],
+    '/assets/obsidian/dd-favicon.png':['assets/obsidian/dd-favicon.png','image/png'],
+    '/assets/obsidian/animations.json':['assets/mascot/animations.json','application/json'],
+    ...Object.fromEntries(['idle','thinking','searching','reading','coding','compacting','error','success'].map(name=>{
+      const file='assets/obsidian/'+name+'.webp';
+      return ['/'+file,[file,'image/webp']];
+    })),
     '/src/diagnostics-ui.mjs':['src/diagnostics-ui.mjs','text/javascript'],
     '/src/context-window-ui.mjs':['src/context-window-ui.mjs','text/javascript'],
     '/src/model-control.mjs':['src/model-control.mjs','text/javascript'],
@@ -2029,14 +2040,14 @@ async function route(req, res) {
     '/vendor/highlight.min.js':['vendor/highlight.min.js','text/javascript'] };
   if (req.method === 'GET' && staticFiles[path]) {
     const [name, mime] = staticFiles[path];
-    res.writeHead(200, { 'Content-Type': mime + '; charset=utf-8', 'X-Content-Type-Options': 'nosniff',
+    res.writeHead(200, { 'Content-Type': mime.startsWith('image/')?mime:mime+'; charset=utf-8', 'X-Content-Type-Options': 'nosniff',
       'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: http:; connect-src 'self'; frame-src "+
         preview.origin+"; base-uri 'none'; object-src 'none'; frame-ancestors 'none'" });
     return res.end(await readFile(join(ROOT, name)));
   }
   if (req.method === 'GET' && path === '/favicon.ico') { res.writeHead(204); return res.end(); }
   if(path==='/api/diagnostics') {
-    if(req.headers['x-dabi-diagnostics']!=='1')throw err('Диагностика доступна в интерфейсе Dabi.',403);
+    if(req.headers['x-dabi-diagnostics']!=='1')throw err('Диагностика доступна в интерфейсе DD.',403);
     if(req.method==='GET') {
       diagnostics.report({component:'backend',operation:'health',code:'SERVER_READY',severity:'ok',message:'Приложение отвечает.'});
       const guard=localManager?.guardStatus();
@@ -2054,7 +2065,7 @@ async function route(req, res) {
   }
   if (req.method === 'GET' && path === '/api/config') return httpJson(res, 200, visibleConfig());
   if (req.method==='POST' && path==='/api/local-folder') {
-    if (!folderClient(req)) throw err('Папка доступна только из интерфейса Dabi.',403);
+    if (!folderClient(req)) throw err('Папка доступна только из интерфейса DD.',403);
     const input = await requestJson(req,16384);
     const {chatId,id,action} = input||{};
     const knownChat = () => validWorkspaceId(chatId) && chats.some(chat=>chat.id===chatId);
@@ -2262,7 +2273,7 @@ async function route(req, res) {
     return httpJson(res,200,profile);
   }
   if(req.method==='POST'&&path==='/api/context-window') {
-    if(req.headers['x-dabi-context-window']!=='1')throw err('Откройте индикатор из интерфейса My AI Hub.',403);
+    if(req.headers['x-dabi-context-window']!=='1')throw err('Откройте индикатор из интерфейса DD.',403);
     const controller=new AbortController();
     res.once('close',()=>controller.abort());
     const status=await previewContext(await requestJson(req,600000),controller.signal);
@@ -2288,11 +2299,13 @@ async function route(req, res) {
         metrics: m.metrics&&typeof m.metrics==='object'?{totalMs:Math.max(0,Math.min(600000,Number(m.metrics.totalMs)||0)),firstTokenMs:m.metrics.firstTokenMs==null?null:Math.max(0,Math.min(600000,Number(m.metrics.firstTokenMs)||0)),outputCharacters:Math.max(0,Number(m.metrics.outputCharacters)||0)}:null,
         generationStats: m.role==='assistant'?historyGeneration(m.generationStats):undefined,
         model: safeText(m.model, 180), error: safeText(m.error, 450), warning: safeText(m.warning, 500), time: m.time,
-        completion:['stopped','limit'].includes(m.completion)?m.completion:undefined,
+        completion:['stopped','limit','partial'].includes(m.completion)?m.completion:undefined,
         project:validWorkspaceId(m.project?.id)&&projects.some(project=>project.id===m.project.id&&project.chatId===c.id)?
           {id:m.project.id,name:safeText(m.project.name,100),download:m.project.download===true}:undefined,
         errorType:safeText(m.errorType,30), errorDetail:safeDiagnostic(m.errorDetail,config.providers.map(p=>p.apiKey).filter(Boolean)),
         ...(Array.isArray(m.work)?{work:m.work.slice(-100).map(event=>cleanWorkEvent(event,value=>safeDiagnostic(value,config.providers.map(p=>p.apiKey)))).filter(Boolean)}:{}),
+        ...(m.role==='assistant'&&Array.isArray(m.agentTrace)?{agentTrace:m.agentTrace.slice(-256)
+          .map(event=>cleanAgentEvent(event,value=>safeDiagnostic(value,config.providers.map(p=>p.apiKey)))).filter(Boolean)}:{}),
         reasoningTokens:Number.isSafeInteger(m.reasoningTokens)&&m.reasoningTokens>=0?m.reasoningTokens:undefined,
         activity: m.activity && typeof m.activity === 'object' ? { searchRequested: !!m.activity.searchRequested, searchReason: safeText(m.activity.searchReason,200), searchQuery: safeText(m.activity.searchQuery, 350), searchQueries: (Array.isArray(m.activity.searchQueries) ? m.activity.searchQueries : []).slice(0,10).map(q=>safeText(q,350)), queryLimit: queryLimit(m.activity.queryLimit), queriesUsed:queryLimit(m.activity.queriesUsed), fromContext: !!m.activity.fromContext, searchCount: Math.max(0,Number(m.activity.searchCount)||0), readCount: m.activity.readCount == null ? null : Math.max(0,Number(m.activity.readCount)||0), searchError: safeText(m.activity.searchError, 500), searchComplete: !!m.activity.searchComplete,
           stages:(Array.isArray(m.activity.stages)?m.activity.stages:[]).slice(0,30)
@@ -2369,4 +2382,4 @@ http.createServer((req, res) => {
     httpJson(res,e.status||500,{error:packet.text,category:packet.category,detail:packet.detail,code:packet.code});
   } else fail(res,e.status||400,safeDiagnostic(e.message,secrets)||'Ошибка сервера.');
   }).finally(()=>diagnostics.flushed());
-}).listen(PORT, HOST, () => { console.log(`\n✦  Aether Chat запущен: http://${HOST}:${PORT}\n   Для остановки: Ctrl+C\n`); });
+}).listen(PORT, HOST, () => { console.log(`\nDD  DabstebDobrynya запущен: http://${HOST}:${PORT}\n   Для остановки: Ctrl+C\n`); });

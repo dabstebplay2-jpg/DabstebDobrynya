@@ -1,11 +1,13 @@
-export function workspaceUI({root,api,jsonOpts,toast,chatId,ensureChat,esc,highlight}) {
+export function workspaceUI({root,api,jsonOpts,toast,chatId,ensureChat,esc,highlight,onChange=()=>{}}) {
   const views = new Map(), actions = new Map(), openedFolders = new Map();
   const drafts = new Map(), pending = new Set();
   const emptyView = () => ({projectId:'',path:'',mode:'code',screen:'auto'});
   const fileKey = (projectId,path) => JSON.stringify([projectId,path]);
   let projects = [], activeChat = null, shown = false, revision = 0, selectedFile = null, downloading = '';
+  let artifacts = false, catalogReady = false;
   let disposePreview = () => {};
   const current = () => projects.find(project=>project.id===view().projectId);
+  const supportsPreview = project=>!!project.previewUrl && !!project.entry;
   function view() {
     const id = chatId();
     if (!views.has(id)) {
@@ -37,21 +39,26 @@ export function workspaceUI({root,api,jsonOpts,toast,chatId,ensureChat,esc,highl
       activeChat=id;
       projects=[];
       selectedFile=null;
+      catalogReady=false;
+      onChange();
     }
     if (id) {
       try {
         const result = await api('/api/workspace?'+new URLSearchParams({chatId:id}));
         if (version!==revision||id!==chatId()) return;
         projects=result.projects;
+        catalogReady=true;
         if (!current()&&projects.length) saveView({projectId:projects.at(-1).id,path:''});
-      } catch (error) { toast(error.message); }
-    }
+      } catch (error) { if (shown && version===revision) toast(error.message); }
+    } else catalogReady=true;
+    if (version!==revision||id!==chatId()) return;
+    onChange();
     await openFile(view().path);
   }
   async function openFile(path, {discard=false}={}) {
     if (!shown) return;
     const project = current(), marker = ++revision;
-    if (!project || !path || view().mode!=='code') { selectedFile=null; render(); return; }
+    if (artifacts || !project || !path || view().mode!=='code') { selectedFile=null; render(); return; }
     if (discard) drafts.delete(fileKey(project.id,path));
     fileStatus = '';
     if (selectedFile?.path!==path || selectedFile.projectId!==project.id) selectedFile=null;
@@ -77,6 +84,7 @@ export function workspaceUI({root,api,jsonOpts,toast,chatId,ensureChat,esc,highl
     }
     if (path!==undefined) saveView({path});
     if (mode) saveView({mode});
+    onChange();
     await openFile(view().path);
   }
   function log(action,text) {
@@ -284,12 +292,14 @@ export function workspaceUI({root,api,jsonOpts,toast,chatId,ensureChat,esc,highl
     if (!shown) return;
     disposePreview();
     root.replaceChildren();
-    const project=current(), top=document.createElement('div');
+    const catalog=artifacts?projects.filter(supportsPreview):projects;
+    const project=artifacts?(catalog.find(item=>item.id===current()?.id)||catalog.at(-1)):current();
+    const top=document.createElement('div');
     top.className='workspace-actions';
     const picker=document.createElement('select');
     picker.setAttribute('aria-label','Проект');
-    if (!projects.length) picker.add(new Option('Нет проектов',''));
-    for (const item of projects) picker.add(new Option(item.name,item.id));
+    if (!catalog.length) picker.add(new Option(artifacts?'Нет артефактов':'Нет проектов',''));
+    for (const item of catalog) picker.add(new Option(item.name,item.id));
     picker.value=project?.id||'';
     picker.onchange=()=>void choose({projectId:picker.value});
     const create=button('Новый проект',async()=>{
@@ -298,8 +308,19 @@ export function workspaceUI({root,api,jsonOpts,toast,chatId,ensureChat,esc,highl
       const result=await mutate({action:'create',name});
       if (result) { log('create','Создан проект '+result.name); await choose({projectId:result.id,mode:'code'}); }
     });
-    top.append(picker,create);
+    top.append(picker);
+    if (!artifacts) top.append(create);
     root.append(top);
+    if (artifacts) {
+      if (project) root.append(previewPanel(project));
+      else {
+        const note=document.createElement('p');
+        note.className='help';
+        note.textContent='Здесь открывается предпросмотр веб-проектов этого диалога.';
+        root.append(note);
+      }
+      return;
+    }
     if (!project) {
       const note=document.createElement('p');
       note.className='help';
@@ -330,22 +351,26 @@ export function workspaceUI({root,api,jsonOpts,toast,chatId,ensureChat,esc,highl
     }
   }
   return {
-    show(open) {
+    show(open,{preview=false}={}) {
       shown=open;
+      artifacts=preview;
       if (open) void load();
       else { revision++;disposePreview();root.replaceChildren(); }
     },
-    chatChanged() { if (shown) void load(); },
+    chatChanged() { void load(); },
     openProject(projectId) {
       saveView({projectId,path:'',mode:'code'});
       if (shown) void load();
     },
     context() { const {projectId,path,mode}=view();return {enabled:shown,projectId,file:path,mode}; },
+    summary() {
+      return activeChat===chatId()?{name:current()?.name,hasPreview:projects.some(supportsPreview),ready:catalogReady}:{};
+    },
     receive(packet) {
       const {action,project,path,mode,error}=packet;
       if (error) { log('error',error); if (shown)render(); return; }
       if (!project||project.chatId!==chatId()) return;
-      if (activeChat!==chatId()) { projects=[];activeChat=chatId(); }
+      if (activeChat!==chatId()) { projects=[];activeChat=chatId();catalogReady=false; }
       upsert(project);
       const names = {create:'Создан проект',list:'Получен список файлов',read:'Прочитан',write:'Сохранены изменения',remove:'Удалён',open:'Открыт',export:'Подготовлен ZIP'};
       log(action,(names[action]||'Операция выполнена')+' · '+(path||project.name));
@@ -353,6 +378,7 @@ export function workspaceUI({root,api,jsonOpts,toast,chatId,ensureChat,esc,highl
         saveView({projectId:project.id,path:path||project.files[0]?.path||'',mode:mode||'code'});
       } else if (action==='export') downloading=project.id;
       else if (action==='remove'&&view().path===path) saveView({path:project.files[0]?.path||''});
+      onChange();
       if (shown) {
         if (['create','write','open','remove'].includes(action)) void openFile(view().path);
         else render();

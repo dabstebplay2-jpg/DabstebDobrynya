@@ -4,8 +4,8 @@ const E=(tag,text,className)=>{
   if(className)el.className=className;
   return el;
 };
-const modes={auto:'Автоматически',ask:'Спрашивать',deny:'Запрещено',builtin:'Правила Dabi'};
-const scopes={all:'Все модели с инструментами',models:'Выбранные модели',chat:'Конкретный чат',project:'Конкретный проект',builtin:'По контексту Dabi'};
+const modes={auto:'Автоматически',ask:'Спрашивать',deny:'Запрещено',builtin:'Встроенные правила DD'};
+const scopes={all:'Все модели с инструментами',models:'Выбранные модели',chat:'Конкретный чат',project:'Конкретный проект',builtin:'По контексту диалога'};
 const defaults=()=>({id:'',type:'http',title:'',description:'',instruction:'',schema:{type:'object',properties:{},required:[],additionalProperties:false},
   connection:{url:'',method:'GET',domains:[],headers:{},bindings:{},auth:'none',authHeader:'x-api-key',timeoutMs:8000,maxBytes:16384,format:'json'},
   permission:'ask',scope:{kind:'all',values:[]},effect:'change',enabled:false});

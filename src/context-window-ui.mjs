@@ -10,7 +10,7 @@ const adjustmentReasons={headroom:'Резерв для продолжения',r
 const countLabels={provider:'Токены по данным провайдера',tokenizer:'Подсчёт токенизатором llama-server',estimate:'Приблизительный расчёт'};
 const row=(label,value)=>'<dt>'+label+'</dt><dd>'+value+'</dd>';
 
-export function contextWindowUI({root,read,preview,openSettings,reset}) {
+export function contextWindowUI({root,read,preview,openSettings,reset,onChange=()=>{}}) {
   const button=root.querySelector('#contextMeterButton'), percent=root.querySelector('#contextMeterPercent');
   const tip=root.querySelector('#contextMeterTip'), panel=root.querySelector('#contextMeterPanel');
   const details=root.querySelector('#contextMeterDetails');
@@ -36,6 +36,7 @@ export function contextWindowUI({root,read,preview,openSettings,reset}) {
       data?.percent>=80||data?.guard?.level==='warning'?'warning':'normal';
     root.dataset.level=level;
     tip.textContent=data?percent.textContent+' контекста · '+format(data.free)+' токенов свободно':failed?'Не удалось оценить контекст':'Расчёт контекста';
+    onChange();
     if(panel.classList.contains('hidden'))return;
     layout();
     if(!data){details.textContent=tip.textContent;return;}
@@ -100,7 +101,7 @@ export function contextWindowUI({root,read,preview,openSettings,reset}) {
   root.querySelector('#contextMeterClose').onclick=()=>button.click();
   root.querySelector('#contextMeterSettings').onclick=openSettings;
   resetButton.onclick=()=>{projected=last=null;render();void reset();};
-  return {schedule,render,
+  return {schedule,render,snapshot:()=>current||projected||last,
     receive(value){current=value;last=value;render();},
     finish(){current=null;projected=null;schedule({runtime:true});render();}
   };

@@ -13,11 +13,29 @@ const labels = {
 };
 const statuses = new Set(['waiting','running','completed','error','cancelled','partial']);
 export const workLabel = kind => Object.hasOwn(labels,kind) ? labels[kind] : labels.tool;
+const stages = new Set(['prepare','analyze','plan','execute','permission','process','compact','recover','finalize',
+  'completed','partial','cancelled','limited','failed']);
+const counters = ['attempted','executed','successful','failed','blocked','usefulRepeats','repeated','finalCalls','remaining'];
+
+export function cleanAgentEvent(raw,clean=String) {
+  if (raw?.version!==1 || !stages.has(raw.state) || !Number.isSafeInteger(raw.sequence) || raw.sequence<1) return null;
+  const event={version:1,state:raw.state,sequence:raw.sequence};
+  for (const key of ['requestId','taskId','operation','tool','callId','code','category','reason']) {
+    if (typeof raw[key]!=='string') continue;
+    const value=clean(raw[key]);
+    if (/^[a-z0-9_:-]{1,160}$/iu.test(value)) event[key]=value;
+  }
+  if (typeof raw.progressed==='boolean') event.progressed=raw.progressed;
+  event.budget=Object.fromEntries(counters.filter(key=>Number.isSafeInteger(raw.budget?.[key])&&raw.budget[key]>=0)
+    .map(key=>[key,raw.budget[key]]));
+  return event;
+}
 
 export function cleanWorkEvent(raw, clean = String) {
   if (!raw || typeof raw.id!=='string' || !/^[\w-]{1,80}$/u.test(raw.id) || !statuses.has(raw.state)) return null;
   return {
     id:raw.id,kind:Object.hasOwn(labels,raw.kind) ? raw.kind : 'tool',state:raw.state,
+    ...(Number.isSafeInteger(raw.elapsedMs)&&raw.elapsedMs>=0?{elapsedMs:Math.min(raw.elapsedMs,3600000)}:{}),
     ...(Number.isSafeInteger(raw.count)&&raw.count>1&&raw.count<=100?{count:raw.count}:{}),
     ...(Array.isArray(raw.items)?{items:raw.items.filter(item=>typeof item==='string').slice(0,12).map(item=>clean(item).slice(0,380))}:{}),
     ...(typeof raw.error==='string'?{error:clean(raw.error).slice(0,380)}:{}),
@@ -27,9 +45,14 @@ export function cleanWorkEvent(raw, clean = String) {
 
 export function workJournal(send, redact, signal) {
   const active = new Map();
+  const started = new Map();
   let next = 0;
   function record(id,kind,state,detail={}) {
-    const event = cleanWorkEvent({...detail,id,kind,state},redact);
+    const pending=state==='running'||state==='waiting';
+    if (pending && !started.has(id)) started.set(id,performance.now());
+    const elapsedMs=!pending&&started.has(id)?Math.round(performance.now()-started.get(id)):undefined;
+    if (!pending) started.delete(id);
+    const event = cleanWorkEvent({...detail,id,kind,state,elapsedMs},redact);
     if (!event) return;
     if (state==='running'||state==='waiting') active.set(id,event);
     else active.delete(id);
