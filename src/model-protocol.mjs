@@ -10,35 +10,55 @@ const finishReason = reason => ['max_tokens','MAX_TOKENS','length'].includes(rea
 
 // Reserved call markers can leak into text fields even when the transport supports
 // tool_calls. Drop their spans before forwarding text. Only structured calls may run.
-export function toolMarkupFilter(emit) {
-  const start = '<|tool_call_start|>', end = '<|tool_call_end|>';
-  let pending = '', insideCall = false, seen = false;
-  function push(chunk) {
+export function toolMarkupFilter(emit,{toolNames=[]}={}) {
+  const starts={'<|tool_call_start|>':'<|tool_call_end|>','<tool_call>':'</tool_call>',
+    '<tool_calls>':'</tool_calls>','<function_call>':'</function_call>'};
+  const endings=Object.values(starts);
+  let pending = '', closing = '', seen = false, fenced=false, first=true, possibleJson='';
+  const names=new Set(toolNames);
+  function text(chunk) {
     pending += chunk;
+    let visible='';
     while (pending) {
-      const opening = insideCall ? -1 : pending.indexOf(start);
-      const closing = pending.indexOf(end);
-      const opensFirst = opening>=0 && (closing<0||opening<closing);
-      const markerAt = opensFirst ? opening : closing;
-      if (markerAt>=0) {
-        if (!insideCall && markerAt>0) emit(pending.slice(0,markerAt));
-        seen = true;
-        insideCall = opensFirst;
-        pending = pending.slice(markerAt+(opensFirst?start:end).length);
+      const markers=closing?[closing]:fenced?['```']:[...Object.keys(starts),...endings,'```'];
+      const next=markers.map(marker=>({marker,at:pending.indexOf(marker)})).filter(item=>item.at>=0).sort((a,b)=>a.at-b.at)[0];
+      if(next){
+        if(!closing&&next.at>0)visible+=pending.slice(0,next.at);
+        if(next.marker==='```'){visible+=next.marker;fenced=!fenced;}
+        else {seen=true;closing=starts[next.marker]||'';}
+        pending=pending.slice(next.at+next.marker.length);
         continue;
       }
-      const markers = insideCall ? [end] : [start,end];
-      let keep = Math.min(pending.length,start.length-1);
+      let keep = Math.min(pending.length,Math.max(...markers.map(marker=>marker.length))-1);
       while (keep && !markers.some(marker=>marker.startsWith(pending.slice(-keep)))) keep--;
       const safeLength = pending.length-keep;
-      if (!insideCall && safeLength) emit(pending.slice(0,safeLength));
+      if (!closing && safeLength) visible+=pending.slice(0,safeLength);
       pending = pending.slice(safeLength);
       break;
     }
+    if(visible)emit(visible);
+  }
+  function push(chunk) {
+    if(first&&names.size&&chunk.trimStart().startsWith('{'))possibleJson=chunk;
+    else if(possibleJson)possibleJson+=chunk;
+    else text(chunk);
+    if(chunk.trim())first=false;
+    if(possibleJson.length>16000){text(possibleJson);possibleJson='';}
   }
   function finish() {
+    if(possibleJson){
+      let internal=false;
+      try {
+        const value=JSON.parse(possibleJson.trim());
+        const call=value?.function||value;
+        internal=!!call&&names.has(call.name||call.tool)&&Object.hasOwn(call,'arguments')&&
+          Object.keys(call).every(key=>['name','tool','arguments','type','id'].includes(key));
+      } catch {/* Keep ordinary text and JSON examples. */}
+      if(internal)seen=true;else text(possibleJson);
+      possibleJson='';
+    }
     if (pending.startsWith('<|')) seen = true;
-    else if (!insideCall && pending) emit(pending);
+    else if (!closing && pending) emit(pending);
     pending = '';
     return seen;
   }

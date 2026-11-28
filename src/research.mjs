@@ -7,7 +7,7 @@ export function createReadingBudget(options = {}) {
   const readBatch = options.readBatch || readSearchPagesFast;
   return {
     get available() { return attemptsLeft > 0 && timeLeft > 250; },
-    async read(sources, { signal, policy, requested = false, breadth = 1, onProgress, onTiming } = {}) {
+    async read(sources, { signal, policy, requested = false, breadth = 1, onProgress, onTiming, onText } = {}) {
       const queue = sources.filter(source => source.readStatus === 'snippet')
         .sort((a, b) => sourceWeight(b, policy) - sourceWeight(a, policy));
       const results = [];
@@ -26,7 +26,7 @@ export function createReadingBudget(options = {}) {
         const start = Date.now();
         attemptsLeft -= batch.length;
         const read = await readBatch(batch, signal, batch.length, {
-          minRead: Infinity, budgetMs: Math.min(timeLeft, 7600), onProgress, onTiming, onDrain:options.onDrain
+          minRead: Infinity, budgetMs: Math.min(timeLeft, 7600), onProgress, onTiming, onText, onDrain:options.onDrain
         });
         timeLeft -= Date.now() - start;
         results.push(...read);

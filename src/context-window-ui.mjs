@@ -4,7 +4,7 @@ const labels={system:'Системные инструкции',history:'Исто
   results:'Результаты инструментов',attachments:'Вложения',template:'Служебное оформление'};
 const roles={answer:'Ответ',plan:'Планирование',verify:'Проверка источников',tool:'Инструменты',recovery:'Повторный вызов',fallback:'Резервный вызов'};
 const compression={needed:'Может потребоваться для следующего запроса',summarized:'Ранние реплики заменены выдержками',
-  trimmed:'Часть ранних реплик исключена',blocked:'Обязательные данные превышают окно',none:'Не применено'};
+  trimmed:'Часть ранних реплик исключена',compacted:'Ранние результаты поиска сокращены',blocked:'Обязательные данные превышают окно',none:'Не применено'};
 const countLabels={provider:'Токены по данным провайдера',tokenizer:'Подсчёт токенизатором llama-server',estimate:'Приблизительный расчёт'};
 const row=(label,value)=>'<dt>'+label+'</dt><dd>'+value+'</dd>';
 
@@ -51,7 +51,7 @@ export function contextWindowUI({root,read,preview,openSettings,reset}) {
       ' · '+(roles[data.role]||'Модель'))+
       ' · '+countLabels[data.source]+'</p>'+(maximum?'<p class="context-meter-warning">'+maximum+'</p>':'')+
       (guard?'<p class="context-meter-warning">'+guard+'</p>':'')+'<dl>'+facts(data)+row('Рабочее окно',format(data.window))+
-      row('Максимум модели',format(data.modelWindow))+row('Фактическое окно сервера',format(data.serverWindow))+
+      row('Заявленный максимум модели',format(data.modelWindow))+row('Фактическое окно сервера',format(data.serverWindow))+
       (data.configuredWindow?row('Окно в профиле запуска',format(data.configuredWindow)):'')+'</dl>'+
       '<p>Сжатие · '+(compression[data.compression]||compression.none)+(data.omitted?' · '+format(data.omitted)+' исключено':'')+'</p>'+
       section('categories','Распределение · приблизительно',categories(data),true)+

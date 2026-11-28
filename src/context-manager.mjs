@@ -141,3 +141,31 @@ export function overflowError(error) {
 
 export const projectedCost=(input,output,limits)=>
   (input*limits.inputPrice+output*limits.outputPrice)/1_000_000;
+
+export function compactResearchExchanges(messages) {
+  const searchable=new Set(['web_search','read_sources']);
+  const eligible=[];
+  let calls=[],index=0;
+  for(const [at,message] of messages.entries()){
+    if(message.role==='assistant'&&message.tool_calls){calls=message.tool_calls;index=0;continue;}
+    if(message.role!=='tool'){calls=[];continue;}
+    if(searchable.has(calls[index++]?.function?.name))eligible.push(at);
+  }
+  const compacted=new Map();
+  for(const at of eligible.slice(0,-1)){
+    const old=messages[at];
+    if(typeof old.content!=='string'||old.content.length<900)continue;
+    try {
+      const data=JSON.parse(old.content);
+      if(!Array.isArray(data.sources)||data.error)continue;
+      const sources=data.sources.slice(0,12).map((source,i)=>({reference:source.reference,
+        title:typeof source.title==='string'?source.title.slice(0,105):undefined,
+        status:source.status||source.readStatus,published:source.published,
+        ...(i<4&&typeof source.excerpt==='string'?{excerpt:source.excerpt.slice(0,240)}:{})}));
+      const content=JSON.stringify({ok:data.ok,status:data.status,remaining:data.remaining,warning:data.warning,
+        compacted:true,sources,notice:'Полные выдержки доступны по reference через read_sources.'});
+      if(content.length<old.content.length)compacted.set(at,{...old,content});
+    } catch { /* Keep the original exchange if its payload cannot be read. */ }
+  }
+  return {messages:compacted.size?messages.map((item,at)=>compacted.get(at)||item):messages,count:compacted.size};
+}

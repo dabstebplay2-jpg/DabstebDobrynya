@@ -8,6 +8,7 @@ import { workspaceUI } from './src/workspace-ui.mjs';
 import { localFolderUI } from './src/local-folder-ui.mjs';
 import {localManagerUI} from './src/local-model-manager-ui.mjs';
 import {contextWindowUI} from './src/context-window-ui.mjs';
+import {diagnosticsUI} from './src/diagnostics-ui.mjs';
 
 (() => {
   'use strict';
@@ -54,6 +55,7 @@ import {contextWindowUI} from './src/context-window-ui.mjs';
   const newId = () => crypto.randomUUID();
   let saving = Promise.resolve(), saveTimer = 0, toastTimer = 0, renderPending = false;
   function toast(s) { const t=$('toast'); t.textContent=s; t.classList.remove('hidden'); clearTimeout(toastTimer); toastTimer=setTimeout(()=>t.classList.add('hidden'),4400); }
+  const healthUI=diagnosticsUI({openHistory:()=>openSettings('diagnostics'),copy});
   async function api(path, opts={}) { const r = await fetch(path, opts); const data = await r.json(); if (!r.ok) throw Error(data.error || `HTTP ${r.status}`); return data; }
   const jsonOpts = (method, data) => ({ method, headers: {'Content-Type':'application/json'}, body:JSON.stringify(data) });
   const workspace = workspaceUI({root:$('workspacePanel'),api,jsonOpts,toast,chatId:()=>state.chatId,
@@ -1002,6 +1004,7 @@ function renderCurrentSettings() {
       ['На сервере',stats.totalMs==null?null:clockText(stats.totalMs)],
       ['Первый фрагмент провайдера',formatDuration(stats.firstProviderMs)],
       ['До показа текста',formatDuration(stats.firstVisibleMs)],
+      ['До текста модельного ответа',formatDuration(stats.firstAnswerMs)],
       ['Входные токены',amount(summary.tokens.input)],['Выходные токены',amount(summary.tokens.output)],
       ['Всего токенов'+(summary.totalCalculated?' · сумма':''),amount(summary.tokens.total)],['Токены рассуждений',summary.tokens.reasoning.value==null?null:amount(summary.tokens.reasoning)],
       ['Скорость генерации'+(summary.generation.value!=null&&!summary.generationNative?' · расчёт':''),amount(summary.generation,' ток/с')],
@@ -1102,7 +1105,8 @@ function renderCurrentSettings() {
     error.hidden = !message.error;
     article.classList.toggle('has-error',!!message.error);
     const note = article.querySelector('.answer-note');
-    const text = {stopped:'Ответ остановлен.',limit:'Достигнут лимит вывода модели.'}[message.completion] || '';
+    const text = message.provisionalAnswer?(live?'Предварительный ответ · идёт проверка источников':'Предварительный ответ · проверка не завершена'):
+      {stopped:'Ответ остановлен.',limit:'Достигнут лимит вывода модели.'}[message.completion] || '';
     if (note.textContent!==text) note.textContent=text;
     note.hidden = !text;
     const technical=article.querySelector('.error-detail');
@@ -1298,10 +1302,11 @@ function renderCurrentSettings() {
             break;
           case 'delta':assistant.content+=packet.text||'';state.status='Формирую ответ';stage(assistant,'answer');break;
           case 'reset_output':assistant.content='';break;
-          case 'validated_output':assistant.content=packet.text||'';if(assistant.content)stage(assistant,'answer');break;
+          case 'draft_answer':assistant.content=packet.text||'';assistant.provisionalAnswer=true;break;
+          case 'validated_output':assistant.content=packet.text||'';assistant.provisionalAnswer=false;if(assistant.content)stage(assistant,'answer');break;
           case 'reasoning':assistant.reasoning+=packet.text||'';break;
           case 'reasoning_usage':assistant.reasoningTokens=packet.tokens;break;
-          case 'search_query':assistant.activity.searchQueries.push(packet.query||'');assistant.activity.searchRequested=true;stage(assistant,'search').items.push(packet.query||'');break;
+          case 'search_query':if(packet.query?.trim()){assistant.activity.searchQueries.push(packet.query);assistant.activity.searchRequested=true;stage(assistant,'search').items.push(packet.query);}break;
           case 'search_error':assistant.activity.searchError=[assistant.activity.searchError,packet.text||'Ошибка поиска'].filter(Boolean).join('\n').slice(0,500);stage(assistant,'search').items.push(packet.text||'Ошибка поиска');break;
           case 'sources': {
             const previous=new Map(assistant.sources.map(source=>[source.reference,source.readStatus]));
@@ -1323,7 +1328,8 @@ function renderCurrentSettings() {
         }requestRender();};
       while(true){const {value,done}=await reader.read();if(done)break;buf+=decode.decode(value,{stream:true});let at;while((at=buf.indexOf('\n'))>=0){const line=buf.slice(0,at);buf=buf.slice(at+1);receive(line);}}
       buf+=decode.decode();if(buf.trim())receive(buf);
-      if(!completed)throw Error('Поток ответа прервался.');
+      if(!completed){void healthUI.emit('FRONTEND_REQUEST_INTERRUPTED');throw Error('Поток ответа прервался.');}
+      void healthUI.emit('FRONTEND_STREAM_READY');
     } catch(e) {
       if(controller.signal.aborted){assistant.completion='stopped';}
       else {assistant.error=e instanceof TypeError?'Связь с сервером Dabi прервалась.':e.message||'Сбой генерации.';assistant.errorDetail=e.detail;assistant.errorType=e.category||'interrupted';}
@@ -1609,7 +1615,7 @@ function renderCurrentSettings() {
     else if (current?.id===state.selected?.providerId)void loadModes();
   }catch(e){toast(e.message);}};
   $('searchAdapter').onchange=()=>$('genericFields').classList.toggle('hidden',$('searchAdapter').value!=='generic');
-  $('testSearch').onclick=async()=>{const t=$('searchTestStatus');t.textContent='Проверяем поиск и чтение страниц…';try{const result=await api('/api/search-test?read=1');const p=result.pageCheck;const info=p? (p.status==='read'?`Извлечён текст страницы (${p.textLength} символов).`:`Чтение не удалось (${p.status}): ${p.error||'нет подробностей'}. URL: ${p.url}`):'Для проверки чтения не найдено ссылок.';t.textContent=`Поиск: ${result.count} ссылок. ${info}`;}catch(e){t.textContent='Ошибка: '+e.message;}};
+  $('testSearch').onclick=async()=>{const t=$('searchTestStatus');t.textContent='Проверяем поиск и чтение страниц…';try{const result=await api('/api/search-test?read=1');const p=result.pageCheck;const info=p? (p.status==='read'?`Извлечён текст страницы (${p.textLength} символов).`:`Чтение не удалось (${p.status}): ${p.error||'нет подробностей'}. URL: ${p.url}`):'Для проверки чтения не найдено ссылок.';t.textContent=result.error?result.error.message+' · '+result.error.code:`Поиск: ${result.count} ссылок. ${info}`;}catch(e){t.textContent='Ошибка: '+e.message;}finally{void healthUI.refresh();}};
   $('saveSearch').onclick=async()=>{const search={enabled:$('searchEnabled').checked,readPages:$('searchReadPages').checked,adapter:$('searchAdapter').value,url:$('searchUrl').value,language:$('searchLanguage').value,maxResults:Number($('searchMax').value),maxQueries:Number($('searchQueriesMax').value),
       queryParam:$('searchQueryParam').value,resultsPath:$('searchResultsPath').value,titleField:$('searchTitleField').value,urlField:$('searchUrlField').value,snippetField:$('searchSnippetField').value};
     try{state.config=await api('/api/preferences',jsonOpts('PUT',{search}));updateSearchButton();toast('Настройки поиска сохранены.');}catch(e){toast(e.message);}

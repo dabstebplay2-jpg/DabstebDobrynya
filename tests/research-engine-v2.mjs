@@ -149,7 +149,7 @@ function json(res,data) {
   res.end(JSON.stringify(data));
 }
 
-test('HTTP research runs three overlapping queries, preserves the question and respects search off', {timeout:15000}, async t=>{
+test('HTTP research runs three rate-limited queries, preserves the question and respects search off', {timeout:15000}, async t=>{
   const sent=[],modelBodies=[];
   let concurrent=0,peak=0;
   let repeat=false;
@@ -213,7 +213,7 @@ test('HTTP research runs three overlapping queries, preserves the question and r
   }
   const events=await ask('auto');
   assert.equal(sent.length,3);
-  assert.equal(peak,3);
+  assert.equal(peak,1);
   assert.ok(events.some(event=>event.type==='done'));
   assert.ok(events.some(event=>event.type==='work_event'&&event.event.kind==='plan'&&event.event.state==='completed'));
   assert.ok(events.some(event=>event.type==='work_event'&&event.event.kind==='search_batch'&&event.event.state==='running'&&event.event.count===3));
@@ -231,12 +231,12 @@ test('HTTP research runs three overlapping queries, preserves the question and r
   modelBodies.length=0;
   repeat=true;
   const repeated=await ask('auto');
-  assert.equal(sent.length,6);
+  assert.equal(sent.length,3,'repeated queries reuse the cached results');
   assert.ok(repeated.some(packet=>packet.type==='done'));
   assert.ok(repeated.filter(packet=>packet.type==='work_event'&&packet.event.code==='TOOL_NOT_AVAILABLE').length>=1);
   assert.ok(modelBodies.length<=4);
   const off=await ask('off');
-  assert.equal(sent.length,6);
+  assert.equal(sent.length,3);
   assert.ok(!off.some(event=>event.type==='research_metrics'||event.type==='search_query'));
   assert.ok(!modelBodies.at(-1).tools?.some(tool=>tool.function.name==='web_search'));
 });

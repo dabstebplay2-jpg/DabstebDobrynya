@@ -147,7 +147,7 @@ test('Ollama model chooses search with full conversation, 0/1/10 query budgets a
    logs.searches.length=0;
    await prefs(2);
    events=await ask();
-   assert.equal(logs.searches.length,1);
+   assert.equal(logs.searches.length,0,'identical fresh query is served from the endpoint cache');
    assert.ok(logs.models.at(-1).messages.some(m=>m.role==='tool'));
    assert.ok(logs.models.at(-1).messages.some(m=>m.thinking==='Из контекста следует, что это браузер.'));
    suggest=10;
@@ -162,8 +162,8 @@ test('Ollama model chooses search with full conversation, 0/1/10 query budgets a
    logs.searches.length=0;
    await prefs(10);
    events=await ask();
-   assert.equal(logs.searches.length,10);
-   assert.equal(new Set(logs.searches).size,10);
+   assert.equal(logs.searches.length,9);
+   assert.equal(new Set(logs.searches).size,9);
    assert.ok(events.some(e=>e.type==='search_complete'&&e.queries===10));
    assert.ok(events.some(e=>e.type==='sources'&&e.items.length===10));
 
@@ -339,8 +339,9 @@ test('OpenAI-compatible SSE function call and unsupported-tools model fallback',
    assert.ok(forced.some(e=>e.type==='done'));
    searches.length=0;timeRanges.length=0;toolLogs='';plannedFreshness=null;
    const corrected=await ask();
-   assert.deepEqual(searches,['Aha background']);
-   assert.deepEqual(timeRanges,[null]);
+   assert.deepEqual(searches,[],'corrected query reuses the cache entry without a date filter');
+   assert.ok(corrected.some(e=>e.type==='search_query'&&e.query==='Aha background'));
+   assert.deepEqual(timeRanges,[]);
    assert.ok(corrected.some(e=>e.type==='done'));
    for(let i=0;i<50&&!/"action":"omit_null"}\r?\n/.test(toolLogs);i++) await delay(10);
    const diagnostics=toolLogs.split('\n').slice(0,-1).filter(line=>line.startsWith('{"event":"dtr.')).map(JSON.parse);
@@ -356,13 +357,15 @@ test('OpenAI-compatible SSE function call and unsupported-tools model fallback',
    assert.ok(disabled.some(e=>e.type==='done'));
    unsupported=false;silentTools=true;searches.length=0;requests.length=0;
    const replanned=await ask();
-   assert.deepEqual(searches,['Aha background']);
+   assert.deepEqual(searches,[]);
+   assert.ok(replanned.some(e=>e.type==='search_query'&&e.query==='Aha background'));
    const reset=replanned.findIndex(e=>e.type==='reset_output');
    assert.ok(reset>=0);
    assert.ok(replanned.slice(reset+1).some(e=>e.type==='validated_output'&&e.text.includes('отключено чтение')));
    searches.length=0;requests.length=0;
    const short=await ask({messages:[{role:'user',content:'Откуда происходит персонаж из нового дополнения?'}]});
-   assert.deepEqual(searches,['Aha background']);
+   assert.deepEqual(searches,[]);
+   assert.ok(short.some(e=>e.type==='search_query'&&e.query==='Aha background'));
    assert.ok(short.some(e=>e.type==='reset_output'));
    const [prior]=storedSources([{title:'Aha build',url:'https://guide.example.org/aha',readStatus:'read',excerpt:'Guide to Aha from HSR. Earlier search concerned a different topic.'}]);
    searches.length=0;requests.length=0;emptySearch=true;
@@ -378,7 +381,8 @@ test('OpenAI-compatible SSE function call and unsupported-tools model fallback',
    emptySearch=false;
    silentTools=false;wrongTool=true;searches.length=0;requests.length=0;
    const recovered=await ask();
-   assert.deepEqual(searches,['Aha background']);
+   assert.deepEqual(searches,[]);
+   assert.ok(recovered.some(e=>e.type==='search_query'&&e.query==='Aha background'));
    assert.ok(recovered.some(e=>e.type==='validated_output'&&e.text.includes('отключено чтение')));
    const reasoning=await ask({model:'reason-json',searchMode:'off',reasoningMode:'high'});
    assert.deepEqual(requests.at(-1).reasoning,{effort:'high'});

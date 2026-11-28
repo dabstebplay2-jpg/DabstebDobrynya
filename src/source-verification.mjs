@@ -19,6 +19,11 @@ const problem=(code,detail)=>Object.assign(new Error(detail),{code});
 const allowedNames=new Set(['Error','TypeError','SyntaxError','RangeError','AbortError','TimeoutError']);
 const diagnosticFiles=new Set(['source-verification.mjs','server.mjs','model-tools.mjs','research.mjs','context-manager.mjs']);
 
+export const verificationSchema={type:'object',properties:{usesEvidence:{type:'boolean'},requiresPreferred:{type:'boolean'},
+  claims:{type:'array',items:{type:'object',properties:{text:{type:'string'},status:{type:'string',enum:[...verdicts]},
+    sources:{type:'array',items:{type:'object',properties:{reference:{type:'string'},quote:{type:'string'}},required:['reference']}},
+    eventDate:{type:'string'},state:{type:'string',enum:[...assertionStates]}},required:['text','status','sources']}}},required:['claims']};
+
 export function isCasualVerificationTurn(text) {
   return /^(?:(?:привет(?:ствую)?|здравствуй(?:те)?|доброе утро|добрый (?:день|вечер)|hello|hi|hey)[,!.?\s]+)?(?:как (?:твои )?дела|как поживаешь|how are you)[.!?…\s]*$/iu.test(text.trim()) ||
     /^(?:спасибо(?: большое)?|благодарю|thanks(?: a lot)?)[.!?…\s]*$/iu.test(text.trim());
@@ -28,21 +33,41 @@ export function wantsSavedVerification(question) {
   return /\b(?:source|citation|verify|fact.check)\b|откуда|на ч[её]м (?:основан|основано)|источник|ссылк[ауи]|подтверд|проверь|сверь|фактчек/iu.test(question);
 }
 
+function completeClaims(content) {
+  const match=/^\s*(?:```(?:json)?\s*)?\{[^[]*"claims"\s*:\s*\[/u.exec(content||'');
+  if(!match)return null;
+  const rows=[];
+  let depth=0, start=-1, string=false,escaped=false;
+  for(let i=match[0].length;i<Math.min(content.length,16000)&&rows.length<32;i++){
+    const char=content[i];
+    if(string){if(escaped)escaped=false;else if(char==='\\')escaped=true;else if(char==='"')string=false;continue;}
+    if(char==='"'){string=true;continue;}
+    if(char===']'&&!depth)break;
+    if(char==='{'){if(!depth)start=i;depth++;}
+    if(char==='}'&&depth&&!--depth){try{rows.push(JSON.parse(content.slice(start,i+1)));}catch{/* Ignore this incomplete record. */}}
+  }
+  if(!rows.length)return null;
+  return {claims:rows,requiresPreferred:/"requiresPreferred"\s*:\s*true\b/u.test(match[0]),
+    usesEvidence:! /"usesEvidence"\s*:\s*false\b/u.test(match[0])};
+}
+
 function parseReport(response, draft, sources, maxClaims) {
-  if (response.finishReason==='length') throw problem('VERIFICATION_PARSE_ERROR','Достигнут лимит вывода проверяющей модели.');
-  const report=strictPlannerJson(response.content);
+  const truncated=response.finishReason==='length';
+  let report=strictPlannerJson(response.content);
+  if(truncated&&!report)report=completeClaims(response.content);
   if (!report||typeof report!=='object'||Array.isArray(report)||
       (Object.hasOwn(report,'usesEvidence')&&typeof report.usesEvidence!=='boolean')||
       (Object.hasOwn(report,'requiresPreferred')&&typeof report.requiresPreferred!=='boolean')||
       !Array.isArray(report.claims)) {
-    throw problem('VERIFICATION_PARSE_ERROR',response.content?.trim()?'Недопустимая структура отчёта сверки.':'Модель вернула пустой отчёт сверки.');
+    throw problem('VERIFICATION_PARSE_ERROR',truncated?'Достигнут лимит вывода проверяющей модели.':
+      response.content?.trim()?'Недопустимая структура отчёта сверки.':'Модель вернула пустой отчёт сверки.');
   }
   const claims=report.claims;
   if (claims.length>32||(report.usesEvidence===false&&claims.length)) {
     throw problem('VERIFICATION_PARSE_ERROR','Нарушены ограничения полей отчёта сверки.');
   }
   const visible=draft.replace(/\*/g,'');
-  let missing=0, unmatched=0;
+  let missing=0, unmatched=0, invalid=0;
   const seen=new Set();
   const usable=[];
   for (const row of claims) {
@@ -52,7 +77,7 @@ function parseReport(response, draft, sources, maxClaims) {
           (link.quote!=null&&typeof link.quote!=='string'))||
         (row.state!=null&&!assertionStates.has(row.state))||
         (row.eventDate!=null&&row.eventDate!==''&&(typeof row.eventDate!=='string'||!/^\d{4}-\d\d-\d\d$/u.test(row.eventDate)))) {
-      throw problem('VERIFICATION_PARSE_ERROR','Утверждение или ссылка не соответствует формату сверки.');
+      invalid++;continue;
     }
     const text=row.text.trim().replace(/\*/g,'');
     if (!visible.includes(text)) {unmatched++;continue;}
@@ -64,7 +89,8 @@ function parseReport(response, draft, sources, maxClaims) {
     usable.push({...row,sources:valid});
   }
   // Reports from providers that return extra valid rows still respect the bounded downstream analysis.
-  return {report:{...report,claims:usable.slice(0,maxClaims)},missing,unmatched,
+  if(invalid&&!usable.length)throw problem('VERIFICATION_PARSE_ERROR','Утверждение или ссылка не соответствует формату сверки.');
+  return {report:{...report,claims:usable.slice(0,maxClaims)},missing,unmatched,invalid,truncated,
     overflow:usable.length>maxClaims,count:claims.length};
 }
 
@@ -168,8 +194,8 @@ export async function verifySources({
     signal.throwIfAborted();
     if (!records.length||!draft.trim()) return finish('partial');
     record('running');
-    const output=Math.min(local?1500:1850,Math.floor(window/3),outputLimit||Infinity);
-    const maxClaims=output<1000?4:8;
+    const output=Math.min(local?1200:1500,Math.floor(window/3),outputLimit||Infinity);
+    const maxClaims=output<750?2:4;
     const maxWidth=Math.max(240,Math.min(local?2600:4200,Math.floor((window-output)*.65)));
     const {parts,omitted}=splitDraft(draft,maxWidth);
     let partial=omitted||unavailable>0;
@@ -183,14 +209,24 @@ export async function verifySources({
       sourceCount=offeredIds.size;
       partial ||= batch.rows.length<records.length;
       stage='model';
-      const response=await measure(()=>review(batch.request,signal));
+      let response=await measure(()=>review(batch.request,signal));
       signal.throwIfAborted();
       stage='parse';
-      const parsed=parseReport(response,part,new Map(batch.rows.map(row=>[row.reference,row])),maxClaims);
-      claims+=parsed.count;
+      const allowed=new Map(batch.rows.map(row=>[row.reference,row]));
+      let parsed;
+      try {parsed=parseReport(response,part,allowed,maxClaims);}
+      catch(error){
+        if(response.finishReason!=='length'||batches||error.code!=='VERIFICATION_PARSE_ERROR')throw error;
+        signal.throwIfAborted();
+        stage='model';
+        response=await measure(()=>review(build({draft:part,sources:batch.rows},output,1),signal));
+        signal.throwIfAborted();stage='parse';
+        parsed=parseReport(response,part,allowed,1);partial=true;
+      }
+      claims+=parsed.report.claims.length;
       missing+=parsed.missing;
       unmatched+=parsed.unmatched;
-      partial ||= parsed.overflow||parsed.unmatched>0||!parsed.report.claims.length;
+      partial ||= parsed.truncated||parsed.invalid>0||parsed.overflow||parsed.unmatched>0||!parsed.report.claims.length;
       stage='evaluate';
       const assessed=evaluate(parsed.report,batch.rows);
       findings.push(...assessed);

@@ -10,6 +10,8 @@ export async function searchImage(settings,query,signal,fetcher=fetch){
   const res=await fetcher(u,{headers:{Accept:'application/json'},signal});
   if(!res.ok)throw new Error(`Поиск изображений: HTTP ${res.status}`);
   const data=await res.json();
+  if(Array.isArray(data.unresponsive_engines)&&data.unresponsive_engines.length&&!data.results?.length)
+    throw Object.assign(Error('Движки поиска изображений временно недоступны.'),{code:'SEARCH_PROVIDER_UNAVAILABLE'});
   const candidates = [];
   for(const item of (Array.isArray(data.results)?data.results:[]).slice(0,18).filter(Boolean)){
     const url=safeMediaUrl(item.img_src||item.thumbnail_src||item.thumbnail);

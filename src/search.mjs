@@ -1,4 +1,5 @@
 import { isIP } from 'node:net';
+import {setTimeout as delay} from 'node:timers/promises';
 const pick = (obj, path) => String(path || '').split('.').reduce((v, key) => v?.[key], obj);
 const sanitize = value => String(value ?? '').replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim();
 const STOP_WORDS = new Set('на по из для об до от под или как что это мне где при the and for from with about what where'.split(' '));
@@ -112,32 +113,178 @@ function sanitizeResults(items, limit, query, options) {
   return rankResults(candidates, query, options).slice(0, limit)
     .map((source, index) => ({ ...source, number: index + 1, readStatus: 'snippet', excerpt: '' }));
 }
+const searchMessages={SEARCH_PROVIDER_UNAVAILABLE:'Поисковые движки временно недоступны.',SEARCH_RATE_LIMIT:'Поисковый сервис ограничил частоту запросов.',
+  SEARCH_ACCESS_DENIED:'Поисковый сервис отклонил доступ к JSON API.',SEARCH_TIMEOUT:'Поисковый сервис не ответил вовремя.',
+  SEARCH_INVALID_RESPONSE:'Поисковый сервис вернул ответ неподдерживаемого формата.',SEARCH_NETWORK:'Нет связи с поисковым сервисом.',
+  SEARCH_HTTP_ERROR:'Поисковый сервис вернул ошибку HTTP.'};
+const issue=(code,options={})=>({code,message:searchMessages[code],retryable:false,...options});
+const upstreamError=problem=>Object.assign(Error(problem.message),{code:problem.code,problem});
+const retryTime=(value,now)=>{
+  if(!value)return null;
+  const time=/^\d+$/u.test(value)?now+Number(value)*1000:Date.parse(value);
+  return Number.isSafeInteger(time)&&time>=now&&time<=8640000000000000?time:null;
+};
+async function searchJson(url,signal,fetcher,now) {
+  let r;
+  try {r=await fetcher(url,{signal,headers:{Accept:'application/json'}});}
+  catch(error){
+    signal?.throwIfAborted();
+    throw upstreamError(issue(error.name==='TimeoutError'?'SEARCH_TIMEOUT':'SEARCH_NETWORK',{retryable:true}));
+  }
+  if(!r.ok){
+    const code=r.status===429?'SEARCH_RATE_LIMIT':[401,403].includes(r.status)?'SEARCH_ACCESS_DENIED':'SEARCH_HTTP_ERROR';
+    await r.body?.cancel().catch(()=>{});
+    throw upstreamError(issue(code,{httpStatus:r.status,retryable:r.status>=500||r.status===429,
+      retryAt:retryTime(r.headers.get('Retry-After'),now)}));
+  }
+  try {
+    let bytes=0,text='';const decoder=new TextDecoder();
+    for await(const chunk of r.body||[]){
+      bytes+=chunk.byteLength;if(bytes>2_000_000)throw Error('size');
+      text+=decoder.decode(chunk,{stream:true});
+    }
+    return JSON.parse(text+decoder.decode());
+  }catch{signal?.throwIfAborted();throw upstreamError(issue('SEARCH_INVALID_RESPONSE'));}
+}
+function engineIssues(raw,now) {
+  if(!Array.isArray(raw))return [];
+  return raw.slice(0,20).flatMap(row=>{
+    const [name,reason]=Array.isArray(row)?row:[];
+    if(typeof name!=='string'||!/^[-.\w ()]{1,48}$/u.test(name)||typeof reason!=='string')return [];
+    const code=/captcha|unusual traffic/i.test(reason)?'CAPTCHA_REQUIRED':/too many|rate.limit|429/i.test(reason)?'RATE_LIMIT':
+      /403|denied|forbidden/i.test(reason)?'ACCESS_DENIED':/timeout/i.test(reason)?'TIMEOUT':
+      /config|contact_url/i.test(reason)?'ENGINE_CONFIGURATION':'ENGINE_UNAVAILABLE';
+    const cooldown=['CAPTCHA_REQUIRED','RATE_LIMIT','ACCESS_DENIED'].includes(code)?180000:30000;
+    return [{name,code,retryAt:now+cooldown}];
+  });
+}
 export const SEARCH_ADAPTERS = {
   searxng: async(settings,query,signal,options)=>{
     const url=new URL(settings.url.replace(/\/$/,'')+'/search');
     url.searchParams.set('q',query);url.searchParams.set('format','json');url.searchParams.set('language',settings.language||'all');
     if (options.freshnessDays > 0) url.searchParams.set('time_range',
       options.freshnessDays <= 1 ? 'day' : options.freshnessDays <= 7 ? 'week' : options.freshnessDays <= 31 ? 'month' : 'year');
-    const r=await fetch(url,{signal,headers:{Accept:'application/json'}});
-    if(!r.ok)throw Error(`SearXNG: HTTP ${r.status}. Проверьте формат json в settings.yml.`);
-    const d=await r.json();if(!Array.isArray(d.results))throw Error('SearXNG не вернул массив results.');
-    return d.results.filter(Boolean).map(x=>({title:x.title,url:x.url,snippet:x.content,published:x.publishedDate||x.pubdate}));
+    if(options.engines?.length)url.searchParams.set('engines',options.engines.join(','));
+    const d=await searchJson(url,signal,options.fetcher,options.now);
+    if(!Array.isArray(d?.results))throw upstreamError(issue('SEARCH_INVALID_RESPONSE'));
+    const providers=engineIssues(d.unresponsive_engines,options.now);
+    const healthy=[...new Set(d.results.flatMap(row=>row?.engines||row?.engine||[]))]
+      .filter(name=>typeof name==='string'&&/^[-.\w ()]{1,48}$/u.test(name)).slice(0,12);
+    return {providers,healthy,rows:d.results.filter(Boolean).slice(0,160).map(x=>({title:x.title,url:x.url,snippet:x.content,published:x.publishedDate||x.pubdate}))};
   },
-  generic: async(settings,query,signal)=>{
+  generic: async(settings,query,signal,options)=>{
     const url=new URL(settings.url);url.searchParams.set(settings.queryParam||'q',query);
-    const r=await fetch(url,{signal,headers:{Accept:'application/json'}});if(!r.ok)throw Error(`Поисковый API: HTTP ${r.status}`);
-    const d=await r.json(), rows=pick(d,settings.resultsPath||'results');
-    if(!Array.isArray(rows))throw Error('В JSON ответа не найден массив результатов.');
-    return rows.map(x=>({title:pick(x,settings.titleField||'title'),url:pick(x,settings.urlField||'url'),snippet:pick(x,settings.snippetField||'snippet'),
+    const d=await searchJson(url,signal,options.fetcher,options.now), rows=pick(d,settings.resultsPath||'results');
+    if(!Array.isArray(rows))throw upstreamError(issue('SEARCH_INVALID_RESPONSE'));
+    return rows.slice(0,160).map(x=>({title:pick(x,settings.titleField||'title'),url:pick(x,settings.urlField||'url'),snippet:pick(x,settings.snippetField||'snippet'),
       published:pick(x,settings.publishedField||'published')}));
   }
 };
-export async function performSearch(settings, query, signal, options = {}) {
+function searchAdapter(settings) {
   if(!settings.enabled)throw Error('Поиск выключен в настройках.');
   if(!settings.url)throw Error('Укажите URL поискового сервера в настройках.');
   const u=new URL(settings.url);if(!['http:','https:'].includes(u.protocol))throw Error('Некорректный адрес поиска.');
-  const adapter=SEARCH_ADAPTERS[settings.adapter||'searxng'];if(!adapter)throw Error('Неизвестный поисковый адаптер.');
-  const policy = {...options, domains:sourceDomains(query, options.domains || [])};
-  const rows=await adapter(settings,query.slice(0,350),signal,policy);
-  return sanitizeResults(rows,Math.min(10,Math.max(1,Number(settings.maxResults)||5)),query,policy);
+  const adapter=Object.hasOwn(SEARCH_ADAPTERS,settings.adapter||'searxng')?SEARCH_ADAPTERS[settings.adapter||'searxng']:null;
+  if(!adapter)throw Error('Неизвестный поисковый адаптер.');
+  return adapter;
+}
+
+export function createSearchService({fetcher=fetch,clock=Date.now,pause=delay}={}) {
+  const endpoints=new Map();
+  const key=settings=>JSON.stringify([settings.adapter||'searxng',settings.url]);
+  const endpoint=settings=>{
+    const id=key(settings);
+    if(!endpoints.has(id)){
+      if(endpoints.size>=16)endpoints.delete(endpoints.keys().next().value);
+      endpoints.set(id,{pending:Promise.resolve(),last:0,healthy:new Map(),engines:new Map(),cache:new Map(),health:null});
+    }
+    return endpoints.get(id);
+  };
+  async function request(state,adapter,settings,query,signal,options) {
+    const now=clock();
+    const remaining=Math.max(0,state.last+120-now);
+    if(remaining)await pause(remaining,null,{signal});
+    state.last=clock();
+    const engines=state.engines.size?[...state.healthy].filter(([name,at])=>!state.engines.has(name)&&at>now-600000).map(([name])=>name):[];
+    for(let attempt=0;;attempt++){
+      try {
+        const timeout=AbortSignal.timeout(4200);
+        const raw=await adapter(settings,query.slice(0,350),signal?AbortSignal.any([signal,timeout]):timeout,{...options,fetcher,now:clock(),engines});
+        return Array.isArray(raw)?{rows:raw,providers:[],healthy:[]}:raw;
+      } catch(error){
+        signal?.throwIfAborted();
+        const failure=error.problem||issue(error.name==='TimeoutError'?'SEARCH_TIMEOUT':'SEARCH_NETWORK',{retryable:true});
+        if(attempt||!failure.retryable||failure.retryAt||failure.code==='SEARCH_RATE_LIMIT')throw upstreamError(failure);
+        await pause(300,null,{signal});
+      }
+    }
+  }
+  return {
+    health(settings){
+      if(!settings.enabled)return {status:'disabled'};
+      const value=endpoints.get(key(settings))?.health;
+      return value?.retryAt&&value.retryAt<=clock()?{...value,status:'recovering'}:value||{status:'unknown'};
+    },
+    search(settings,query,signal,options={}){
+      const adapter=searchAdapter(settings), state=endpoint(settings);
+      const run=state.pending.catch(()=>{}).then(async()=>{
+        signal?.throwIfAborted();
+        const now=clock();
+        const signature=JSON.stringify([query.normalize('NFKC').trim().toLowerCase().replace(/\s+/gu,' '),settings.language,options.freshnessDays,
+          settings.queryParam,settings.resultsPath,settings.titleField,settings.urlField,settings.snippetField,settings.publishedField]);
+        const blocked=state.health?.status==='failed'&&state.health.retryAt>now;
+        const cache=state.cache.get(signature);
+        if(blocked&&!cache?.raw.rows.length)return {...state.health,items:[],blocked:true};
+        for(const [name,problem] of state.engines)if(problem.retryAt<=now)state.engines.delete(name);
+        let raw=cache?.until>now?cache.raw:null;
+        const cached=!!raw;
+        if(!raw&&blocked)return {...state.health,items:[],blocked:true};
+        try {
+          raw||=await request(state,adapter,settings,query,signal,options);
+          const {rows,providers,healthy}=raw;
+          if(!cached){
+            for(const provider of providers)state.engines.set(provider.name,provider);
+            for(const name of healthy)if(!state.engines.has(name))state.healthy.set(name,clock());
+            while(state.engines.size>32)state.engines.delete(state.engines.keys().next().value);
+            while(state.healthy.size>32)state.healthy.delete(state.healthy.keys().next().value);
+            if(rows.length||!providers.length){
+              state.cache.set(signature,{raw,until:clock()+120000});
+              while(state.cache.size>80)state.cache.delete(state.cache.keys().next().value);
+            }
+          }
+          const policy={...options,domains:sourceDomains(query,options.domains||[])};
+          const items=sanitizeResults(rows,Math.min(10,Math.max(1,Number(settings.maxResults)||5)),query,policy);
+          if(!rows.length&&providers.length){
+            const retryAt=Math.min(...providers.map(p=>p.retryAt));
+            const alternatives=[...state.healthy].some(([name,at])=>!state.engines.has(name)&&at>now-600000);
+            const problem=issue('SEARCH_PROVIDER_UNAVAILABLE',{providers,retryAt,retryable:true});
+            const result={status:'failed',error:problem,providers,retryAt,items,canContinue:alternatives};
+            state.health={...result,items:undefined,status:alternatives?'partial':'failed'};
+            return result;
+          }
+          const unavailable=cached?providers:[...state.engines.values()];
+          if(!cached)state.health={status:unavailable.length?'partial':'ok',providers:unavailable};
+          return {status:unavailable.length||blocked?'partial':items.length?'ok':'empty',items,providers:unavailable,cached};
+        } catch(error){
+          signal?.throwIfAborted();
+          const failure=error.problem||issue('SEARCH_NETWORK',{retryable:true});
+          const retryAt=failure.retryAt??clock()+(['SEARCH_RATE_LIMIT','SEARCH_ACCESS_DENIED'].includes(failure.code)?180000:30000);
+          const result={status:'failed',error:{...failure,retryAt},retryAt,providers:[]};
+          state.health=result;
+          return {...result,items:[]};
+        }
+      });
+      state.pending=run;
+      return run;
+    }
+  };
+}
+
+const sharedSearch=createSearchService();
+export const searchHealth=settings=>sharedSearch.health(settings);
+export const searchOutcome=(settings,query,signal,options)=>sharedSearch.search(settings,query,signal,options);
+export async function performSearch(settings,query,signal,options){
+  const result=await searchOutcome(settings,query,signal,options);
+  if(result.error)throw upstreamError(result.error);
+  return result.items;
 }

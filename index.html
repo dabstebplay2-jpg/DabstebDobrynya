@@ -45,6 +45,7 @@
         <button class="icon-button mobile-open" id="openMobile" title="Открыть меню" aria-label="Открыть меню" aria-expanded="false" aria-controls="sidebar"><span data-icon="menu"></span></button>
         
         <div class="topbar-actions">
+          <button class="diagnostic-trigger" id="diagnosticTrigger" type="button" aria-haspopup="dialog" aria-label="Состояние приложения неизвестно"><span class="diagnostic-dot" aria-hidden="true"></span><span id="diagnosticLabel">Состояние</span></button>
           <button class="icon-button" id="workspaceButton" title="Рабочая область" aria-label="Рабочая область" aria-controls="contextPanel" aria-expanded="false"><span data-icon="folder"></span></button>
           <button class="icon-button" id="modelSettingsButton" title="Параметры модели" aria-label="Параметры модели" aria-controls="contextPanel" aria-expanded="false"><span data-icon="sliders"></span></button>
         </div>
@@ -223,11 +224,25 @@
       </section>
     </div>
   </dialog>
+  <dialog id="diagnosticModal" class="diagnostic-modal" aria-labelledby="diagnosticTitle">
+    <div class="dialog-header"><h2 id="diagnosticTitle">Состояние приложения</h2><button class="icon-button" id="diagnosticClose" aria-label="Закрыть"><span data-icon="x"></span></button></div>
+    <div class="diagnostic-body" id="diagnosticComponents" aria-live="polite"></div>
+    <div class="diagnostic-footer"><button class="button secondary" id="diagnosticHistoryButton" type="button">История диагностики</button></div>
+  </dialog>
   <dialog id="settingsModal" class="settings-modal">
     <div class="dialog-header"><h2>Настройки</h2><button class="icon-button" id="settingsClose" aria-label="Закрыть"><span data-icon="x"></span></button></div>
     <div class="dialog-layout">
-      <nav class="settings-tabs" id="settingsTabs"><button class="settings-tab active" data-tab="general"><span data-icon="sliders"></span> Общие</button><button class="settings-tab" data-tab="presets"><span data-icon="brain"></span> Модели и пресеты</button><button class="settings-tab" data-tab="providers"><span data-icon="server"></span> Модели и API</button><button class="settings-tab" data-tab="search"><span data-icon="globe"></span> Поиск</button><button class="settings-tab" data-tab="extensions"><span data-icon="code"></span> Инструменты</button></nav>
+      <nav class="settings-tabs" id="settingsTabs"><button class="settings-tab active" data-tab="general"><span data-icon="sliders"></span> Общие</button><button class="settings-tab" data-tab="presets"><span data-icon="brain"></span> Модели и пресеты</button><button class="settings-tab" data-tab="providers"><span data-icon="server"></span> Модели и API</button><button class="settings-tab" data-tab="search"><span data-icon="globe"></span> Поиск</button><button class="settings-tab" data-tab="extensions"><span data-icon="code"></span> Инструменты</button><button class="settings-tab" data-tab="diagnostics"><span data-icon="server"></span> Диагностика</button></nav>
       <div class="settings-content">
+        <section class="settings-pane hidden" data-pane="diagnostics">
+          <h3>Диагностика</h3>
+          <div class="diagnostic-filters">
+            <label class="field-label">Компонент <select id="diagnosticComponentFilter"><option value="">Все компоненты</option></select></label>
+            <label class="field-label">Состояние <select id="diagnosticSeverityFilter"><option value="">Все состояния</option></select></label>
+            <button class="button secondary" id="diagnosticCopy" type="button">Копировать отчёт</button>
+          </div>
+          <div class="diagnostic-list" id="diagnosticHistory"></div>
+        </section>
         <section class="settings-pane hidden" data-pane="extensions" id="extensionsPane"></section>
         <section class="settings-pane" data-pane="general">
           <h3>Основные параметры</h3><p class="help">Информация и переписки остаются на этом компьютере.</p>

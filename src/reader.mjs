@@ -130,7 +130,7 @@ export function pageDates(html) {
   return fields;
 }
 
-function pageExcerpt(text, query) {
+export function pageExcerpt(text, query) {
   const limit = 3200, terms = searchTerms(query || '');
   if (text.length <= limit || !terms.length) return text.slice(0, limit);
   // Keep the opening for orientation and select later passages grounded in the query.
@@ -181,11 +181,13 @@ export async function readSearchPagesFast(sources,signal,count=4,options={}) {
       if (combined.aborted) return;
       const extraction=performance.now();
       const extracted=extractArticleText(page.body,page.type);
-      const readable = extracted.length >= 120 && searchTerms(extracted).length >= 10;
+      const blocked=/^(?:access denied|attention required|just a moment|verify (?:that )?you are human|checking your browser|доступ запрещ[её]н)\b/iu.test(extracted);
+      const readable = !blocked&&extracted.length >= 120 && searchTerms(extracted).length >= 10;
       const dates = page.type?.includes('html') ? pageDates(page.body) : {};
-      result[i]={...s,...dates,readStatus:readable?'read':'short',excerpt:readable?pageExcerpt(extracted, s.query):'',readError:readable?'':'Слишком мало читаемого текста'};
+      result[i]={...s,...dates,readStatus:readable?'read':blocked?'unavailable':'short',excerpt:readable?pageExcerpt(extracted, s.query):'',
+        readError:readable?'':blocked?'Страница требует подтверждения доступа.':'Слишком мало читаемого текста'};
       options.onTiming?.('pageExtraction',performance.now()-extraction);
-      if(result[i].readStatus==='read')read++;
+      if(result[i].readStatus==='read'){read++;options.onText?.(s.url,extracted.slice(0,100000));}
     }catch(e){
       if(signal?.aborted)return;
       if(!local.signal.aborted)result[i]={...s,readStatus:e?.unavailable || /^HTTP (401|403|404|410|429|451)\b/.test(e?.message)

@@ -36,7 +36,7 @@ async function fixture(t) {
   let mode='ok', lookups=[],rounds=[], verifyClosed, inSearch=0, peak=0, logs='', checks=0;
   const now=new Date().toLocaleDateString('en-CA');
   const backend=createServer(async(req,res)=>{
-    if(req.url.startsWith('/search')){
+    if(/^\/(?:case-[\w-]+\/)?search\?/u.test(req.url)){
       const query=new URL(req.url,'http://127.0.0.1').searchParams.get('q');
       lookups.push(query);
       peak=Math.max(peak,++inSearch);
@@ -135,7 +135,7 @@ async function fixture(t) {
   async function ask(question,{scenario='ok',withHistory=false,searchMode='auto',limit=2,signal,api=false}={}){
     mode=scenario;lookups=[];rounds=[];peak=0;checks=0;
     const preferences=await fetch(base+'/api/preferences',{method:'PUT',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({search:{...config.search,maxQueries:limit}})});
+      body:JSON.stringify({search:{...config.search,url:config.search.url+'/case-'+scenario,maxQueries:limit}})});
     assert.ok(preferences.ok);
     const messages=withHistory?[{role:'user',content:'Найди архив'},{role:'assistant',content:'Архив найден',sources:historical}]:[];
     messages.push({role:'user',content:question});
@@ -191,7 +191,7 @@ if (!baseline) {
       assert.equal(call.messages[1].content,long);
       assert.ok(call.options.num_predict<=1500);
     }
-    assert.equal(f.peak(),2);
+    assert.equal(f.peak(),1);
     const position=(kind,state)=>result.findIndex(p=>p.event?.kind===kind&&p.event?.state===state);
     assert.ok(position('search_batch','running')>=0);
     assert.ok(position('search_batch','completed')<position('read_pages','running'));
@@ -252,7 +252,7 @@ if (!baseline) {
       assert.ok(firstFragment>=0&&firstFragment<response.findIndex(row=>row.type==='validated_output'));
       assert.match(response.find(p=>p.type==='validated_output').text,/18 событий/);
       assert.ok(!response.some(p=>p.type==='verified_claims'));
-      assert.equal(f.rounds().filter(isReview).length,1);
+      assert.equal(f.rounds().filter(isReview).length,scenario==='length'?2:1);
     }
     const entries=f.logs().split('\n').filter(line=>line.includes('VERIFICATION_PARSE_ERROR')).map(line=>JSON.parse(line));
     assert.equal(entries.length,3);
@@ -282,7 +282,7 @@ if (!baseline) {
     assert.ok(ok.some(p=>p.type==='verified_claims'));
     const bad=await packets(await f.ask(short,{api:true,scenario:'length'}));
     assert.equal(reviewEvents(bad).at(-1).code,'VERIFICATION_PARSE_ERROR');
-    assert.equal(f.rounds().filter(isReview).length,1);
+    assert.equal(f.rounds().filter(isReview).length,2);
   });
 
   test('local and overall deadlines are distinguished from a request cancellation',async ()=>{

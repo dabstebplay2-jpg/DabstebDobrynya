@@ -24,8 +24,9 @@ export function searchTool(remaining) {
 
 export function readSourcesTool() {
   return { type:'function', function:{ name:'read_sources',
-    description:'Read additional pages from already found sources when the available evidence is insufficient. Use their reference identifiers. This does not issue a new search query.',
-    parameters:{type:'object',properties:{references:{type:'array',minItems:1,maxItems:6,items:{type:'string'}}},required:['references']} } };
+    description:'Read pages or retrieve a focused excerpt of a previously read page by its reference. No new search query is issued.',
+    parameters:{type:'object',properties:{references:{type:'array',minItems:1,maxItems:6,items:{type:'string'}},
+      focus:{type:'string',maxLength:180,description:'Terms or heading for the section to retrieve'}},required:['references']} } };
 }
 
 export function publishSectionTool() {

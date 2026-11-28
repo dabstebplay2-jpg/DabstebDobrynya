@@ -119,3 +119,25 @@
 }
 .inline-image-open { display:block; max-width:100%; cursor:zoom-in; text-align:left; }
 .image-viewer .image-origin[hidden],.response-image button[hidden] { display:none; }
+.diagnostic-trigger { display:inline-flex; align-items:center; gap:7px; min-height:38px; padding:0 9px; border-radius:9px; color:var(--muted); font-size:12px; white-space:nowrap; -webkit-tap-highlight-color:transparent; }
+.diagnostic-trigger:hover { background:var(--hover); color:var(--text); }
+.diagnostic-trigger:focus-visible { outline:2px solid var(--accent); }
+.diagnostic-dot { background:var(--muted); width:8px; height:8px; border-radius:50%; }
+.diagnostic-trigger[data-level="ok"] .diagnostic-dot { background:#5bb084; }
+.diagnostic-trigger:is([data-level="partial"],[data-level="warning"],[data-level="recovering"]) .diagnostic-dot { background:#c38937; }
+.diagnostic-trigger:is([data-level="unavailable"],[data-level="error"]) .diagnostic-dot { background:#de6363; }
+.diagnostic-modal { width:min(545px,calc(100vw - 24px)); padding:0; max-height:min(720px,calc(100dvh - 28px)); overflow:hidden; }
+.diagnostic-modal[open] { display:flex; flex-direction:column; }
+.diagnostic-modal .dialog-header,.diagnostic-footer { flex:none; }
+.diagnostic-body { min-height:0; overflow:auto; overscroll-behavior:contain; }
+.diagnostic-footer { border-top:1px solid var(--line); }
+.diagnostic-body,.diagnostic-footer { padding:12px 16px; }
+.diagnostic-body,.diagnostic-list { display:grid; gap:8px; }
+.diagnostic-row { border:1px solid var(--line); border-radius:11px; padding:9px 11px; font-size:13px; overflow-wrap:anywhere; }
+.diagnostic-row-head { display:flex; justify-content:space-between; gap:10px; align-items:baseline; }
+.diagnostic-row-head span,.diagnostic-meta { color:var(--muted); font-size:11px; }
+.diagnostic-row p { margin:5px 0 0; }
+.diagnostic-row ul { margin:5px 0 0; padding-inline-start:20px; }
+.diagnostic-row:is([data-level="error"],[data-level="unavailable"]) { border-color:#b66d78; }
+.diagnostic-filters { display:flex; flex-wrap:wrap; align-items:end; gap:8px; margin-bottom:14px; }
+@media(max-width:500px) { .diagnostic-trigger { min-width:42px; min-height:42px; justify-content:center; } #diagnosticLabel { display:none; } }

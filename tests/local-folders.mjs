@@ -295,8 +295,7 @@ test('HTTP handler, DTR and external model exchange work together without a sock
       {method,url,headers:{host:new URL(origin).host,'content-type':'application/json',...headers}});
     const res = new ResponseCapture();
     if (watch) res.on('chunk',watch);
-    listener(req,res);
-    return res.done;
+    return Promise.all([res.done,listener(req,res)]).then(([result])=>result);
   }
   const localHeader = {'x-dabi-folder':'1'};
   const folderApi = (action,fields)=>call('POST','/api/local-folder',{chatId:'one',action,...fields},localHeader);

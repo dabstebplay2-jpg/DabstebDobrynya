@@ -11,11 +11,11 @@ const labels = {
   workspace_open: 'Открываю проект', workspace_export: 'Готовлю архив', consent: 'Ожидаю согласия на передачу данных',
   recovery: 'Уточняю вызов инструмента', tool: 'Вызываю инструмент'
 };
-const statuses = new Set(['waiting','running','completed','error','cancelled']);
+const statuses = new Set(['waiting','running','completed','error','cancelled','partial']);
 export const workLabel = kind => Object.hasOwn(labels,kind) ? labels[kind] : labels.tool;
 
 export function cleanWorkEvent(raw, clean = String) {
-  if (!raw || typeof raw.id!=='string' || !/^[\w-]{1,80}$/u.test(raw.id) || (!statuses.has(raw.state)&&!(raw.kind==='verify'&&raw.state==='partial'))) return null;
+  if (!raw || typeof raw.id!=='string' || !/^[\w-]{1,80}$/u.test(raw.id) || !statuses.has(raw.state)) return null;
   return {
     id:raw.id,kind:Object.hasOwn(labels,raw.kind) ? raw.kind : 'tool',state:raw.state,
     ...(Number.isSafeInteger(raw.count)&&raw.count>1&&raw.count<=100?{count:raw.count}:{}),
@@ -40,8 +40,9 @@ export function workJournal(send, redact, signal) {
     record(id,kind,'running',detail);
     try {
       const result = await operation();
-      const state = signal.aborted?'cancelled':result?.error?'error':'completed';
-      record(id,kind,state,{...detail,...(result?.error?{error:result.error.message,code:result.error.code}:{})});
+      const state = signal.aborted?'cancelled':result?.error?'error':result?.warning?'partial':'completed';
+      const issue=result?.error||result?.warning;
+      record(id,kind,state,{...detail,...(issue?{error:issue.message,code:issue.code}:{})});
       return result;
     } catch (error) {
       record(id,kind,signal.aborted?'cancelled':'error',{...detail,error:'Действие прервано.'});
