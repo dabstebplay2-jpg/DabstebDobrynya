@@ -219,7 +219,7 @@ test('chat sends the search failure to the model, preserves a final answer and e
   assert.equal(search.status,'unavailable');assert.ok(search.event.requestId);
   assert.ok(search.event.details.providers.some(e=>e.code==='RATE_LIMIT'));
   const agent=snapshot.components.find(c=>c.id==='agent');
-  assert.equal(agent.status,'ok');assert.equal(agent.event.code,'AGENT_COMPLETED');
+  assert.equal(agent.status,'partial');assert.equal(agent.event.code,'AGENT_TOOL_UNAVAILABLE');
   assert.ok(snapshot.history.some(e=>e.code==='FINALIZATION_RETRY'));
 
   const greeting=await fetch(origin+'/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({kind:'ollama',model:'fixture',

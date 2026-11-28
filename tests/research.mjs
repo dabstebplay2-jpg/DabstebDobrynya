@@ -151,7 +151,7 @@ test('discovered tool cannot run without its permission or when it was not offer
     describe:()=>({function:{name:'lookup',parameters:{type:'object'}}}),run:()=>({count:++count})}],permission);
   const call={name:'lookup',rawArguments:{}};
   assert.equal(registry.offer().size,0);
-  assert.equal((await registry.invoke(call,registry.offer())).result.error.code,'TOOL_NOT_AVAILABLE');
+  assert.equal((await registry.invoke(call,registry.offer())).result.error.code,'TOOL_PERMISSION_REQUIRED');
   permission.add('web.search');
   assert.equal((await registry.invoke(call,new Map())).result.error.code,'TOOL_NOT_AVAILABLE');
   assert.equal(count,0);

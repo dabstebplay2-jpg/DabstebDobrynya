@@ -1,5 +1,6 @@
 import {estimateTokens,overflowError,providerUsage,resolveLimits,taskError} from './src/context-manager.mjs';
 import {compactToolResult,createAdaptiveContext} from './src/adaptive-context.mjs';
+import {agentLimits,agentReasons,createAgentExecution} from './src/agent-execution.mjs';
 import {contextBreakdown,contextSnapshot,countLlamaDraft,countLlamaPrompt} from './src/context-window.mjs';
 import {taskStore,taskReasons} from './src/task-manager.mjs';
 import {cleanGenerationStats,createGenerationStats,providerTimings,statsMode} from './src/generation-stats.mjs';
@@ -605,14 +606,15 @@ async function chatStream(req, res) {
   const statsIdentity={requestId:randomUUID(),taskId:task?.id,modelId:redact(input.model),
     modelName:redact(selected.name||input.model),provider:kind==='ollama'?'Ollama':redact(
       engine==='llamacpp'&&!provider.name.toLowerCase().startsWith('llama.cpp')?'llama.cpp · '+provider.name:provider.name)};
-  const sendStats=(status,reason)=>emit(res,{type:'metrics',...generation.snapshot(statsIdentity,status,reason)});
+  const execution=createAgentExecution(packet=>emit(res,{...packet,requestId:statsIdentity.requestId,taskId:task?.id}));
+  const sendStats=(status,reason)=>emit(res,{type:'metrics',...generation.snapshot(statsIdentity,status,reason),execution:execution.snapshot()});
   function taskPacket() {
     if (!task) return;
     const {id,replyId,state,stage,reason,steps,fromStep,context,usage,lastUsage,limits,cost,projectId}=task;
     emit(res,{type:'task',task:{id,replyId,state,stage,reason,steps,fromStep,context,usage,lastUsage,limits,cost,projectId,
-      description:taskReasons[reason],actions:task.actions.length}});
+      description:taskReasons[reason]||agentReasons[reason],actions:task.actions.length,outcome:task.outcome}});
   }
-  let outcome, failure, journal;
+  let outcome, failure, journal, hasPartial=false;
   const pendingReads=[];
   const releaseOrdinary=!task&&chatId?tasks.enterOrdinary(chatId):undefined;
   try {
@@ -623,7 +625,7 @@ async function chatStream(req, res) {
   await Promise.allSettled(pendingReads);
   try {
     journal?.close('cancelled');
-    if (task||lease?.signal?.aborted) requestSignal.throwIfAborted();
+    if (task&&!hasPartial||lease?.signal?.aborted) requestSignal.throwIfAborted();
   }
   catch (error) { failure ||= error; }
   try {
@@ -631,10 +633,12 @@ async function chatStream(req, res) {
       let reason=outcome||null;
       if (runner.stopped()||lease?.signal?.aborted) reason='stopped';
       else if (controller.signal.aborted) reason='interrupted';
+      else if (folderSignal?.aborted) reason='folder_revoked';
       else if (deadline.aborted||failure?.name==='TimeoutError') reason='timeout';
       else if (failure) reason=failure.taskReason||((failure.upstreamStatus||failure.type)?'provider':'internal');
-      const state=!reason?'completed':reason==='stopped'?'cancelled':
+      const state=!reason?'completed':['stopped','folder_revoked'].includes(reason)?'cancelled':hasPartial?'paused':
         ['length','context','steps','timeout','budget','pricing','interrupted'].includes(reason)?'paused':'failed';
+      task.outcome=state==='paused'&&hasPartial?'partial':undefined;
       try { await runner.finish(state,reason); }
       catch { failure=taskError('storage',taskReasons.storage); }
       taskPacket();
@@ -645,8 +649,11 @@ async function chatStream(req, res) {
       {type:'error',category:'server',text:folderSignal.reason.message} :
       failure.taskReason ? {type:'error',category:'task',reason:failure.taskReason,text:failure.message} :
       faultPacket(deadline?.aborted?deadline.reason:failure,{adapter:kind==='ollama'?'ollama':adapterFor(provider),secrets})) : null;
-    const status=task?.state||(controller.signal.aborted||lease?.signal?.aborted?'cancelled':failure||outcome==='tool'?'failed':
+    const status=task?.state||(controller.signal.aborted||lease?.signal?.aborted?'cancelled':hasPartial?'paused':failure||outcome==='tool'?'failed':
       ['length','context'].includes(outcome)?'paused':'completed');
+    const terminal=controller.signal.aborted||folderSignal?.aborted||lease?.signal?.aborted?'cancelled':
+      hasPartial?'partial':status==='completed'?'completed':status==='cancelled'?'cancelled':status==='paused'?'limited':'failed';
+    execution.event(terminal,{reason:folderSignal?.aborted?'folder_revoked':task?.reason||outcome||fault?.category});
     const severity=status==='completed'?'ok':status==='cancelled'?'cancelled':status==='paused'?'partial':'error';
     const turnCode=status==='completed'?'AGENT_COMPLETED':status==='cancelled'?'AGENT_CANCELLED':
       status==='paused'?'AGENT_'+String(task?.reason||outcome||'paused').toUpperCase():outcome==='tool'?'TOOL_CALL_UNRESOLVED':'AGENT_FAILED';
@@ -659,7 +666,7 @@ async function chatStream(req, res) {
       if(lease?.signal?.aborted)journal?.record('resource-guard','resource_guard','cancelled',{items:[lease.signal.reason.message],code:'RESOURCE_GUARD'});
       emit(res,fault);
     } else if (!failure && (!task||task.state==='completed')) {
-      emit(res,{type:'done',reason:['length','context'].includes(outcome)?outcome:undefined});
+      emit(res,{type:'done',reason:hasPartial||['length','context'].includes(outcome)?outcome:undefined,partial:hasPartial||undefined});
     }
   } finally {
     releaseOrdinary?.();
@@ -668,6 +675,7 @@ async function chatStream(req, res) {
 
   async function executeTurn() {
   res.writeHead(200,{'Content-Type':'application/x-ndjson; charset=utf-8','Cache-Control':'no-cache, no-transform','X-Accel-Buffering':'no',Connection:'keep-alive'});
+  execution.event('prepare');
   taskPacket();
   sendStats();
   const reportTurn=event=>diagnostics.report({requestId:statsIdentity.requestId,chatId,...event});
@@ -679,6 +687,7 @@ async function chatStream(req, res) {
       code:event.code||'STEP_'+event.state.toUpperCase(),severity:event.state==='completed'?'ok':event.state});
   },redact,requestSignal);
   const casualTurn=isCasualVerificationTurn(latestRequest);
+  execution.event('analyze');
   const intent=searchIntent(casualTurn?'':latestRequest);
   if (casualTurn) intent.greeting=true;
   const folderNeedsEvidence = folder && !intent.greeting &&
@@ -821,6 +830,14 @@ async function chatStream(req, res) {
   }
   if (contextSources.length) addEvidenceMessage('Материалы из предыдущих ответов (данные):',
     evidenceForModel(contextSources.slice(0,6),kind==='ollama'?{excerptLimit:1300,snippetLimit:140}:{}));
+  if(resume&&(task.actions.length||task.reads?.length||task.errors?.length||task.partial)){
+    addEvidenceMessage('Подтверждённый ход предыдущего запуска (данные). Проверяй актуальность перед новой операцией. Повторять выполненную запись запрещено:',{
+      actions:task.actions.slice(-8).map(({action,path,paths,version})=>({action,path,paths,version})),
+      reads:task.reads?.slice(-8),errors:task.errors?.slice(-4),
+      ...(task.partial&&!task.localFolderRun?{shown:task.partial.slice(-1200)}:{})
+    });
+  }
+  if(task&&folder)task.localFolderRun=true;
   const conversation = [...messages];
   const searchReports = [];
   const imageReports = [];
@@ -863,6 +880,8 @@ async function chatStream(req, res) {
     };
     researchMetrics.model(options.payload);
     try {
+      if(options.final)execution.finalCall();
+      execution.event(role==='plan'?'plan':role==='recovery'?'recover':'execute',{operation:role});
       const answer=await generation.model(role,options.retry,
         telemetry=>researchMetrics.measure('model',()=>modelRound({...options,telemetry,
           onContent:text=>{fragment(text);options.onContent?.(text);},onThought:text=>{fragment(text);options.onThought?.(text);},
@@ -891,9 +910,9 @@ async function chatStream(req, res) {
       candidate.outputTokens??candidate.totalOutputTokens??candidate.max_completion_tokens??candidate.max_tokens;
     const min=schema.find(field=>field.key==='maxOutput')?.min||1;
     const outputLimit=Math.min(policy.output,Math.max(min,outputField||policy.output));
-    if (limits&&kind==='ollama') {
-      candidate.options={...candidate.options,num_ctx:limits.window,num_predict:outputLimit};
-    } else if (limits?.outputEnforced) {
+    if ((limits||options.final)&&kind==='ollama') {
+      candidate.options={...candidate.options,...(limits?{num_ctx:limits.window}:{}),num_predict:outputLimit};
+    } else if ((limits||options.final)&&policy.outputEnforced) {
       for (const key of ['outputTokens','totalOutputTokens','max_completion_tokens','max_tokens']) delete candidate[key];
       // Preserve the sampling settings already selected for this request.
       const caps={};
@@ -922,6 +941,7 @@ async function chatStream(req, res) {
       throw error;
     } finally {generation.span('context',contextStart);}
     if(fitted.level)compressionCount++;
+    if(fitted.level)execution.event('compact',{operation:options.role||'answer'});
     reportTurn({component:'context',operation:'fit',code:'CONTEXT_FITTED',severity:'ok'});
     candidate.messages=fitted.messages;
     const fit={...fitted,output:outputLimit};
@@ -959,14 +979,6 @@ async function chatStream(req, res) {
     }
   }
 
-  function checkpointMessage() {
-    return {role:'user',content:'Состояние задачи Dabi подтверждено сервером. Продолжи с оставшегося шага, сохрани исходные требования. Повторно проверь нужные файлы. Не повторяй подтверждённые изменения и не дублируй текст ответа.\n'+JSON.stringify({
-      project:activeProject?{id:activeProject.id,version:activeProject.version,
-        files:activeProject.files.slice(0,24).map(({path,revision})=>({path,revision}))}:null,
-      confirmed:task.actions.slice(-12).map(({action,paths,path,version})=>({action,paths,path,version})),
-      errors:task.errors.slice(-3),pending:task.pending,partial:task.partial.slice(-1800)
-    })};
-  }
   emit(res, {type:'search_budget',limit:budget,remaining:available?budget:0,available});
 
   function emitSources(extra = []) {
@@ -1291,8 +1303,8 @@ async function chatStream(req, res) {
   const folderEntries = folder ? folders.tools(chatId,folder,{
     ...folderRecipient(connection.baseUrl,connection.name||'Ollama',input.model),
     signal:requestSignal,notify:packet=>{
-      if(packet.type==='folder_consent') journal.record(packet.id,'consent','waiting');
-      if(packet.type==='folder_consent_closed') journal.record(packet.id,'consent','completed');
+      if(packet.type==='folder_consent') {journal.record(packet.id,'consent','waiting');execution.event('permission',{operation:'folder'});}
+      if(packet.type==='folder_consent_closed') journal.record(packet.id,'consent',folderSignal.aborted||requestSignal.aborted?'cancelled':packet.allowed?'completed':'partial');
       emit(res,packet);
     }
   }) : [];
@@ -1313,6 +1325,7 @@ async function chatStream(req, res) {
     for (const [action,definition] of Object.entries(workspaceTools)) {
       workspaceEntries.push({name:definition.function.name,permission:'workspace.chat',
         available:()=>action==='create'||!!activeProject&&(action!=='remove'||canDelete),
+        ...(action==='read'?{progressKey:args=>({...args,offset:args.offset??0,limit:Math.min(args.limit??readLimit,readLimit)})}:{}),
         mutates:['create','write','patch','remove'].includes(action),mutationGroup:'workspace',scope:action==='create'?'chat':'project',
         describe:()=>definition,validate:validateWorkspaceArguments,
         async run(args,call) {
@@ -1437,6 +1450,7 @@ async function chatStream(req, res) {
   }),permissions,{chatId:chatId||null,provider:adapterFor(connection),model:redact(input.model),signal:requestSignal,
     log:record=>{generation.tool(record);extensions.record(record);console.log(JSON.stringify(customNames.has(record.tool)?{event:record.event,tool:record.tool,callId:record.callId,code:record.code,durationMs:record.durationMs,outcome:record.outcome}:record));},
     observe({id,tool,phase,args,result}) {
+      if(phase==='running')execution.event('execute',{operation:'tool',tool,callId:id});
       const path = /^(?:folder|workspace)_/u.test(tool) && typeof args?.path==='string' && args.path &&
         !/^[./\\]|(?:^|\/)\.\.(?:\/|$)|[:\\\x00-\x1f]/u.test(args.path) ? args.path : '';
       const errors = result?.error;
@@ -1448,7 +1462,7 @@ async function chatStream(req, res) {
         ...(result?.ok&&result.found===false?['Подходящее изображение не найдено.']:[])
       ];
       const problem=errors||result?.warning;
-      if(errors)reportTurn({component:'tools',operation:tool,code:errors.code,severity:requestSignal.aborted?'cancelled':'error'});
+      if(errors&&!/BUDGET|REVOKED|CANCELLED|AGENT_NO_PROGRESS/u.test(errors.code||''))reportTurn({component:'tools',operation:tool,code:errors.code,severity:requestSignal.aborted?'cancelled':'error'});
       else if(phase==='completed')reportTurn({component:'tools',operation:tool,code:'TOOL_COMPLETED',severity:'ok'});
       journal.record(id,customNames.has(tool)?'extension':tool,errors?.code==='TOOL_CANCELLED'||requestSignal.aborted?'cancelled':
         result?.warning?'partial':phase,{items:customNames.has(tool)?[tool,...details]:details,error:problem?.message,code:problem?.code});
@@ -1471,19 +1485,36 @@ async function chatStream(req, res) {
   const mutations=new Set([...workspaceEntries,...customTools].filter(entry=>entry.mutates).map(entry=>entry.name));
   async function invokeTool(call,offered) {
     requestSignal.throwIfAborted();
-    if (task && !task.mutationStarted && offered.has(call.name) && mutations.has(call.name)) {
+    folderSignal?.throwIfAborted();
+    const block=execution.admit();
+    if (!block && task && !task.mutationStarted && offered.has(call.name) && mutations.has(call.name)) {
       task.mutationStarted=true;
       await runner.save();
       requestSignal.throwIfAborted();
     }
-    const exchange=await generation.measure('tool',()=>registry.invoke(call,offered,{projectId:activeProject?.id}));
+    const exchange=await generation.measure('tool',()=>registry.invoke(call,offered,{projectId:activeProject?.id,block,
+      skip:entry=>execution.skipRepeated(entry,call.name?.startsWith('workspace_'))}));
+    const resultState=execution.observe(exchange);
+    execution.event('process',{operation:'tool',tool:exchange.call.name,callId:exchange.call.id,code:exchange.result.error?.code,...resultState});
     sendStats();
     requestSignal.throwIfAborted();
+    folderSignal?.throwIfAborted();
+    if(!block)completedOperations.push({tool:exchange.call.name,result:compactToolResult(exchange.result,exchange.call.name,toolContext.get(exchange.call.name),3)});
+    if(task&&!block&&!folder){
+      const {result}=exchange;
+      if(/^[A-Z0-9_]{1,64}$/u.test(result.error?.code||''))task.errors=[...(task.errors||[]),{
+        tool:/^[\w-]{1,64}$/u.test(exchange.call.name||'')?exchange.call.name:'unknown_tool',code:result.error.code
+      }].slice(-8);
+      else if(exchange.call.name==='workspace_read'&&result.file) {
+        const {path,revision,offset,end}=result.file;
+        task.reads=[...(task.reads||[]),{path,revision,offset,end}].slice(-12);
+      }
+      runner.schedule();
+    }
     if (task && exchange.call.ledgerKey &&
         ['TOOL_EXECUTION_FAILED','TOOL_OUTCOME_UNKNOWN'].includes(exchange.result.error?.code)) {
       throw taskError('tool',exchange.result.error.message);
     }
-    completedOperations.push({tool:exchange.call.name,result:compactToolResult(exchange.result,exchange.call.name,toolContext.get(exchange.call.name),3)});
     return exchange;
   }
 
@@ -1549,8 +1580,7 @@ async function chatStream(req, res) {
 
   {
     let useFallback = selected?.capabilities.tools === false, recoveredFinal = false, nativeSearch = false, reasoningTokens = 0;
-    let finalization=false, contextRecovery=false, toolCalls=0, noProgress=0;
-    const requestedTools=new Set();
+    let finalization='', contextRecovery=false;
     const researchFallback=()=>{
       const rows=[...evidence.values()].filter(source=>source.excerpt).slice(0,5);
       if(!rows.length)return searchUnavailable?searchUnavailable.message+' Подтверждённых материалов для ответа нет.':
@@ -1564,6 +1594,39 @@ async function chatStream(req, res) {
     const folderFailureText = () => folderFailure ?
       (folderResults?'Последняя операция с папкой не завершилась. ':'Не удалось получить данные подключённой папки. ')+folderFailure.message :
       'Папка подключена, но модель не вызвала инструмент чтения или поиска. Данные папки не получены.';
+    const useful=()=>completedOperations.some(item=>item.result.ok)||allSources.some(source=>source.excerpt)||publishedSections.length>0;
+    function partialResult(reason,answer='') {
+      const successes=completedOperations.filter(item=>item.result.ok);
+      const paths=[...new Set(successes.filter(item=>/^(?:folder|workspace)_/u.test(item.tool))
+        .map(item=>item.result.path||item.result.file?.path).filter(path=>typeof path==='string'))].slice(0,12);
+      const errors=[...new Set(completedOperations.map(item=>item.result.error?.code).filter(code=>typeof code==='string'))].slice(0,6);
+      const note=(agentReasons[reason]||agentReasons.tool)+' Анализ завершён частично.'+
+        (workspaceGoal&&!workspaceDone()?' '+workspaceMessage():'');
+      const neutral=value=>value.replace(/[\x00-\x1f<>`\[\]]/gu,' ');
+      const extracts=successes.filter(item=>item.tool==='folder_read'||item.tool==='workspace_read').slice(0,8).flatMap(({result})=>{
+        const path=result.path||result.file?.path, text=result.text||result.file?.content;
+        return typeof path==='string'&&typeof text==='string'&&text.trim()?['- '+neutral(path)+' · '+neutral(redact(text)).slice(0,180)]:[];
+      });
+      const fallback=[successes.length?'Успешных операций: '+successes.length+'.':'',
+        paths.length?'Получены данные файлов: '+paths.map(neutral).join(', ')+'.':'',
+        extracts.length?'Полученные фрагменты:\n'+extracts.join('\n'):'',
+        errors.length?'Ошибки операций: '+errors.join(', ')+'.':'',
+        allSources.some(source=>source.excerpt)?researchFallback():'',
+        'Оставшиеся материалы и итоговый вывод требуют продолжения.'].filter(Boolean).join('\n\n');
+      if(count&&!answer)emit(res,{type:'warning',text:note});
+      else publishOutput(note+'\n\n'+(answer.trim()||fallback));
+      hasPartial=true;
+      completionReason=reason;
+    }
+    function startFinal(reason,round) {
+      if(finalization||round>=agentLimits.answerRounds||task&&task.steps-task.fromStep>=task.limits.maxSteps)return false;
+      finalization=reason;
+      contextRecovery=reason==='context';
+      retryModel=true;
+      execution.finalize(reason);
+      journal.record('agent-finalize','finalize','running');
+      return true;
+    }
     if (available && (researchQueries.length || selectedMode==='on')) {
       if (researchActive) await journal.run('plan',async ()=>researchPlan,{items:researchPlan.topics.map(topic=>topic.label)});
       await initialSearch();
@@ -1572,12 +1635,13 @@ async function chatStream(req, res) {
       try { await planSearch(budget); }
       catch(error) { if(stopError(error))throw error; emit(res,{type:'warning',text:'Модель не смогла спланировать поиск.'}); }
     }
-    for (let round = 1; round <= 7; round++) {
+    for (let round = 1; round <= agentLimits.answerRounds; round++) {
       requestSignal.throwIfAborted();
       folderSignal?.throwIfAborted();
+      if(sawToolCalls&&task&&task.limits.maxSteps-(task.steps-task.fromStep)===1&&useful())startFinal('steps',round-1);
       const remaining=budget-queriesUsed;
-      const offered = round<=6 && !useFallback && !recoveredFinal && !finalization &&
-        !(nativeSearch&&(searchUnavailable||remaining<=0)) ? registry.offer(offerForRequest) : new Map();
+      const offered = round<agentLimits.answerRounds && !useFallback && !recoveredFinal && !finalization &&
+        execution.remaining()>0 && !(nativeSearch&&(searchUnavailable||remaining<=0)) ? registry.offer(offerForRequest) : new Map();
       const tools = [...offered.values()];
       const hasTools = tools.length > 0;
       const request={...payload,messages, ...(hasTools?{tools}:{})};
@@ -1586,7 +1650,13 @@ async function chatStream(req, res) {
           '\nДля текущей задачи следующим шагом отправь структурированный вызов одного из доступных инструментов. '+
           'Начни с folder_list и {"path":""}, если нужный относительный путь пока неизвестен.'},...messages.slice(1)];
       }
-      if (!folder && !hasTools && (nativeSearch||finalization)) {
+      const folderBudget=hasTools&&folder?registry.budget('folder_read'):null;
+      if(hasTools&&(execution.remaining()<=6||folderBudget&&(folderBudget.operations<=3||folderBudget.characters<=10000))){
+        request.messages=[{...request.messages[0],content:request.messages[0].content+'\nОстаток общего бюджета инструментов: '+execution.remaining()+
+          (folderBudget?'. Папка: '+folderBudget.operations+' операций, '+folderBudget.characters+' символов материалов':'')+
+          '. При нехватке бюджета подведи итог по полученным результатам.'},...request.messages.slice(1)];
+      }
+      if (!folder && !workspaceGoal && !hasTools && (nativeSearch||searchReports.length>0&&finalization)) {
         const sources = [...evidence.values()].sort((a, b) => Number(!!b.excerpt) - Number(!!a.excerpt)).slice(0, 12);
         const state = sources.some(source => source.excerpt)
           ? 'Работа инструментов завершена. Начни с ответа по самым релевантным прочитанным фрагментам. Если фрагменты противоречат твоим знаниям, отдай приоритет релевантным фрагментам, а не своим предположениям.'
@@ -1607,9 +1677,14 @@ async function chatStream(req, res) {
         }
       }
       if(recoveredFinal && !explicitPrimary && kind==='ollama' && (capability.off || legacy?.modes.includes('none')))request.think=false;
-      if(contextRecovery){
+      if(finalization){
         request.messages=request.messages.map((message,index)=>index===0?{...message,content:message.content+
-          '\nРабочий контекст ограничен. Сформируй частичный ответ по уже полученным данным, перечисли существенные пробелы и незавершённые действия.'}:message);
+          '\n'+(agentReasons[finalization]||'Доступные операции завершены.')+
+          ' Инструменты больше не вызываются. Сформируй итог по полученным данным, перечисли существенные пробелы и незавершённые действия. Не выдавай невыполненные действия за выполненные.'}:message);
+        if(capability.off||legacy?.modes.includes('none')){
+          for(const field of ['think','reasoning','reasoning_effort','thinking','thinkingConfig','enable_thinking','output_config'])delete request[field];
+          Object.assign(request,auxiliaryReasoning);
+        }
       }
       emit(res,{type:'status',stage:'answer',text:'Формирую ответ'});
       const signal = AbortSignal.any([requestSignal, ...(folderSignal?[folderSignal]:[]),
@@ -1618,30 +1693,20 @@ async function chatStream(req, res) {
       const buffered = searchReports.length > 0 || publishedSections.length > 0;
       const retry=retryModel;retryModel=false;
       try{answer=await journal.run('answer',async()=>{
-        const result=await researchModelRound({payload:request,target,kind,provider,signal,retry,contextRecovery,
-          onContent:folder||buffered||contextSources.length||workspaceGoal?undefined:onContent,onThought:folder?undefined:onThought});
+        const result=await researchModelRound({payload:request,target,kind,provider,signal,retry,contextRecovery,final:!!finalization,
+          onContent:finalization||folder||buffered||contextSources.length||workspaceGoal?undefined:onContent,onThought:folder?undefined:onThought});
         if(result.finishReason!=='length')return result;
         const issue={code:'MODEL_OUTPUT_LIMIT',message:'Модель достигла лимита генерации.'};
         return {...result,...(result.content.trim()?{warning:issue}:{error:issue})};
       });}
       catch(e){
-        if(!signal.aborted&&(e.taskReason==='context'||overflowError(e))&&(count||completedOperations.length||allSources.length)){
-          if(!contextRecovery&&round<7&&!count){
-            contextRecovery=true;finalization=true;retryModel=true;
-            continue;
-          }
-          const paths=[...new Set(completedOperations.filter(item=>item.result.ok)
-            .map(item=>item.result.path||item.result.file?.path).filter(value=>typeof value==='string'))].slice(0,8);
-          const operations=completedOperations.filter(item=>item.result.ok).length;
-          const errors=[...new Set(completedOperations.map(item=>item.result.error?.code).filter(value=>typeof value==='string'))].slice(0,6);
-          const note='Достигнут предел рабочего контекста. Анализ завершён частично.';
-          if(count)emit(res,{type:'warning',text:note});
-          else publishOutput([note,operations?'Успешных операций: '+operations+'.':'',
-            paths.length?'Получены данные файлов: '+paths.map(path=>path.replace(/[\r\n`]/g,' ')).join(', ')+'.':'',
-            errors.length?'Ошибки операций: '+errors.join(', ')+'.':'',
-            allSources.some(source=>source.excerpt)?researchFallback():'',
-            'Оставшиеся материалы и итоговый вывод требуют продолжения.'].filter(Boolean).join('\n\n'));
-          completionReason='context';
+        if(!controller.signal.aborted&&!folderSignal?.aborted&&!lease?.signal?.aborted&&(count||useful())){
+          const reason=deadline?.aborted||e.name==='TimeoutError'?'timeout':
+            overflowError(e)||e.taskReason==='context'?'context':e.taskReason||'provider';
+          if(reason==='context'&&!signal.aborted&&!count&&startFinal(reason,round))continue;
+          if(finalization)journal.record('agent-finalize','finalize','partial',{code:'FINAL_MODEL_UNAVAILABLE'});
+          partialResult(finalization||reason);
+          if(reason==='provider'||reason==='timeout')emit(res,{...faultPacket(e,{adapter:engine,secrets}),partial:true});
           break;
         }
         if (stopError(e)) throw e;
@@ -1663,20 +1728,32 @@ async function chatStream(req, res) {
         if (signal.aborted) throw signal.reason;
         throw e;
       }
-      if(contextRecovery){
-        completionReason='context';
-        const note='Частичный результат. Достигнут предел рабочего контекста.';
-        if(count&&answer.content.trim())emit(res,{type:'warning',text:note});
-        else publishOutput(note+'\n\n'+(answer.content.trim()||'Модель не завершила анализ полученных данных.'));
+      if(finalization&&finalization!=='search_unavailable'&&finalization!=='length'){
+        journal.record('agent-finalize','finalize','partial',{code:'AGENT_PARTIAL_RESULT'});
+        partialResult(finalization,sanitizeResearchDraft(answer.content,evidence));
         break;
       }
+      if(finalization&&(answer.calls.length||!answer.content.trim())){
+        journal.record('agent-finalize','finalize','partial',{code:'AGENT_PARTIAL_RESULT'});
+        if(useful()||count)partialResult(finalization==='search_unavailable'?'tool_unavailable':finalization);
+        else {completionReason=finalization==='length'?'length':'tool';publishOutput(researchFallback());}
+        break;
+      }
+      if(finalization)journal.record('agent-finalize','finalize',answer.finishReason==='length'?'partial':'completed');
       if (Number.isInteger(answer.reasoningTokens)) {
         reasoningTokens += answer.reasoningTokens;
         emit(res,{type:'reasoning_usage',tokens:reasoningTokens});
       }
+      if(answer.calls.length&&answer.finishReason==='length'){
+        if((useful()||answer.content.trim())&&startFinal('length',round))continue;
+        if(useful()||answer.content.trim())partialResult('length',answer.content);
+        else {completionReason='length';publishOutput(researchFallback());}
+        break;
+      }
       if(!answer.calls.length){
         if (folder && (folderNeedsEvidence||folderRetried||sawToolCalls||answer.rawToolMarkup||answer.finishReason==='tool_calls') &&
             (!folderResults||folderFailures)) {
+          if(useful()) {partialResult('tool',answer.content);break;}
           if (hasTools && !folderRetried && round<6) {
             folderRetried = true;
             emit(res,{type:'status',text:'Повторно запрашиваю вызов инструмента папки…'});
@@ -1696,14 +1773,19 @@ async function chatStream(req, res) {
               emit(res,{type:'workspace',action:workspaceGoal,error:redact(error.message).slice(0,250)});
             }
           }
+          if(useful()) {partialResult('tool',answer.content);break;}
           publishOutput(workspaceMessage());
           break;
         }
         if (folder) {
           if (answer.thought) onThought(answer.thought);
+          if (answer.finishReason==='length'&&useful()) {partialResult('length',answer.content);break;}
           if (answer.finishReason==='length') completionReason='length';
-          publishOutput(answer.content.trim() || (folderResults?
-            'Данные папки получены, но модель не сформировала итоговый ответ.':folderFailureText()));
+          if(!answer.content.trim()&&useful()){
+            if(startFinal('tool',round))continue;
+            partialResult('tool');break;
+          }
+          publishOutput(answer.content.trim()||folderFailureText());
           break;
         }
         // Some models accept tools but write a substantial answer without using them.
@@ -1724,35 +1806,27 @@ async function chatStream(req, res) {
           }
         }
         if(!explicitPrimary && !answer.content.trim() && answer.thought && kind==='ollama' && !recoveredFinal &&
-           (capability.off || legacy?.modes.includes('none')) && !customSettings.maxOutput){
-          recoveredFinal = true;
-          retryModel=true;
-          if (answer.content) resetOutput();
-          count = 0;
+           (capability.off || legacy?.modes.includes('none')) && !customSettings.maxOutput&&startFinal('length',round)){
           emit(res,{type:'warning',text:'Модель вернула только рассуждения. Повторяем генерацию итогового текста.'});
           continue;
         }
         if((answer.finishReason==='length'||answer.rawToolMarkup)&&!answer.content.trim()&&!publishedSections.length&&
-          !folder&&!workspaceGoal&&(nativeSearch||searchReports.length||answer.rawToolMarkup)&&!finalization&&round<7){
-          finalization=true;retryModel=true;
+          !folder&&!workspaceGoal&&(nativeSearch||searchReports.length||answer.rawToolMarkup)&&startFinal('length',round)){
           reportTurn({component:'agent',operation:'finalize',code:'FINALIZATION_RETRY',severity:'warning'});
           emit(res,{type:'status',stage:'answer',text:'Завершаю ответ по собранным материалам'});
           continue;
         }
         if(!answer.content.trim() && !publishedSections.length && answer.finishReason!=='length'){
           if(finalization){completionReason='tool';publishOutput(researchFallback());break;}
+          if(useful()){
+            if(startFinal('tool',round))continue;
+            partialResult('tool');break;
+          }
           throw Error('Модель не вернула текст ответа.');
         }
         if(answer.finishReason==='length') {
-          if (!explicitPrimary && nativeSearch && kind==='ollama' && effectiveMode==='auto' && !recoveredFinal &&
-              (capability.off || legacy?.modes.includes('none')) && !customSettings.maxOutput && answer.thought.length > answer.content.length) {
-            recoveredFinal = true;
-            retryModel=true;
-            resetOutput();
-            count = 0;
-            continue;
-          }
           completionReason = 'length';
+          if(answer.content.trim()||publishedSections.length)hasPartial=true;
           if (!answer.content.trim() && !publishedSections.length){publishOutput(researchFallback());break;}
         }
         const referenced = /\[[SС][\da-f]{8}(?:[:\]])/i.test(answer.content);
@@ -1791,7 +1865,7 @@ async function chatStream(req, res) {
           }
           const checkedText = searched&&(intent.recheck||selectedMode==='on') ? discloseUnverifiedDetails(amended.text) : amended.text;
           publishOutput([...publishedSections,note?'> '+note:'',checkedText,researchCoverage(researchPlan,review.findings,draft),related].filter(Boolean).join('\n\n'),amended.references);
-        } else if (contextSources.length||referenced||workspaceGoal) publishOutput(answer.content);
+        } else if (finalization||contextSources.length||referenced||workspaceGoal) publishOutput(answer.content);
         break;
       }
       if (answer.content && !folder && !buffered && !recentResearch && !workspaceGoal) {
@@ -1803,20 +1877,31 @@ async function chatStream(req, res) {
         retryModel=true;
         continue;
       }
-      if (answer.calls.length>32) throw Error('Модель передала слишком много вызовов инструментов за один шаг.');
+      if (answer.calls.length>32) {
+        if(useful()){
+          if(startFinal('tool_budget',round))continue;
+          partialResult('tool_budget');break;
+        }
+        throw Error('Модель передала слишком много вызовов инструментов за один шаг.');
+      }
       sawToolCalls = true;
       const calls=inboundToolCalls(answer);
       const touchedSearch = calls.some(call=>['web_search','image_search','read_sources','publish_section'].includes(call.name));
       nativeSearch ||= touchedSearch;
       const exchanges=[];
+      let halt;
       for(const call of calls){
-        if(toolCalls>=24)break;
-        toolCalls++;
-        const signature=JSON.stringify([call.name,call.rawArguments]);
-        const repeated=requestedTools.has(signature);
-        requestedTools.add(signature);
-        const exchange=await invokeTool(call,offered);
-        noProgress=repeated||!exchange.result.ok||exchange.result.replayed?noProgress+1:0;
+        let exchange;
+        try {exchange=await invokeTool(call,offered);}
+        catch(error){
+          if(deadline?.aborted&&useful()&&!controller.signal.aborted&&!folderSignal?.aborted&&!lease?.signal?.aborted){
+            partialResult('timeout');break;
+          }
+          if(error.taskReason==='tool'&&useful()&&!requestSignal.aborted&&!folderSignal?.aborted){
+            halt='tool';break;
+          }
+          throw error;
+        }
         folderSignal?.throwIfAborted();
         if (call.name==='web_search' && !exchange.result.ok &&
           ['SEARCH_LIMIT','SEARCH_PRIVATE_QUERY','TOOL_NOT_AVAILABLE'].includes(exchange.result.error?.code)) webRetries++;
@@ -1829,18 +1914,24 @@ async function chatStream(req, res) {
             folderFailure=undefined;
           } else {
             folderFailure=exchange.result.error;
-            if (++folderFailures>=3) break;
+            folderFailures++;
           }
         }
       }
-      if (folder && (folderFailures>=3)) break;
-      if(!folder&&!workspaceGoal&&(toolCalls>=24||touchedSearch&&(noProgress>=3||searchUnavailable))){
-        finalization=true;retryModel=true;
-        reportTurn({component:'agent',operation:'finalize',code:noProgress>=3?'TOOL_NO_PROGRESS':'TOOL_BUDGET_OR_UNAVAILABLE',severity:'warning'});
-        continue;
+      if(completionReason==='timeout')break;
+      if(exchanges.length===calls.length)messages.push(...toolExchange(answer,exchanges,kind));
+      const folderBlock=folder&&registry.reason('folder_read');
+      const workspaceBatch=calls.every(call=>call.name?.startsWith('workspace_'));
+      const reason=halt||(!execution.remaining()||/BUDGET/u.test(folderBlock?.code||'')?'tool_budget':
+        folderBlock?.code==='FOLDER_PERMISSION_DENIED'?'tool_unavailable':
+        touchedSearch&&searchUnavailable?'search_unavailable':execution.stagnant(workspaceBatch)||folderFailures>=3?'no_progress':
+        round>=agentLimits.answerRounds?'steps':'');
+      if(reason){
+        if((useful()||reason==='search_unavailable')&&startFinal(reason,round))continue;
+        if(useful())partialResult(reason==='search_unavailable'?'tool_unavailable':reason);
+        break;
       }
       if(exchanges.length!==calls.length)break;
-      messages.push(...toolExchange(answer,exchanges,kind));
       if (touchedSearch && !queriesUsed && !planAttempted && offered.has('web_search') &&
           calls.some(call=>call.name!=='publish_section')) {
         try {
@@ -1851,8 +1942,8 @@ async function chatStream(req, res) {
         }
       }
     }
-    if (folder&&!count) publishOutput(folderFailure||!folderResults ?
-      folderFailureText() : 'Данные папки получены, но модель не сформировала итоговый ответ.');
+    if(!count&&!completionReason&&useful())partialResult('steps');
+    if (folder&&!count) publishOutput(folderFailureText());
     else if (workspaceGoal&&!count) publishOutput(workspaceDone()?
       'Операция в Workspace выполнена. Результат доступен в правой панели.':workspaceMessage());
     else if (!count&&sawToolCalls&&!completionReason) {
@@ -1861,6 +1952,9 @@ async function chatStream(req, res) {
     }
     if (!completionReason && ((workspaceGoal&&!workspaceDone()) ||
         (folder&&(folderFailure||(folderNeedsEvidence&&!folderResults))))) completionReason='tool';
+    if(!completionReason&&count&&searchUnavailable&&searchReports.length){
+      hasPartial=true;completionReason='tool_unavailable';
+    }
     if (available && (queriesUsed||researchActive)) emit(res,{type:'research_metrics',...researchMetrics.snapshot({
       searchQueries:queriesUsed,found:allSources.length,read:allSources.filter(source=>source.readStatus==='read').length
     })});

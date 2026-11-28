@@ -50,7 +50,7 @@ export function taskStore(saved=[],persist) {
       const task=existing||{id:randomUUID(),...data,partial:'',actions:[],reads:[],errors:[],steps:0,elapsed:0,
         usage:{input:0,output:0,reasoning:null,inputEstimated:false,outputEstimated:false},cost:0,mutationStarted:false};
       const start=Date.now(), fromStep=task.steps;
-      Object.assign(task,{state:'running',stage:'prepare',reason:null,limits:data.limits,updatedAt:start,fromStep});
+      Object.assign(task,{state:'running',stage:'prepare',reason:null,outcome:undefined,limits:data.limits,updatedAt:start,fromStep});
       tasks.set(task.chatId,task);
       const entry={controller,task,explicitStop:false};
       running.set(task.chatId,entry);

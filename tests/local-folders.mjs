@@ -156,7 +156,7 @@ test('folder tools require per-result consent and bind AGENTS to the file',async
   const pendingAgain = reader.call('folder_read',{path:'README.md'});
   folders.decide('chat-one',(await requestedAgain).id,false);
   assert.equal((await pendingAgain).result.error.code,'FOLDER_CONSENT_REQUIRED');
-  assert.equal((await reader.call('folder_list',{})).result.error.code,'TOOL_NOT_AVAILABLE');
+  assert.equal((await reader.call('folder_list',{})).result.error.code,'FOLDER_PERMISSION_DENIED');
   const detached = new Promise(resolve=>{nextConsent=resolve;});
   const second = folderTools(folders,'chat-one',folder,{external:true,notify});
   const unfinished = second.call('folder_list',{path:''});
@@ -479,9 +479,23 @@ test('HTTP handler, DTR and external model exchange work together without a sock
     assert.match(unsupported.body,/модель с поддержкой инструментов/u);
     assert.equal(step,3);
   });
+  await t.test('revocation during tool approval cancels the turn and starts no final model call',async()=>{
+    const first=requests.length;
+    reply=kind=>toolStream(kind,{name:'folder_read',args:{path:'math.js'}});
+    let detach;
+    const answer=await call('POST','/api/chat',{chatId:'one',kind:'api',providerId:'example',model:'test',localFolderId:id,
+      messages:[{role:'user',content:'Прочитай math.js.'}]},localHeader,chunk=>{
+      if(JSON.parse(chunk).type==='folder_consent')detach=folderApi('detach',{id});
+    });
+    assert.equal((await detach).status,200);
+    const packets=answer.body.trim().split('\n').map(JSON.parse);
+    const terminal=packets.findLast(packet=>packet.type==='agent_execution');
+    assert.equal(terminal.state,'cancelled');assert.equal(terminal.reason,'folder_revoked');
+    assert.equal(requests.length-first,1);
+    assert.ok(!packets.some(packet=>packet.type==='validated_output'));
+  });
   reply = null;
 
-  assert.equal((await folderApi('detach',{id})).status,200);
   assert.equal((await folderApi('list',{id})).status,409);
   const history = JSON.parse((await call('GET','/api/chats')).body);
   assert.equal(history.chats[0].messages[0].content,'Старое сообщение.');

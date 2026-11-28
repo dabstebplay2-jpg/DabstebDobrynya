@@ -15,12 +15,14 @@ export function toolRegistry(entries, permissions, {chatId=null,provider,model,l
   const tools = new Map(entries.map(entry=>[entry.name,entry]));
   if (tools.size!==entries.length) throw new Error('Duplicate DTR tool identifier.');
   const failures = new Map(), executions = new Map(), uncertain = new Set(), blockedPaths = new Map();
-  const allowed = entry => !!entry && permissions.has(entry.permission) && entry.available();
+  const unavailable = entry => !permissions.has(entry.permission)?fixedError('TOOL_PERMISSION_REQUIRED','Для инструмента требуется действующее разрешение.'):
+    entry.availability?.()||(!entry.available()?fixedError('TOOL_NOT_AVAILABLE','Инструмент недоступен для этого шага.'):null);
   function offer(include=()=>true) {
-    return new Map([...tools.values()].filter(entry=>allowed(entry)&&include(entry.name))
+    return new Map([...tools.values()].filter(entry=>!unavailable(entry)&&include(entry.name))
       .map(entry=>[entry.name,entry.describe()]));
   }
-  async function invoke(inbound,offered,{projectId=null}={}) {
+  function reason(name) {const entry=tools.get(name);return entry?unavailable(entry):fixedError('UNKNOWN_TOOL','Неизвестный инструмент.');}
+  async function invoke(inbound,offered,{projectId=null,block,skip}={}) {
     const started=performance.now(), entry=tools.get(inbound.name);
     const call={id:randomUUID(),wireId:inbound.id||null,name:inbound.name,rawArguments:inbound.rawArguments,
       arguments:null,chatId,projectId,state:'received'};
@@ -30,7 +32,7 @@ export function toolRegistry(entries, permissions, {chatId=null,provider,model,l
     let validation='skipped', normalization='skipped', rejectedPath;
     const retry=previous.count;
     const finish=(state,result,outcome=state)=>{
-      call.state=state;
+      call.state=state;call.outcome=outcome;
       log({event:'dtr.tool',provider,model,tool,callId:call.id,argumentType:argumentType(call.rawArguments),
         normalization,conversions:changes,validation,code:result.error?.code,field:result.error?.field,
         received:result.error?.received,retry,durationMs:Math.round(performance.now()-started),outcome});
@@ -43,8 +45,11 @@ export function toolRegistry(entries, permissions, {chatId=null,provider,model,l
       'Этот ошибочный вызов уже отклонён.'+(problem.code==='FOLDER_PATH_BLOCKED'?' '+problem.message:''),
       {originalCode:problem.code})});
     const definition=offered.get(inbound.name);
+    if (block) return reject(block,'budget_blocked');
     if (!entry) return reject(fixedError('UNKNOWN_TOOL','Неизвестный инструмент.'));
-    if (!definition||!allowed(entry)) return reject(fixedError('TOOL_NOT_AVAILABLE','Инструмент недоступен для этого шага.'));
+    const availability=unavailable(entry);
+    if (availability) return reject(availability);
+    if (!definition) return reject(fixedError('TOOL_NOT_AVAILABLE','Инструмент недоступен для этого шага.'));
     if (retry>CORRECTIONS) return reject(fixedError('TOOL_RETRY_LIMIT','Лимит исправлений аргументов исчерпан.'));
     try {
       if (inbound.invalid) throw toolProblem('INVALID_TOOL_CALL','$','complete, unambiguous tool input',
@@ -56,6 +61,7 @@ export function toolRegistry(entries, permissions, {chatId=null,provider,model,l
         if (blockedPaths.has(rejectedPath)) return duplicate(blockedPaths.get(rejectedPath));
       }
       entry.validate?.(call.arguments);
+      call.signature=fingerprint([scope,entry.progressKey?.(call.arguments)??call.arguments]);
       validation='valid';
     } catch (error) {
       const problem=error.toolProblem;
@@ -66,6 +72,7 @@ export function toolRegistry(entries, permissions, {chatId=null,provider,model,l
       const parsedRoot=changes.some(change=>change.field==='$');
       const signature=fingerprint([problem.code,problem.field,rejectedPath??call.arguments??
         (parsedRoot?JSON.parse(call.rawArguments):call.rawArguments)]);
+      call.signature=signature;
       previous.count++;
       failures.set(scope,previous);
       if (previous.keys.has(signature)) return duplicate(problem);
@@ -84,8 +91,10 @@ export function toolRegistry(entries, permissions, {chatId=null,provider,model,l
     if (key&&uncertain.has(mutationGroup)) return reject(fixedError('TOOL_OUTCOME_UNKNOWN',
       'Сначала проверьте состояние операции. Запись приостановлена.'));
     if (signal?.aborted) return reject(fixedError('TOOL_CANCELLED','Операция отменена.'));
+    const repeated=skip?.(call);
+    if(repeated)return reject(repeated,'duplicate');
     const execute=async()=>{
-      call.state='running';
+      call.state='running';call.dispatched=true;
       observe({id:call.id,tool,phase:'running',args:call.arguments});
       notify({phase:'running',tool});
       try {
@@ -105,5 +114,5 @@ export function toolRegistry(entries, permissions, {chatId=null,provider,model,l
     if (key && result.error?.retryable) executions.delete(key);
     return finish(result.ok?'succeeded':'failed',result);
   }
-  return {offer,invoke};
+  return {offer,invoke,reason,budget:name=>tools.get(name)?.budget?.()};
 }

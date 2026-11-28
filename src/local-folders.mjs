@@ -5,6 +5,7 @@ import {toolProblem} from './tool-arguments.mjs';
 import {validWorkspaceId} from './workspace.mjs';
 
 const permission = 'folder.chat.read';
+const maxOperations=12, maxResultCharacters=64000;
 const revoked = () => folderError('FOLDER_REVOKED', 'Доступ к подключённой папке отозван.', 409);
 const denied = () => folderError('FOLDER_CONSENT_REQUIRED', 'Пользователь не разрешил передачу данных папки этой модели.', 403);
 const tool = (name, description, properties, required = []) => ({type:'function',function:{name,
@@ -176,7 +177,7 @@ export function localFolders({protectedPaths = [], consentMs = 90000} = {}) {
       function finish(allow,error) {
         approvals.delete(id);
         until.removeEventListener('abort',cancel);
-        notify({type:'folder_consent_closed',id});
+        notify({type:'folder_consent_closed',id,allowed:allow===true});
         if (error) reject(error);
         else resolve(allow);
       }
@@ -207,18 +208,31 @@ export function localFolders({protectedPaths = [], consentMs = 90000} = {}) {
     },
     tools(chatId,resource,{external,recipient,signal,notify}) {
       const operationSignal = signalFor(resource,signal);
-      let declined = false, operations = 0, characters = 0;
+      let declined = false, exhaustedCharacters = false, operations = 0, characters = 0;
+      const budget=()=>({operations:Math.max(0,maxOperations-operations),
+        characters:exhaustedCharacters?0:Math.max(0,maxResultCharacters-characters)});
+      const availability=()=>{
+        const remaining=budget();
+        if(resources.get(chatId)!==resource||resource.controller.signal.aborted)return {code:'FOLDER_PERMISSION_REVOKED',message:'Доступ к папке отозван.',retryable:false};
+        if(operationSignal.aborted)return {code:'TOOL_CANCELLED',message:'Операция отменена.',retryable:false};
+        if(declined)return {code:'FOLDER_PERMISSION_DENIED',message:'Передача данных папки не разрешена.',retryable:false};
+        if(!remaining.operations)return {code:'FOLDER_OPERATION_BUDGET',message:'Исчерпан бюджет операций с папкой.',retryable:false,remaining};
+        if(!remaining.characters)return {code:'FOLDER_RESULT_BUDGET',message:'Исчерпан объём материалов папки на этот ответ.',retryable:false,remaining};
+        return null;
+      };
       return Object.entries(tools).map(([action,definition])=>({
         name:definition.function.name,permission,scope:'chat',describe:()=>definition,
+        ...(action==='read'?{progressKey:args=>({...args,offset:args.offset??0,limit:args.limit??10000})}:{}),
         ...(action==='search'?{}:{
           validate:args=>validatePathArgument(action,args.path),
           rejectionPath:args=>args.path
         }),
-        available:()=>resources.get(chatId)===resource&&!operationSignal.aborted&&!declined&&operations<12&&characters<64000,
+        budget,availability,available:()=>!availability(),
         async run(args) {
           operationSignal.throwIfAborted();
           requireResource(chatId,resource.id);
-          if (declined || operations>=12 || characters>=64000) throw denied();
+          const problem=availability();
+          if(problem)return {ok:false,error:problem};
           operations++;
           let result;
           try { result = await operate(resource,action,args,operationSignal,true); }
@@ -228,8 +242,9 @@ export function localFolders({protectedPaths = [], consentMs = 90000} = {}) {
               'excluded by folder policy','Запись исключена из доступа. Пропустите её и выберите другой путь из результатов инструментов.',false);
           }
           const size = JSON.stringify(result).length;
-          if (characters+size>64000) {
-            throw folderError('FOLDER_CONTEXT_LIMIT','Исчерпан объём материалов папки на этот ответ.',413);
+          if (characters+size>maxResultCharacters) {
+            exhaustedCharacters=true;
+            return {ok:false,error:availability()};
           }
           if (external && !await requestConsent(chatId,resource,recipient,result,operationSignal,notify).catch(error=>{
             operationSignal.throwIfAborted();

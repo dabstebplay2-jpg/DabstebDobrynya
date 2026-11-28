@@ -9,7 +9,7 @@ const labels = {
   workspace_create: 'Создаю проект', workspace_list: 'Просматриваю проект', workspace_read: 'Читаю файл',
   workspace_write: 'Сохраняю изменения', workspace_patch: 'Правлю файл', workspace_remove: 'Перемещаю файл в корзину',
   workspace_open: 'Открываю проект', workspace_export: 'Готовлю архив', consent: 'Ожидаю согласия на передачу данных',
-  recovery: 'Уточняю вызов инструмента', tool: 'Вызываю инструмент'
+  recovery: 'Уточняю вызов инструмента', finalize:'Подвожу итог по полученным данным', tool: 'Вызываю инструмент'
 };
 const statuses = new Set(['waiting','running','completed','error','cancelled','partial']);
 export const workLabel = kind => Object.hasOwn(labels,kind) ? labels[kind] : labels.tool;
