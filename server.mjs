@@ -645,6 +645,13 @@ async function chatStream(req, res) {
       failure.taskReason ? {type:'error',category:'task',reason:failure.taskReason,text:failure.message} :
       faultPacket(deadline?.aborted?deadline.reason:failure,{adapter:kind==='ollama'?'ollama':adapterFor(provider),secrets})) : null;
     const status=task?.state||(controller.signal.aborted||lease?.signal?.aborted?'cancelled':failure||outcome==='tool'?'failed':outcome==='length'?'paused':'completed');
+    const severity=status==='completed'?'ok':status==='cancelled'?'cancelled':status==='paused'?'partial':'error';
+    const turnCode=status==='completed'?'AGENT_COMPLETED':status==='cancelled'?'AGENT_CANCELLED':
+      status==='paused'?'AGENT_'+String(task?.reason||outcome||'paused').toUpperCase():outcome==='tool'?'TOOL_CALL_UNRESOLVED':'AGENT_FAILED';
+    diagnostics.report({component:'agent',operation:'request',requestId:statsIdentity.requestId,chatId,code:turnCode,severity,
+      reason:failure?diagnosticFailure(failure).code:undefined});
+    if(status==='completed')diagnostics.report({component:'agent',operation:'finalize',requestId:statsIdentity.requestId,chatId,
+      code:'AGENT_COMPLETED',severity:'ok'});
     sendStats(status,task?.reason||fault?.category||(controller.signal.aborted?'interrupted':outcome||undefined));
     if (failure && !controller.signal.aborted) {
       if(lease?.signal?.aborted)journal?.record('resource-guard','resource_guard','cancelled',{items:[lease.signal.reason.message],code:'RESOURCE_GUARD'});
@@ -724,7 +731,6 @@ async function chatStream(req, res) {
   const searchSettings = { ...config.search };
   const knownSearch=searchHealth(searchSettings);
   let searchUnavailable=knownSearch.status==='failed'?knownSearch.error:null;
-  if(searchUnavailable&&selectedMode!=='off')emit(res,{type:'search_error',category:'search',text:searchUnavailable.message});
   const privateTurn = !!activeProject || !!folder || input.messages.some(message=>message.attachments?.length) || !!folderAnswers.size;
   const researchMetrics=createResearchMetrics();
   const planningStarted=performance.now();
@@ -739,6 +745,7 @@ async function chatStream(req, res) {
     !/(?:найди|поищи|веб-поиск|в интернете|источник|search|look up)/iu.test(latestRequest);
   const available = extensions.enabled('web_search') && searchSettings.enabled && selectedMode !== 'off' && budget > 0 && !localWorkspaceTask &&
     !(selectedMode==='auto'&&intent.greeting) && !casualTurn;
+  if(searchUnavailable&&available)emit(res,{type:'search_error',category:'search',text:searchUnavailable.message});
   const blockedReason = !extensions.enabled('web_search')?'Веб-поиск отключён в инструментах':!searchSettings.enabled ? 'Поиск отключён в настройках' :
     selectedMode === 'off' ? 'Поиск выключен в чате' : budget===0 ? 'Лимит поиска равен 0' : '';
   const allSources = [], seenQueries = new Set(), seenImageQueries = new Set(), byUrl = new Map();
@@ -1036,12 +1043,13 @@ async function chatStream(req, res) {
             severity:outcome.status==='partial'?'partial':'ok',code:outcome.status==='partial'?'SEARCH_PARTIAL':'SEARCH_RESPONDED',
             message:outcome.status==='partial'?'Часть поисковых движков недоступна.':'Поисковый сервис ответил.',providers:outcome.providers});
           return {query,...outcome};
-        } catch (error) {
+        } catch {
           if (requestSignal.aborted) return {query,items:[]};
-          const message = redact(error.message).slice(0,300);
-          generation.note('SEARCH_FAILED');
-          emit(res, {type:'search_error',category:'search',text:query + ': ' + message});
-          return {query,status:'failed',error:{code:'SEARCH_CONFIG_OR_REQUEST',message,retryable:false},items:[]};
+          searchUnavailable={code:'SEARCH_CONFIG_OR_REQUEST',message:'Поисковый запрос не удалось запустить. Проверьте настройки поиска.',retryable:false};
+          generation.note(searchUnavailable.code);
+          reportTurn({component:'search',operation:'query',severity:'error',...searchUnavailable});
+          emit(res, {type:'search_error',category:'search',text:searchUnavailable.message});
+          return {query,status:'failed',error:searchUnavailable,items:[]};
         }
         }));
         requestSignal.throwIfAborted();
@@ -2203,15 +2211,17 @@ const preview = await startPreview({host:HOST,appPort:PORT,projectFor:workspaceP
 const diagnoseRoute=req=>{
   const path=String(req.url).split('?')[0];
   if(path==='/api/chat')return ['agent','request'];
-  if(path==='/api/local-models')return ['engine','manager'];
+  if(path==='/api/diagnostics')return ['backend','diagnostics'];
+  if(path==='/api/local-models')return ['engine',req.method==='GET'?'status':'manager'];
   if(path.startsWith('/api/local-folder'))return ['folders','access'];
-  if(path.startsWith('/api/workspace'))return ['workspace','request'];
+  if(path.startsWith('/api/workspace'))return ['workspace',path==='/api/workspace/file'?'file':path==='/api/workspace/export'?'export':req.method==='GET'?'list':'write'];
   if(path==='/api/context-window')return ['context','preview'];
-  if(/^\/api\/(?:chats|tasks|preferences)/u.test(path))return ['storage','request'];
-  if(/^\/api\/(?:models|providers|model-)/u.test(path))return ['provider','connection'];
+  if(/^\/api\/(?:chats|tasks|preferences)/u.test(path))return ['storage',path.split('/')[2]+(req.method==='GET'?'_read':'_write')];
+  if(/^\/api\/(?:models|providers|model-)/u.test(path))return ['provider',path.endsWith('/check')?'connection_check':
+    path.endsWith('/catalog')?'connection_catalog':req.method==='GET'?'connection_list':'connection_write'];
   if(path==='/api/search-test')return ['search','query'];
   if(path.startsWith('/api/extensions'))return ['tools','extension'];
-  return ['backend','request'];
+  return ['backend',path==='/api/config'?'config':'request'];
 };
 http.createServer((req, res) => {
   const [component,operation]=diagnoseRoute(req);
@@ -2220,7 +2230,8 @@ http.createServer((req, res) => {
   });
   return route(req, res).catch(e => {
   const failure=diagnosticFailure(e);
-  diagnostics.report({component,operation,...failure,severity:failure.httpStatus===403?'warning':'error'});
+  const severity=failure.httpStatus===403?'warning':failure.code==='CONNECTION_UNAVAILABLE'||failure.httpStatus===503?'unavailable':'error';
+  diagnostics.report({component,operation,...failure,severity});
   const secrets=config.providers.map(p=>p.apiKey).filter(Boolean);
   if (res.headersSent) { emit(res,faultPacket(e,{secrets})); if (!res.destroyed) res.end(); }
   else if (req.method==='POST' && req.url==='/api/chat') {

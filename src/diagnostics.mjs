@@ -17,6 +17,18 @@ const advice={backend:'Проверьте, доступен ли локальн�
   workspace:'Проверьте проект и журнал операции.',folders:'Проверьте подключение и доступ к папке.',filesystem:'Проверьте путь, доступ и свободное место.',
   permission:'Проверьте разрешения в интерфейсе перед новой попыткой.',storage:'Проверьте доступ на запись и свободное место.',
   tools:'Откройте подробности этапа, чтобы выбрать следующее действие.'};
+const descriptions={REQUEST_COMPLETED:'Операция завершена.',SERVER_READY:'Приложение отвечает.',FRONTEND_READY:'Интерфейс загружен.',
+  FRONTEND_RUNTIME:'В интерфейсе возникла ошибка.',FRONTEND_REQUEST_INTERRUPTED:'Поток ответа был прерван.',
+  FRONTEND_STREAM_READY:'Получение ответа восстановлено.',PROVIDER_RESPONSE:'Модель ответила.',
+  CONNECTION_UNAVAILABLE:'Связь с компонентом прервалась.',ACCESS_DENIED:'Компонент отклонил доступ.',
+  OPERATION_TIMEOUT:'Компонент не ответил вовремя.',NOT_FOUND:'Запрошенный объект недоступен.',
+  INVALID_REQUEST:'Компонент не принял параметры операции.',SERVICE_UNAVAILABLE:'Компонент временно недоступен.',
+  PROVIDER_RATE_LIMIT:'Провайдер ограничил частоту запросов.',AGENT_FAILED:'Агент завершил задачу с ошибкой.',
+  AGENT_COMPLETED:'Агент завершил задачу.',AGENT_CANCELLED:'Выполнение задачи отменено.',
+  AGENT_LENGTH:'Генерация приостановлена по лимиту вывода.',AGENT_CONTEXT:'Задача приостановлена по лимиту контекста.',
+  TOOL_CALL_UNRESOLVED:'Агент не смог завершить вызов инструмента.',
+  FILESYSTEM_DENIED:'Файловая система отклонила операцию.',FILESYSTEM_FULL:'Недостаточно места для файловой операции.',
+  FILESYSTEM_BUSY:'Файл занят другой операцией.'};
 
 function clean(raw) {
   if(!raw||!Object.hasOwn(components,raw.component)||!severities.has(raw.severity))return null;
@@ -31,7 +43,7 @@ function clean(raw) {
   const httpStatus=Number.isInteger(status)&&status>=100&&status<=599?status:undefined;
   return {id:safeId(raw.id)||randomUUID(),time:Number.isSafeInteger(raw.time)&&raw.time>0?raw.time:Date.now(),
     component:raw.component,operation,code,severity:raw.severity,
-    requestId:safeId(raw.requestId),chatId:safeId(raw.chatId),message:short(raw.message)||components[raw.component]+' · '+code,
+    requestId:safeId(raw.requestId),chatId:safeId(raw.chatId),message:short(raw.message)||descriptions[code]||components[raw.component]+' · '+code,
     reason:httpStatus?'HTTP '+httpStatus:safeId(raw.reason)||code,recommendation:advice[raw.component]||'',
     retryable:raw.retryable===true,retryAt,recovery:raw.severity==='ok'?'restored':raw.severity==='recovering'?'checking':'pending',
     details:{httpStatus,providers}};
@@ -74,9 +86,11 @@ export function createDiagnostics(saved=[],{write}={}) {
 
 export function diagnosticFailure(error) {
   const status=error?.upstreamStatus||error?.status;
-  const code=typeof error?.code==='string'&&codePattern.test(error.code)?error.code:
+  const filesystem={EACCES:'FILESYSTEM_DENIED',EPERM:'FILESYSTEM_DENIED',ENOSPC:'FILESYSTEM_FULL',EBUSY:'FILESYSTEM_BUSY'};
+  const code=Object.hasOwn(filesystem,error?.code)?filesystem[error.code]:typeof error?.code==='string'&&codePattern.test(error.code)?error.code:
     error?.taskReason==='context'?'CONTEXT_LIMIT':error?.name==='TimeoutError'?'OPERATION_TIMEOUT':
-    error?.type==='network'?'CONNECTION_UNAVAILABLE':status===429?'PROVIDER_RATE_LIMIT':status===403||status===401?'ACCESS_DENIED':'OPERATION_FAILED';
+    error?.type==='network'?'CONNECTION_UNAVAILABLE':status===429?'PROVIDER_RATE_LIMIT':status===403||status===401?'ACCESS_DENIED':
+    status===503?'SERVICE_UNAVAILABLE':status===404?'NOT_FOUND':status===400?'INVALID_REQUEST':'OPERATION_FAILED';
   const reason=error?.name==='TimeoutError'?'TimeoutError':safeId(error?.code);
-  return {code,reason,httpStatus:status,retryable:status===429||status>=500||error?.type==='network'||error?.name==='TimeoutError'};
+  return {code,reason,httpStatus:status,retryable:status===429||status>=500||error?.type==='network'||error?.name==='TimeoutError'||error?.code==='EBUSY'};
 }

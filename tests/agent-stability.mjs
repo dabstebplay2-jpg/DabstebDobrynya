@@ -107,6 +107,7 @@ test('diagnostic history restores component recovery and strips raw upstream det
   assert.equal(restored.history[1].details.providers[0].name,'Google CSE');
   assert.doesNotMatch(JSON.stringify(restored),new RegExp(secret));
   assert.equal(diagnosticFailure({type:'network'}).code,'CONNECTION_UNAVAILABLE');
+  assert.deepEqual(diagnosticFailure({code:'ENOSPC'}),{code:'FILESYSTEM_FULL',reason:'ENOSPC',httpStatus:undefined,retryable:false});
 });
 
 test('during research, earlier evidence shrinks while native call IDs and private tool results survive',()=>{
@@ -215,4 +216,23 @@ test('chat sends the search failure to the model, preserves a final answer and e
   const search=snapshot.components.find(c=>c.id==='search');
   assert.equal(search.status,'unavailable');assert.ok(search.event.requestId);
   assert.ok(search.event.details.providers.some(e=>e.code==='RATE_LIMIT'));
+  const agent=snapshot.components.find(c=>c.id==='agent');
+  assert.equal(agent.status,'ok');assert.equal(agent.event.code,'AGENT_COMPLETED');
+  assert.ok(snapshot.history.some(e=>e.code==='FINALIZATION_RETRY'));
+
+  const greeting=await fetch(origin+'/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({kind:'ollama',model:'fixture',
+    searchMode:'auto',messages:[{role:'user',content:'Привет!'}]})});
+  const greetingPackets=(await greeting.text()).trim().split('\n').map(JSON.parse);
+  assert.ok(greetingPackets.some(p=>p.type==='done'));
+  assert.equal(searches,1);
+  assert.equal(models.at(-1).tools,undefined);
+  assert.doesNotMatch(JSON.stringify(models.at(-1).messages),/SEARCH_PROVIDER_UNAVAILABLE/);
+  assert.ok(!greetingPackets.some(p=>p.type==='search_error'));
+
+  const workspaceError=await fetch(origin+'/api/workspace',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+  assert.equal(workspaceError.status,400);
+  assert.ok((await fetch(origin+'/api/workspace?chatId=diagnostic-fixture')).ok);
+  const afterPolling=await (await fetch(origin+'/api/diagnostics',{headers:{'X-Dabi-Diagnostics':'1'}})).json();
+  const workspace=afterPolling.components.find(c=>c.id==='workspace');
+  assert.equal(workspace.status,'error');assert.equal(workspace.event.code,'INVALID_REQUEST');
 });
