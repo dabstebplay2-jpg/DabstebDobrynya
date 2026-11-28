@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import {execFile,spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {EventEmitter,once} from 'node:events';
-import {access,cp,mkdir,mkdtemp,readFile,rename,rm,writeFile} from 'node:fs/promises';
+import {statSync} from 'node:fs';
+import {access,cp,mkdir,mkdtemp,readdir,readFile,rename,rm,writeFile} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {join,resolve} from 'node:path';
 import {PassThrough} from 'node:stream';
 import {test} from 'node:test';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -117,6 +118,58 @@ test('profiles use a fixed argument array and protect active and external proces
   child.emit('close',42);
   assert.match((await runtime.status('prism',false)).error,/42/);
   await assert.rejects(runtime.retain('prism',model),/Предыдущий запуск/);
+});
+
+test('clean slot storage works from a Unicode Windows path and reports startup failures',async t=>{
+  const root=await dir(t), data=join(root,'Чистая установка','data');
+  await mkdir(data,{recursive:true});
+  const canonicalData=(await checkedPath(data,true)).path;
+  const slots=join(data,'llama-slots'), gguf=join(root,'test.gguf');
+  const exe=join(root,process.platform==='win32'?'llama-server.exe':'llama-server');
+  await writeFile(exe,'fake engine for launch and path validation');await writeFile(gguf,fixture);
+  const probe=createServer(), port=await listen(probe);await close(probe);
+  const engine={path:exe,hash:await sha256File(exe),port,flags:['--alias','--api-key','--slot-save-path']};
+  const model={id:'slot-fixture',files:[gguf]};
+  let launches=0, fail=false;
+  const runtime=createEngineRuntime({settings:()=>engine,app:()=>({port:3333}),slotDirectory:slots,
+    fetcher:async url=>fail?new Response(null,{status:503}):String(url).endsWith('/health')?
+      Response.json({status:'ok'}):Response.json({data:[{id:model.id}]}),
+    launch(file,args,options){
+      launches++;
+      const slotArg=args[args.indexOf('--slot-save-path')+1];
+      const childSlots=resolve(options.cwd,slotArg);
+      assert.equal(childSlots,join(canonicalData,'llama-slots'));
+      assert.ok(statSync(childSlots).isDirectory());
+      if(process.platform==='win32')assert.equal(slotArg,'llama-slots');
+      const child=Object.assign(new EventEmitter(),{stdout:new PassThrough(),stderr:new PassThrough(),pid:7746,
+        kill(){setImmediate(()=>child.emit('close',0));}});
+      if(fail)setImmediate(()=>{
+        const key=args[args.indexOf('--api-key')+1];
+        child.stderr.write('error while handling argument "--slot-');
+        child.stderr.write('save-path": not a directory: llama-slots '+key+'\n'+('usage\n'.repeat(8000)));
+        child.emit('close',1);
+      });
+      return child;
+    }});
+  t.after(()=>runtime.shutdown());
+  await assert.rejects(access(slots),{code:'ENOENT'});
+  await writeFile(slots,'keep this file');
+  await assert.rejects(runtime.start('prism',model),/папку KV-кэша.*уже существует файл/iu);
+  assert.equal(await readFile(slots,'utf8'),'keep this file');
+  assert.equal(launches,0);
+  await rename(slots,join(data,'occupied'));
+  const entry=await runtime.start('prism',model);
+  assert.equal(entry.slotActions,true);
+  assert.equal((await checkedPath(slots,true)).path,join(canonicalData,'llama-slots'));
+  assert.deepEqual(await readdir(slots),[]);
+  await runtime.stop('prism');
+  fail=true;
+  await assert.rejects(runtime.start('prism',model),error=>{
+    assert.match(error.message,/error while handling argument "--slot-save-path": not a directory: llama-slots \[скрыто\]/);
+    assert.doesNotMatch(error.message,/[a-f0-9]{64}/u);
+    return true;
+  });
+  assert.match((await runtime.status('prism',false)).error,/not a directory: llama-slots/);
 });
 
 test('manager API requires the local UI and preserves the source across copy, move, restart and deletion', {timeout:14000},async t=>{

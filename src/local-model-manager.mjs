@@ -9,7 +9,7 @@ import {fileURLToPath} from 'node:url';
 import {totalmem} from 'node:os';
 import {promisify} from 'node:util';
 import {adapterFor,endpoint,headersFor} from './providers.mjs';
-import {cleanLaunchProfile,createEngineRuntime,detectEnginePaths,engineNetwork,llamaArguments,
+import {cleanLaunchProfile,createEngineRuntime,detectEnginePaths,engineNetwork,llamaLaunchCommand,
   localEngines,ollamaApi,probeEngine,validateEnginePath} from './local-engines.mjs';
 import {downloadJobs,engineDownload,ensureDirectory,hfDownload,hfSelection,huggingFaceFiles,releaseAssets,reserveSpace} from './local-downloads.mjs';
 import {resourceSampler} from './local-resources.mjs';
@@ -75,7 +75,7 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
   const guard=createResourceGuard({settings,sample:sampleOwned,report:onGuardEvent,reclaim});
   const forecastKey=(model,engine)=>JSON.stringify([model.id,engine?.hash,model.profile]);
   const runtime=createEngineRuntime({settings:key=>data.engines[key],app,fetcher,prepareLaunch,
-    slotDirectory:()=>ensureDirectory(directory,'llama-slots'),
+    slotDirectory:join(directory,'llama-slots'),
     onReady(key,model,entry,prepared){
       if(!model||!prepared)return;
       const pid=entry.child.pid;
@@ -681,9 +681,8 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
       const next={...model,engine:selected,profile,network,auto:action==='launch-context'?model.auto:body.auto!==false};
       if(action==='command') {
         const {model:effective,forecast}=launchForecast(next,selected,await sampleOwned());
-        const args=llamaArguments(effective,engine||{flags:[]},runtime.network(selected,next));
-        if(engine?.flags.includes('--slot-save-path'))args.push('--slot-save-path',join(directory,'llama-slots'));
-        return {file:engine?.path,args,forecast};
+        if(!engine?.path)throw localError('Сначала проверьте исполняемый файл движка в настройках.');
+        return {...llamaLaunchCommand(engine.path,effective,engine,runtime.network(selected,next),join(directory,'llama-slots')),forecast};
       }
       if(mutating.has(model.id))throw localError('Дождитесь изменения файлов модели.',409);
       if(selected!==model.engine&&runtime.active(model.engine)?.child&&runtime.active(model.engine).modelId===model.id) {

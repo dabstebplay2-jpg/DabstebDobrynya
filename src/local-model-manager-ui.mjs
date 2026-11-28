@@ -344,8 +344,8 @@ export function localManagerUI({dialog,onCatalog,onChoose,isBusy}) {
     if(action==='ollama-info'){ollamaInfo=await call(action,{model:model.id});renderModelDetail();return;}
     if(action==='profile'||action==='command') {
       const result=await call(action,readProfile(model));
-      if(action==='command'){$('lmm-command').innerHTML=(result.forecast?facts([['Прогноз RAM',size(result.forecast.ram)],
-        ['Прогноз VRAM',size(result.forecast.vram)],['Источник',result.forecast.source,true]]):'')+
+      if(action==='command'){$('lmm-command').innerHTML=facts([['Рабочая папка',result.cwd,true],...(result.forecast?[
+        ['Прогноз RAM',size(result.forecast.ram)],['Прогноз VRAM',size(result.forecast.vram)],['Источник',result.forecast.source,true]]:[])])+
         '<pre>'+esc([result.file,...result.args].map(x=>JSON.stringify(x)).join(' '))+'</pre>';return;}
       await refresh();status('Профиль сохранён.');return;
     }
