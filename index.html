@@ -90,6 +90,18 @@
                 <div class="popover thinking-popover hidden" id="thinkingPopup" aria-label="Настройки мышления"><div id="thinkingOptions"></div></div>
               </div>
               <button class="web-switch" id="webSwitch" type="button" aria-pressed="true" aria-label="Веб-поиск"><span data-icon="globe"></span><span data-web-label>Вкл</span></button>
+              <div class="popover-anchor context-meter" id="contextMeter" hidden>
+                <button class="context-meter-button" id="contextMeterButton" type="button" aria-label="Контекстное окно" aria-controls="contextMeterPanel" aria-expanded="false" aria-describedby="contextMeterTip">
+                  <span class="context-meter-ring" aria-hidden="true"></span><span id="contextMeterPercent" aria-hidden="true">—</span>
+                </button>
+                <span class="context-meter-tip" id="contextMeterTip" role="tooltip">Контекстное окно</span>
+                <section class="popover context-meter-panel hidden" id="contextMeterPanel" aria-labelledby="contextMeterTitle">
+                  <header><h2 id="contextMeterTitle">Контекстное окно</h2><button class="context-meter-close" id="contextMeterClose" aria-label="Закрыть сведения о контексте" type="button">×</button></header>
+                  <div id="contextMeterDetails"></div>
+                  <button class="pop-bottom-action" id="contextMeterSettings" type="button">Настройки контекста <span data-icon="arrow-up-right"></span></button>
+                  <button class="pop-bottom-action" id="contextMeterReset" type="button" hidden>Сбросить контекст диалога</button>
+                </section>
+              </div>
               <button class="send-button" id="sendButton" title="Отправить сообщение" aria-label="Отправить сообщение"><span data-icon="arrow-up"></span></button>
             </div>
           </div>
@@ -165,6 +177,7 @@
           </div>
           <div id="lmm-scan-results"></div>
         </details>
+        <div id="lmm-weight-suggestions"></div>
         <div class="lmm-model-layout">
           <div id="lmm-model-list" class="lmm-model-list" aria-label="Каталог моделей"></div>
           <div id="lmm-model-detail" class="lmm-detail"></div>
@@ -178,6 +191,7 @@
       <section id="lmm-resources" role="tabpanel" aria-labelledby="lmm-tab-resources" hidden>
         <div class="lmm-section-head"><h3>Ресурсы компьютера</h3><button class="button secondary" type="button" data-lmm-act="resource-refresh">Обновить</button></div>
         <div id="lmm-resources-detail"></div>
+        <div id="lmm-guard-settings"></div>
         <article class="lmm-card">
           <h4>Хранилище GGUF</h4>
           <div id="lmm-storage-list"></div>

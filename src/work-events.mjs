@@ -1,4 +1,5 @@
 const labels = {
+  resource_guard: 'Resource Guard остановил генерацию',
   extension: 'Внешний HTTP-инструмент',
   request: 'Понимаю запрос', plan: 'Определяю, нужен ли поиск', answer: 'Формирую ответ',
   web_search: 'Ищу информацию в интернете', read_sources: 'Открываю найденные страницы',

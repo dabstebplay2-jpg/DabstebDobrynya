@@ -6,12 +6,14 @@ import {basename,dirname,join} from 'node:path';
 import {Transform} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
 import {fileURLToPath} from 'node:url';
+import {totalmem} from 'node:os';
 import {promisify} from 'node:util';
 import {adapterFor,endpoint,headersFor} from './providers.mjs';
 import {cleanLaunchProfile,createEngineRuntime,detectEnginePaths,engineNetwork,llamaArguments,
   localEngines,ollamaApi,probeEngine,validateEnginePath} from './local-engines.mjs';
 import {downloadJobs,engineDownload,ensureDirectory,hfDownload,hfSelection,huggingFaceFiles,releaseAssets,reserveSpace} from './local-downloads.mjs';
 import {resourceSampler} from './local-resources.mjs';
+import {adaptiveProfile,createResourceGuard,forecastModel,guardSettings} from './resource-guard.mjs';
 import {checkedPath,ggufMetadata,insidePath,localError,ollamaFiles,ollamaModelsRoot,samePath,
   scanGguf,sha256File,siblingsFor} from './local-weights.mjs';
 
@@ -43,7 +45,7 @@ function ollamaBaseFrom(raw) {
   return '';
 }
 
-export async function localModelManager({directory,write,app,fetcher=fetch}) {
+export async function localModelManager({directory,write,app,fetcher=fetch,onGuardEvent}) {
   const file=join(directory,'local-models.json');
   let data=initials(), writes=Promise.resolve(), storageChanges=Promise.resolve();
   try {
@@ -55,11 +57,131 @@ export async function localModelManager({directory,write,app,fetcher=fetch}) {
         !['llama','prism'].includes(model.engine)||!object(model.meta))) throw Error('Каталог локальных моделей повреждён.');
     data={...data,...saved};
   } catch(error) { if(error.code!=='ENOENT')throw error; }
-  const runtime=createEngineRuntime({settings:key=>data.engines[key],app,fetcher});
   const jobs=downloadJobs(), resources=resourceSampler(), users=new Map(), mutating=new Set(), ollamaChanges=new Map();
+  const activeRequests=new Map(), lastMeasurements=new Map(), clearedSlots=new WeakSet(), ollamaReservations=new Map(), launchReservations=new Map();
+  let admission=Promise.resolve(), vramTotal;
+  const admit=operation=>{
+    const next=admission.catch(()=>{}).then(operation);admission=next;return next;
+  };
+  const settings=()=>guardSettings(data.guard,totalmem(),vramTotal);
+  const owned=()=>Object.keys(localEngines).flatMap(key=>{
+    const entry=runtime.active(key);return entry?.child?[[key,entry]]:[];
+  });
+  const rememberHardware=sample=>{
+    const total=Math.max(0,...sample.gpus.map(gpu=>gpu.total||0));if(total>0)vramTotal=total;
+    return sample;
+  };
+  const sampleOwned=(fresh=false)=>resources([],owned().map(([,entry])=>entry.child.pid),fresh).then(rememberHardware);
+  const guard=createResourceGuard({settings,sample:sampleOwned,report:onGuardEvent,reclaim});
+  const forecastKey=(model,engine)=>JSON.stringify([model.id,engine?.hash,model.profile]);
+  const runtime=createEngineRuntime({settings:key=>data.engines[key],app,fetcher,prepareLaunch,
+    slotDirectory:()=>ensureDirectory(directory,'llama-slots'),
+    onReady(key,model,entry,prepared){
+      if(!model||!prepared)return;
+      const pid=entry.child.pid;
+      void sampleOwned(true).then(sample=>{
+        const row=sample.processes.find(proc=>proc.pid===pid);
+        if(!row?.ram)return;
+        const values={ram:Math.ceil(row.ram*1.2),vram:row.vram?Math.ceil(row.vram*1.12):null,
+          commit:Math.ceil((row.privateBytes||row.ram)*1.2)};
+        lastMeasurements.set(forecastKey(model,data.engines[key]),values);
+        while(lastMeasurements.size>48)lastMeasurements.delete(lastMeasurements.keys().next().value);
+      }).catch(()=>{});
+    }});
+  const guardTimer=setInterval(()=>{
+    if(owned().length||activeRequests.size||guard.view().level!=='normal')void guard.tick().catch(()=>{});
+  },4500).unref();
   const releases=new Map(), infoCache=new Map();
-  let snapshotCache, snapshotPending, discovering;
+  let snapshotCache, snapshotPending, discovering, detected, weightSuggestions;
   const invalidate=()=>{snapshotCache=null;};
+  function launchForecast(model,key,sample) {
+    const engine=data.engines[key];
+    const effective=adaptiveProfile(model,engine,sample,settings());
+    return {model:effective,forecast:forecastModel(effective,engine,sample,effective&&lastMeasurements.get(forecastKey(effective,engine)))};
+  }
+  function reservedForecast(forecast,ownKey) {
+    const reservations=[...ollamaReservations.values(),...[...launchReservations].filter(([key])=>key!==ownKey).map(([,item])=>item)];
+    if(!reservations.length)return forecast;
+    const result={...forecast};
+    for(const item of reservations)for(const metric of ['ram','commit','vram']) {
+      if(item[metric])result[metric]=(result[metric]||0)+item[metric];
+    }
+    return result;
+  }
+  async function prepareLaunch(key,model,current) {
+    if(!settings().enabled)return null;
+    return admit(async()=>{
+      const before=await sampleOwned(true), prepared=launchForecast(model,key,before);
+      const proc=before.processes.find(row=>row.pid===current?.child?.pid);
+      guard.preflight(before,reservedForecast(prepared.forecast),{released:proc});
+      if(prepared.forecast)launchReservations.set(key,prepared.forecast);
+      return {...prepared,verify:async()=>guard.preflight(await sampleOwned(true),reservedForecast(prepared.forecast,key)),
+        release:()=>launchReservations.delete(key)};
+    });
+  }
+  async function reclaim({config,level,record}) {
+    const pressure=['pressure','both'].includes(config.policy)&&level!=='normal';
+    const idle=['idle','both'].includes(config.policy)&&config.idle>0;
+    const entries=owned().filter(([,entry])=>entry.state==='ready');
+    const unused=entries.filter(([key])=>!runtime.busy(key)).sort((a,b)=>a[1].lastUsed-b[1].lastUsed);
+    for(const [key,entry] of unused) {
+      const elapsed=Date.now()-entry.lastUsed;
+      if(!pressure&&!(idle&&elapsed>=config.idle*1000))continue;
+      if(key==='ollama'&&[...ollamaChanges.keys()].some(value=>value.startsWith(entry.base+'\n')))continue;
+      try {
+        // Give slot erasure a chance to release optional context before evicting weights under warning pressure.
+        if(pressure&&level==='warning'&&key!=='ollama'&&!clearedSlots.has(entry)) {
+          clearedSlots.add(entry);
+          const result=await runtime.eraseSlots(key).catch(()=>null);
+          if(result?.tokens){record('Очищены слоты '+localEngines[key].name+' · '+result.tokens+' токенов.');return;}
+        }
+        await runtime.stop(key);
+        invalidate();
+        record('Управляемый '+localEngines[key].name+' остановлен '+(pressure?'из-за дефицита памяти.':'после простоя.'));
+        return;
+      } catch(error){if(error.status!==409)throw error;}
+    }
+    if(!pressure||level!=='critical'||!config.cancelActive)return;
+    for(const [key,requests] of activeRequests) {
+      if(!runtime.active(key)?.child)continue;
+      const pending=[...requests].filter(controller=>!controller.signal.aborted);
+      if(!pending.length)continue;
+      const message='Resource Guard остановил генерацию из-за критического дефицита памяти. Полученный текст сохранён.';
+      record(message,'warning');
+      for(const controller of pending)controller.abort(Object.assign(new Error(message),{code:'RESOURCE_GUARD'}));
+      return;
+    }
+  }
+  function guardedLease(key,release,eligible=true) {
+    if(!eligible)return {release};
+    const controller=new AbortController();
+    if(!activeRequests.has(key))activeRequests.set(key,new Set());
+    activeRequests.get(key).add(controller);
+    const entry=runtime.active(key);if(entry)clearedSlots.delete(entry);
+    return {signal:controller.signal,release:()=>{
+      const requests=activeRequests.get(key);
+      requests?.delete(controller);if(!requests?.size)activeRequests.delete(key);
+      release();invalidate();
+    }};
+  }
+  async function admitOllama(base,model,context) {
+    if(!base||!settings().enabled)return ()=>{};
+    return admit(async()=>{
+      const key=ollamaIdentity(base,model);
+      const pending=ollamaReservations.get(key);
+      if(pending)throw localError('Модель уже загружается. Дождитесь окончания операции.',409);
+      const [loaded,catalog]=await Promise.all(['/api/ps','/api/tags'].map(path=>
+        ollamaApi(base,path,{fetcher,signal:AbortSignal.timeout(1800)}).then(response=>response.json()).catch(()=>null)));
+      const row=loaded?.models?.find(item=>[item.name,item.model].includes(model));
+      if(row&&(!context||!row.context_length||context<=row.context_length))return ()=>{};
+      const item=catalog?.models?.find(record=>[record.name,record.model].includes(model));
+      const sample=await sampleOwned(true);
+      const forecast=forecastModel({engine:'ollama',meta:{},profile:{context},bytes:item?.size},null,sample);
+      guard.preflight(sample,reservedForecast(forecast));
+      if(forecast)ollamaReservations.set(key,forecast);
+      return ()=>{ollamaReservations.delete(key);};
+    });
+  }
   const serialize=work=>{
     const result=storageChanges.catch(()=>{}).then(work);storageChanges=result;return result;
   };
@@ -84,6 +206,8 @@ export async function localModelManager({directory,write,app,fetcher=fetch}) {
     return data.engines.ollama?.port?runtime.endpoint('ollama'):original;
   }
   const localOllama=()=>ollamaBaseFrom(ollamaBase());
+  const knownOllama=()=>!!localOllama()&&(!!runtime.active('ollama')?.child||
+    !!data.engines.ollama?.hash&&localOllama()===ollamaBaseFrom(runtime.endpoint('ollama')));
   const ollamaStorage=()=>checkedPath(ollamaModelsRoot(),true).then(info=>info.path,()=>ollamaModelsRoot());
   const ollamaIdentity=(base,model)=>base+'\n'+model;
   function claimOllama(base,model,state) {
@@ -120,6 +244,7 @@ export async function localModelManager({directory,write,app,fetcher=fetch}) {
       imageInput:model.observed?.imageInput??(model.projector?null:false)};
     return {id,name:localEngines[model.engine].name,modelName:model.name,adapter:'llamacpp',baseUrl:online?entry.base:runtime.endpoint(model.engine,model),
       apiKey:online?entry.apiKey:null,managerModel:id,online:!!online,timeoutSeconds:300,
+      configuredContext:Math.floor((model.profile?.context||4096)/(model.profile?.parallel||1)),launchContext:model.profile?.context||4096,
       catalog:[{id,name:model.name,runtimeContext:online?model.observed?.runtimeContext:null,
         ...(model.meta.context?{contextWindow:model.meta.context}:{}),capabilities,reasoning:model.observed?.control||{}}]};
   }
@@ -153,9 +278,13 @@ export async function localModelManager({directory,write,app,fetcher=fetch}) {
         if (model.auto===false&&(!current?.child||current.state!=='ready'||current.modelId!==model.id)) {
           throw localError('Запустите модель вручную в менеджере локальных моделей.',409);
         }
+        if(current?.child&&current.modelId===model.id&&settings().enabled) {
+          const state=guard.view();
+          if(state.level==='critical')guard.preflight(await sampleOwned(),null);
+        }
         const lease=await runtime.retain(model.engine,model);
         invalidate();
-        return {provider:providerFor(model.id),release:()=>{lease.release();release();invalidate();}};
+        return {provider:providerFor(model.id),...guardedLease(model.engine,()=>{lease.release();release();})};
       } catch(error) { release();invalidate();throw error; }
     }
     if(input.kind!=='ollama')return null;
@@ -166,12 +295,17 @@ export async function localModelManager({directory,write,app,fetcher=fetch}) {
       const available=await runtime.probe('ollama',base);
       if(!available.ok) {
         const lease=await runtime.retain('ollama');
-        const releaseModel=runtime.retainOllama(localOllama(),input.model);
-        invalidate();
-        return {release:()=>{releaseModel();lease.release();}};
+        try {
+          const releaseLoad=await admitOllama(localOllama(),input.model,input.context);
+          const releaseModel=runtime.retainOllama(localOllama(),input.model);
+          invalidate();
+          return guardedLease('ollama',()=>{releaseModel();releaseLoad();lease.release();});
+        } catch(error){lease.release();throw error;}
       }
     }
-    return {release:runtime.retainOllama(localOllama()||ollamaBase(),input.model)};
+    const releaseLoad=knownOllama()?await admitOllama(localOllama(),input.model,input.context):()=>{};
+    const releaseModel=runtime.retainOllama(localOllama()||ollamaBase(),input.model);
+    return guardedLease('ollama',()=>{releaseModel();releaseLoad();},!!runtime.active('ollama')?.child);
   }
   async function listOllama() {
     const base=localOllama();
@@ -209,11 +343,28 @@ export async function localModelManager({directory,write,app,fetcher=fetch}) {
       tools:capabilities.includes('tools'),reasoning:capabilities.includes('thinking')}:{}),
       ...(shown?.model_info?.['general.parameter_count']?{parameters:shown.model_info['general.parameter_count']}:{})}};
   }
+  async function findWeights() {
+    const roots=[...new Set([join(directory,'local-gguf'),...data.directories])].slice(0,12);
+    const files=Object.values(data.models).flatMap(model=>model.files);
+    const key=JSON.stringify([roots,files]);
+    if(weightSuggestions?.key===key&&Date.now()-weightSuggestions.at<25000)return weightSuggestions.value;
+    const paths=(await Promise.all(roots.map(path=>scanGguf(path,{limit:12,depth:2}).catch(()=>[])))).flat();
+    const options=[...new Set(paths)].filter(path=>!files.some(file=>samePath(file,path))&&
+      !/(?:mmproj|-(?!00001)\d{5}-of-\d{5})[^\\/]*\.gguf$/iu.test(basename(path))).slice(0,12);
+    const value=(await Promise.all(options.map(async path=>{
+      const meta=await ggufMetadata(path).catch(()=>null);
+      return meta?.architecture?{path,name:meta.name||basename(path),engine:chooseEngine(meta)}:null;
+    }))).filter(Boolean);
+    weightSuggestions={key,at:Date.now(),value};return value;
+  }
   async function snapshot() {
     if(snapshotCache&&Date.now()-snapshotCache.at<3200)return snapshotCache.value;
     if(snapshotPending)return snapshotPending;
     snapshotPending=(async()=>{
-      const [ollama,engines]=await Promise.all([listOllama(),Promise.all(Object.keys(localEngines).map(key=>runtime.status(key)))]);
+      if(!detected||Date.now()-detected.at>25000)detected={at:Date.now(),value:detectEnginePaths().catch(()=>({}))};
+      const [ollama,engines,found,suggestions]=await Promise.all([listOllama(),Promise.all(Object.keys(localEngines).map(key=>runtime.status(key))),
+        detected.value,findWeights()]);
+      for(const engine of engines)if(!engine.path&&found[engine.id]){engine.path=found[engine.id];engine.pending=true;}
       const models=await Promise.all(Object.values(data.models).map(async model=>{
         const stats=await engineFiles(model), current=runtime.active(model.engine);
         const status=stats.some(item=>!item)?'unavailable':current?.modelId===model.id?
@@ -227,7 +378,7 @@ export async function localModelManager({directory,write,app,fetcher=fetch}) {
           })),
           error:status==='error'?current?.error:status==='unavailable'?'Файл отсутствует или недоступен.':null};
       }));
-      const value={models,ollama,engines,selection:modelChoices(),directories:data.directories,primary:data.primary||join(directory,'local-gguf'),
+      const value={models,ollama,engines,suggestions,selection:modelChoices(),directories:data.directories,primary:data.primary||join(directory,'local-gguf'),
         keepAlive:data.keepAlive,autoOllama:data.autoOllama,windows:process.platform==='win32'};
       snapshotCache={at:Date.now(),value};return value;
     })().finally(()=>{snapshotPending=null;});
@@ -395,6 +546,7 @@ export async function localModelManager({directory,write,app,fetcher=fetch}) {
     const status=await snapshot();
     const sample=await resources([directory,...data.directories,...status.models.map(model=>model.files[0])],
       status.engines.filter(engine=>engine.owner==='app'&&engine.pid).map(engine=>engine.pid));
+    guard.observe(rememberHardware(sample));
     const locations=await Promise.all(data.directories.map(async path=>{
       const info=await statfs(path).catch(()=>null);
       return {path,free:info?info.bavail*info.bsize:null};
@@ -405,7 +557,7 @@ export async function localModelManager({directory,write,app,fetcher=fetch}) {
       const missing=await engineFiles(item);
       for(const info of missing.filter(Boolean))allocations.set(info.path,info.size);
     }
-    return {...sample,locations,bytes:[...allocations.values()].reduce((a,b)=>a+b,0),
+    return {...sample,guard:guard.view(),locations,bytes:[...allocations.values()].reduce((a,b)=>a+b,0),
       engines:status.engines.filter(engine=>engine.owner),models:[...status.models,...status.ollama].filter(model=>['ready','generating'].includes(model.status))};
   }
   async function discover() {
@@ -423,6 +575,16 @@ export async function localModelManager({directory,write,app,fetcher=fetch}) {
   }
   async function invoke(body) {
     const action=body?.action;
+    if(action==='guard-settings') {
+      await change(next=>{next.guard=guardSettings(body.settings,totalmem(),vramTotal);});
+      void guard.tick().catch(()=>{});
+      return {saved:true};
+    }
+    if(action==='engine-clear-cache') {
+      const key=engineKey(body.engine), result=await runtime.eraseSlots(key);
+      guard.record('Очищены слоты '+localEngines[key].name+' · '+result.tokens+' токенов.');
+      return result;
+    }
     if(action==='detect')return discover();
     if(action==='pick')return {path:await nativePicker(body.kind)};
     if(action==='engine-verify') {
@@ -506,7 +668,7 @@ export async function localModelManager({directory,write,app,fetcher=fetch}) {
       });
       return serialize(importCall);
     }
-    if(action==='profile'||action==='command') {
+    if(action==='profile'||action==='command'||action==='launch-context') {
       const model=modelFor(body.id);
       const selected=engineKey(body.engine||model.engine);
       if(selected==='ollama')throw localError('Для GGUF нужен профиль llama.cpp.');
@@ -514,13 +676,23 @@ export async function localModelManager({directory,write,app,fetcher=fetch}) {
         throw localError('Для этого формата весов выберите сборку Prism ML.');
       }
       const engine=data.engines[selected];
-      const profile=cleanLaunchProfile(body.values||{},engine,model.meta);
-      const network=body.network?engineNetwork(body.network):null;
-      const next={...model,engine:selected,profile,network,auto:body.auto!==false};
-      if(action==='command')return {file:engine?.path,args:llamaArguments(next,engine||{flags:[]},runtime.network(selected,next))};
+      const profile=cleanLaunchProfile(action==='launch-context'?{...model.profile,context:body.context}:body.values||{},engine,model.meta);
+      const network=action==='launch-context'?model.network:body.network?engineNetwork(body.network):null;
+      const next={...model,engine:selected,profile,network,auto:action==='launch-context'?model.auto:body.auto!==false};
+      if(action==='command') {
+        const {model:effective,forecast}=launchForecast(next,selected,await sampleOwned());
+        const args=llamaArguments(effective,engine||{flags:[]},runtime.network(selected,next));
+        if(engine?.flags.includes('--slot-save-path'))args.push('--slot-save-path',join(directory,'llama-slots'));
+        return {file:engine?.path,args,forecast};
+      }
       if(mutating.has(model.id))throw localError('Дождитесь изменения файлов модели.',409);
       if(selected!==model.engine&&runtime.active(model.engine)?.child&&runtime.active(model.engine).modelId===model.id) {
         throw localError('Выгрузите модель перед сменой движка.',409);
+      }
+      if(settings().enabled&&(profile.context||4096)>(model.profile?.context||4096)) {
+        const sample=await sampleOwned(true), entry=runtime.active(selected);
+        const released=sample.processes.find(row=>row.pid===entry?.child?.pid&&entry.modelId===model.id);
+        guard.preflight(sample,reservedForecast(launchForecast(next,selected,sample).forecast),{released});
       }
       await change(state=>{state.models[model.id]={...state.models[model.id],engine:selected,profile,network,auto:next.auto};});
       return {saved:true};
@@ -629,14 +801,16 @@ export async function localModelManager({directory,write,app,fetcher=fetch}) {
       }
       return jobs.add('ollama:'+base+':'+model,'Ollama · '+model,async({signal,progress})=>{
         const release=claimOllama(base,model,action==='ollama-unload'?'unloading':'loading');
+        let releaseLoad;
         progress(0,null,action==='ollama-unload'?'Выгрузка из памяти':'Загрузка в память');
         try {
+          if(action==='ollama-load')releaseLoad=await admitOllama(base,model);
           const reply=await (await ollamaApi(base,'/api/generate',{body:{model,stream:false,
             keep_alive:action==='ollama-unload'?0:data.keepAlive??300},signal,fetcher})).json();
           if(reply.error)throw localError(String(reply.error),502);
           if(action==='ollama-load'&&data.ollamaFailures[model])await change(next=>{delete next.ollamaFailures[model];});
         } catch(error) {await recordOllamaFailure(model,error.message);throw error;}
-        finally {release();}
+        finally {releaseLoad?.();release();}
         return {model};
       });
     }
@@ -647,5 +821,6 @@ export async function localModelManager({directory,write,app,fetcher=fetch}) {
     await runtime.configure('ollama',()=>change(next=>{delete next.engines.ollama.host;delete next.engines.ollama.port;}));
   }
   return {snapshot,resources:viewResources,jobs:jobs.list,invoke,modelChoices,providerFor,observe,useStandardOllamaAddress,
-    leaseChat,recordOllamaFailure,ollamaBase,keepAlive:()=>data.keepAlive,shutdown:runtime.shutdown};
+    guardStatus:()=>{const {level,reasons,history}=guard.view();return {level,reasons,lastEvent:history[0]};},
+    leaseChat,recordOllamaFailure,ollamaBase,knownOllama,keepAlive:()=>data.keepAlive,shutdown(){clearInterval(guardTimer);runtime.shutdown();}};
 }

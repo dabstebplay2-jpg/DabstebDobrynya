@@ -16,7 +16,7 @@ function zipEntry(buf, wanted) {
     if (name === wanted && size < 15_000_000 && offset + 30 < buf.length && buf.readUInt32LE(offset) === 0x04034b50) {
       const start = offset + 30 + buf.readUInt16LE(offset + 26) + buf.readUInt16LE(offset + 28);
       const payload = buf.subarray(start, start + size);
-      return method === 8 ? inflateRawSync(payload) : method === 0 ? payload : null;
+      return method === 8 ? inflateRawSync(payload,{maxOutputLength:15_000_000}) : method === 0 ? payload : null;
     }
     pos += 46 + nameLen + extra + comment;
   }

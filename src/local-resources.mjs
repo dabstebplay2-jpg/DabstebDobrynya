@@ -26,7 +26,9 @@ async function nvidiaInfo() {
         '--format=csv,noheader,nounits'],{windowsHide:true,shell:false,timeout:3000,maxBuffer:65536});
       return stdout.trim().split(/\r?\n/).filter(Boolean).slice(0,32).map(row=>{
         const [name,total,used,utilization,temperature,driver]=row.split(',').map(item=>item.trim());
-        return {name,total:bytes(total),used:bytes(used),utilization:number(utilization),temperature:number(temperature),driver};
+        const capacity=bytes(total), allocated=bytes(used);
+        return {name,total:capacity,used:allocated,free:capacity!=null&&allocated!=null?Math.max(0,capacity-allocated):null,
+          utilization:number(utilization),temperature:number(temperature),driver};
       });
     } catch {}
   }
@@ -41,50 +43,69 @@ async function nvidiaInfo() {
   } catch { return []; }
 }
 
-async function ownProcesses(pids) {
-  if(!windows||!pids.length)return [];
+async function windowsMemory(pids) {
+  if(!windows)return {processes:pids.filter(pid=>pid===process.pid).map(pid=>{
+    const {rss,heapUsed,external}=process.memoryUsage();return {pid,ram:rss,heapUsed,external};
+  })};
   const root=process.env.SystemRoot||'C:\\Windows';
-  const options={windowsHide:true,shell:false,timeout:3500,maxBuffer:65536};
-  const memory=exec(join(root,'System32','WindowsPowerShell','v1.0','powershell.exe'),
-    ['-NoProfile','-NonInteractive','-Command',
-      'Get-Process -Id ($env:DABI_LMM_PIDS.Split(",") -as [int[]]) -ErrorAction SilentlyContinue | Select-Object Id,WorkingSet64 | ConvertTo-Json -Compress'],
-    {...options,env:{...process.env,DABI_LMM_PIDS:pids.join(',')}})
-    .then(({stdout})=>[JSON.parse(stdout)].flat().filter(Boolean),()=>[]).catch(()=>[]);
-  const gpu=exec(join(root,'System32','nvidia-smi.exe'),['--query-compute-apps=pid,used_gpu_memory','--format=csv,noheader,nounits'],options)
-    .then(({stdout})=>stdout.trim().split(/\r?\n/u).map(row=>row.split(',').map(value=>value.trim())),()=>[]);
-  const [processes,compute]=await Promise.all([memory,gpu]);
-  return pids.map(pid=>{
-    const usage=compute.filter(([id])=>Number(id)===pid).map(([,value])=>bytes(value)).filter(value=>value!==null);
-    return {pid,ram:processes.find(proc=>proc.Id===pid)?.WorkingSet64??null,
-      vram:usage.length?usage.reduce((sum,value)=>sum+value,0):null};
-  });
+  const command=`
+    $ids = $env:DABI_LMM_PIDS.Split(',') -as [int[]]
+    $system = Get-CimInstance Win32_PerfRawData_PerfOS_Memory
+    $filter = ($ids | ForEach-Object { 'IDProcess=' + $_ + ' OR CreatingProcessID=' + $_ }) -join ' OR '
+    $private = Get-CimInstance Win32_PerfRawData_PerfProc_Process -Filter $filter -ErrorAction SilentlyContinue
+    $own = @(($ids + @($private | Where-Object { $_.IDProcess -ne $PID -and $_.Name -notmatch '^(nvidia-smi|powershell)(#|$)' } | ForEach-Object IDProcess)) | Select-Object -Unique)
+    $graphics = Get-CimInstance Win32_PerfRawData_GPUPerformanceCounters_GPUProcessMemory -ErrorAction SilentlyContinue
+    $processes = foreach ($p in (Get-Process -Id $own -ErrorAction SilentlyContinue)) {
+      $g = $graphics | Where-Object Name -Like ('pid_' + $p.Id + '_*')
+      $counter = $private | Where-Object IDProcess -eq $p.Id
+      @{pid=$p.Id; name=$p.ProcessName; ram=$p.WorkingSet64; privateBytes=$p.PrivateMemorySize64;
+        privateRam=$counter.WorkingSetPrivate; parentPid=$counter.CreatingProcessID;
+        vram=($g | Measure-Object -Property DedicatedUsage -Sum).Sum;
+        sharedGpu=($g | Measure-Object -Property SharedUsage -Sum).Sum}
+    }
+    @{commit=@{used=$system.CommittedBytes;limit=$system.CommitLimit};cache=$system.CacheBytes;
+      standby=([double]$system.StandbyCacheCoreBytes+[double]$system.StandbyCacheNormalPriorityBytes+[double]$system.StandbyCacheReserveBytes);
+      processes=@($processes)} | ConvertTo-Json -Depth 4 -Compress`;
+  try {
+    const {stdout}=await exec(join(root,'System32','WindowsPowerShell','v1.0','powershell.exe'),
+      ['-NoProfile','-NonInteractive','-Command',command],{windowsHide:true,shell:false,timeout:4500,maxBuffer:65536,
+        env:{...process.env,DABI_LMM_PIDS:pids.join(',')}});
+    return JSON.parse(stdout);
+  } catch {return {processes:[{pid:process.pid,name:'node',ram:process.memoryUsage.rss()}]};}
 }
 
 export function resourceSampler() {
   let cache, pending, hardware;
-  return async function sample(paths,activePids=[]) {
-    const pids=activePids.filter(pid=>Number.isSafeInteger(pid)&&pid>0);
-    if (cache&&performance.now()-cache.at<4000&&cache.processList===pids.join(',')) return cache.value;
-    if (pending) return pending;
-    pending=(async()=>{
+  return async function sample(paths,activePids=[],fresh=false) {
+    const pids=[...new Set([process.pid,...activePids.filter(pid=>Number.isSafeInteger(pid)&&pid>0)])];
+    const key=JSON.stringify([paths,pids]);
+    if (!fresh&&cache&&performance.now()-cache.at<4000&&cache.key===key) return cache.value;
+    if (pending) {
+      if (!fresh&&pending.key===key) return pending.promise;
+      await pending.promise;
+      return sample(paths,activePids,fresh);
+    }
+    const promise=(async()=>{
       const start=cpuTimes();
       const roots=[...new Set(paths.map(path=>parse(path).root).filter(Boolean))];
-      const [gpus,disks,processes]=await Promise.all([nvidiaInfo(),Promise.all(roots.map(async root=>{
+      const [gpus,disks,memory]=await Promise.all([nvidiaInfo(),Promise.all(roots.map(async root=>{
         try {
           const {bsize,blocks,bavail}=await statfs(root);
           return {root,total:blocks*bsize,free:bavail*bsize};
         } catch {return {root,total:null,free:null};}
-      })),ownProcesses(pids),delay(250)]);
+      })),windowsMemory(pids),delay(250)]);
       const end=cpuTimes();
       hardware=gpus.length?gpus:hardware;
       const time=end.total-start.total;
-      const value={cpu:{name:cpus()[0]?.model||null,threads:cpus().length,
+      const available=freemem();
+      const value={...memory,cpu:{name:cpus()[0]?.model||null,threads:cpus().length,
         utilization:time>0?Math.round(100*(1-(end.idle-start.idle)/time)):null},
-        ram:{total:totalmem(),used:totalmem()-freemem()},gpus:gpus.length?gpus:(hardware||[]).map(({name})=>({name})),
-        disks,processes,scope:'system',sampledAt:Date.now()};
-      cache={at:performance.now(),processList:pids.join(','),value};
+        ram:{total:totalmem(),used:totalmem()-available,available},gpus:gpus.length?gpus:(hardware||[]).map(({name})=>({name})),
+        disks,scope:'system',sampledAt:Date.now()};
+      cache={at:performance.now(),key,value};
       return value;
     })().finally(()=>{pending=null;});
-    return pending;
+    pending={key,promise};
+    return promise;
   };
 }

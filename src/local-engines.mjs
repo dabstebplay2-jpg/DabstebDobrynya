@@ -41,6 +41,8 @@ export const profileFields={
   draftMax:{label:'Макс. токенов для draft',flag:'--spec-draft-n-max',min:1,max:128},
   mmap:{label:'Отображение файла в память',flag:'--mmap',choices:['on','off']},
   mlock:{label:'Блокировка памяти',flag:'--mlock',choices:['on','off']},
+  promptCacheRam:{label:'Лимит кэша промптов, МиБ',flag:'--cache-ram',min:-1,max:1048576},
+  checkpoints:{label:'Контрольные точки контекста',flag:'--ctx-checkpoints',min:0,max:1024},
   idle:{label:'Выгрузка при простое, с',flag:null,min:0,max:86400},
   extra:{label:'Развёрнутый журнал',flag:'--verbose',choices:['on','off']}
 };
@@ -206,7 +208,7 @@ export async function ollamaApi(base,path,{body,signal=AbortSignal.timeout(6000)
   return response;
 }
 
-export function createEngineRuntime({settings,app,launch=spawn,fetcher=fetch}) {
+export function createEngineRuntime({settings,app,launch=spawn,fetcher=fetch,prepareLaunch,onReady,slotDirectory}) {
   const entries=new Map();
   const externalLeases=new Map();
   let queue=Promise.resolve();
@@ -255,10 +257,11 @@ export function createEngineRuntime({settings,app,launch=spawn,fetcher=fetch}) {
       baseUrl:base,port:Number(new URL(base).port),host:new URL(base).hostname,
       state,owner:entry?.child?'app':api?.ok||api?.loading?'external':null,api:api?.ok??(entry?.state==='ready'),
       pid:entry?.child?.pid||null,error:entry?.error||null,modelId:entry?.child?entry.modelId:null,
-      profiles:supportedProfile(engine),...(engine?.pending?{pending:true}:{})};
+      profiles:supportedProfile(engine),canClearCache:!!entry?.slotActions,...(engine?.pending?{pending:true}:{})};
   }
   function schedule(key,entry) {
     clearTimeout(entry.timer);
+    entry.lastUsed=Date.now();
     if (!entry.idle||busy(key)||!entry.child) return;
     entry.timer=setTimeout(()=>void serial(async()=>{
       if (active(key)===entry&&!busy(key)&&entry.child) await stop(key);
@@ -275,11 +278,11 @@ export function createEngineRuntime({settings,app,launch=spawn,fetcher=fetch}) {
     try { await Promise.race([entry.closed,delay(12000,null,{ref:false}).then(()=>{throw Error('Процесс ещё не завершён.');})]); }
     catch { throw localError('Не удалось подтвердить остановку процесса.',409); }
   }
-  async function start(key,model,explicit=false) {
+  async function start(key,model,explicit=false,restart=false) {
     const engine=settings(key), current=active(key), network=profileNet(key,model);
     const base=engineAddress(localEngines[key],network);
     const revision=JSON.stringify([engine?.hash,network,model?.files,model?.projector,model?.profile]);
-    if (current?.child&&current.modelId===(model?.id||null)&&current.revision===revision) {
+    if (!restart&&current?.child&&current.modelId===(model?.id||null)&&current.revision===revision) {
       if(current.state==='ready') return current;
       throw localError('Дождитесь запуска движка.',409);
     }
@@ -290,17 +293,30 @@ export function createEngineRuntime({settings,app,launch=spawn,fetcher=fetch}) {
     const exe=await validateEnginePath(key,engine.path);
     if (await sha256File(exe.path)!==engine.hash) throw localError('Файл движка изменился. Подтвердите его заново.');
     if (key!=='ollama'&&!model?.files?.length) throw localError('Сначала выберите модель GGUF.');
+    let bytes=0;
     for (const file of [...(model?.files||[]),...(model?.projector?[model.projector]:[])]) {
-      if (!await checkedPath(file).catch(()=>null)) throw localError('Файл модели отсутствует или был перемещён.',404);
+      const info=await checkedPath(file).catch(()=>null);
+      if (!info) throw localError('Файл модели отсутствует или был перемещён.',404);
+      bytes+=info.size;
     }
     const conflict=reservedPort(app(),network.port);
     if (conflict && !(key==='ollama'&&conflict==='Ollama')) throw localError('Порт уже назначен сервису «'+conflict+'».',409);
-    if (current?.child) await stop(key);
-    if (!await portAvailable(network.host,network.port)) throw localError('Порт занят внешним процессом. Выберите другой порт.',409);
+    const prepared=prepareLaunch&&await prepareLaunch(key,model?{...model,bytes}:null,current?.child?current:null);
+    if (prepared?.model)model=prepared.model;
+    try {
+      if (current?.child) {await stop(key);await prepared?.verify?.();}
+      if (!await portAvailable(network.host,network.port)) throw localError('Порт занят внешним процессом. Выберите другой порт.',409);
+      return await spawnEngine(key,model,engine,exe,network,base,revision,prepared);
+    } finally {prepared?.release?.();}
+  }
+  async function spawnEngine(key,model,engine,exe,network,base,revision,prepared) {
     const apiKey=key==='ollama'?null:randomBytes(32).toString('hex');
     const args=key==='ollama'?['serve']:llamaArguments(model,engine,network,apiKey);
+    const slotActions=key!=='ollama'&&engine.flags.includes('--slot-save-path')&&!!slotDirectory;
+    if(slotActions)args.push('--slot-save-path',await slotDirectory());
     const env=key==='ollama'?{OLLAMA_HOST:formatHost(network.host)+':'+network.port}:undefined;
     const entry={state:'loading',base,apiKey,idle:model?.profile?.idle??0,leases:0,log:'',revision,
+      startedAt:Date.now(),lastUsed:Date.now(),profile:model?.profile||{},forecast:prepared?.forecast,slotActions,
       modelId:model?.id||null,error:null,paths:[...(model?.files||[]),...(model?.projector?[model.projector]:[])]};
     entries.set(key,entry);
     const child=launch(exe.path,args,{cwd:dirname(exe.path),env:launchEnvironment(key,env),windowsHide:true,shell:false,
@@ -324,6 +340,7 @@ export function createEngineRuntime({settings,app,launch=spawn,fetcher=fetch}) {
       if (entry.child&&state.ok&&(key==='ollama'||state.models?.some(item=>item.id===model.id))) {
         entry.state='ready';
         schedule(key,entry);
+        onReady?.(key,model,entry,prepared);
         return entry;
       }
       await Promise.race([delay(400),entry.closed]);
@@ -336,7 +353,7 @@ export function createEngineRuntime({settings,app,launch=spawn,fetcher=fetch}) {
     externalLeases.set(name,(externalLeases.get(name)||0)+1);
     return ()=>{const count=externalLeases.get(name);if(count>1)externalLeases.set(name,count-1);else externalLeases.delete(name);};
   }
-  return {status,active,endpoint,network:profileNet,
+  return {status,active,busy,endpoint,network:profileNet,
     configure:(key,work)=>serial(async()=>{
       if(active(key)?.child)throw localError('Остановите управляемый движок перед изменением его настроек.',409);
       return work();
@@ -345,7 +362,28 @@ export function createEngineRuntime({settings,app,launch=spawn,fetcher=fetch}) {
     logsError(key,error){ const entry=active(key);if (!entry?.child) entries.set(key,{...entry,state:'error',error:error.message}); },
     start:(key,model)=>serial(()=>start(key,model,true)),
     stop:key=>serial(()=>stop(key)),
-    restart:(key,model)=>serial(async()=>{if(active(key)?.child)await stop(key);return start(key,model,true);}),
+    restart:(key,model)=>serial(()=>start(key,model,true,true)),
+    async eraseSlots(key) {
+      return serial(async()=>{
+        const entry=active(key);
+        if(key==='ollama'||!entry?.child||entry.state!=='ready'||busy(key))throw localError('Очистка доступна для простаивающего управляемого llama-server.',409);
+        if(!entry.slotActions)throw localError('Сборка не разрешает очистку слотов через API.',409);
+        const base=entry.base.slice(0,-3), headers=headersFor({adapter:'llamacpp',apiKey:entry.apiKey});
+        const options={headers,signal:AbortSignal.timeout(5000),redirect:'error'};
+        const response=await fetcher(new URL(base+'/slots'),options);
+        if(!response.ok)throw localError('Сборка не разрешает очистку слотов через API.',409);
+        const slots=await response.json();
+        if(!Array.isArray(slots)||slots.some(slot=>!Number.isInteger(slot.id)||slot.is_processing))throw localError('Слоты сервера используются или недоступны.',409);
+        const cleared=[];
+        for(const {id} of slots.slice(0,32)){
+          const erased=await fetcher(new URL(base+'/slots/'+id+'?action=erase'),{...options,method:'POST',body:'{}'});
+          if(!erased.ok)throw localError('Сервер отклонил очистку слота · HTTP '+erased.status+'.',409);
+          const result=await erased.json();
+          cleared.push(Number(result.n_erased)||0);
+        }
+        return {slots:cleared.length,tokens:cleared.reduce((total,count)=>total+count,0)};
+      });
+    },
     retain:(key,model)=>serial(async()=>{
       const entry=await start(key,model);
       clearTimeout(entry.timer);entry.leases++;

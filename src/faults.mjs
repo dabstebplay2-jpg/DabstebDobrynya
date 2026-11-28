@@ -11,7 +11,8 @@ export function faultPacket(error, {adapter, secrets = []} = {}) {
   const detail = safeDiagnostic(error?.detail||error?.message,secrets);
   let category = error?.type;
   if (!category) {
-    if (error?.name==='TimeoutError') category='timeout';
+    if (error?.code==='RESOURCE_GUARD') category='resources';
+    else if (error?.name==='TimeoutError') category='timeout';
     else if (adapter==='ollama' && /\b(?:CUDA|CUBLAS|HIPBLAS|GPU|VRAM)\b|out of device memory/i.test(detail)) category='gpu';
     else if (error?.upstreamStatus) category=adapter==='ollama'?'ollama':'provider';
     else category='server';
@@ -31,5 +32,5 @@ export function faultPacket(error, {adapter, secrets = []} = {}) {
     server:'Dabi не смог обработать запрос.'
   };
   const text = error?.status>=400 && error.status<500 ? safeDiagnostic(error.message,secrets) : messages[category]||messages.server;
-  return { type:'error',category,text,...(detail&&detail!==text?{detail}:{}),...(status?{status}:{}) ,...(typeof error?.code==='string'&&/^MODEL_REASONING_[A-Z_]+$/.test(error.code)?{code:error.code}:{}) };
+  return { type:'error',category,text,...(detail&&detail!==text?{detail}:{}),...(status?{status}:{}) ,...(typeof error?.code==='string'&&/^(?:MODEL_REASONING_[A-Z_]+|RESOURCE_GUARD)$/.test(error.code)?{code:error.code}:{}) };
 }

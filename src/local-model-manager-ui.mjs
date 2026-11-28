@@ -8,7 +8,7 @@ const size=value=>Number.isFinite(value)?value>=1024**3?numeric.format(value/102
   value>=1024**2?numeric.format(value/1024**2)+' МиБ':value>=1024?numeric.format(value/1024)+' КиБ':value+' Б':'Неизвестно';
 const count=value=>value==null?'Неизвестно':numeric.format(value);
 const yes=value=>typeof value==='boolean'?(value?'Да':'Нет'):'Неизвестно';
-const profileAdvanced=new Set(['flash','cacheK','cacheV','mtp','draftMax','mmap','mlock','extra']);
+const profileAdvanced=new Set(['flash','cacheK','cacheV','mtp','draftMax','mmap','mlock','promptCacheRam','checkpoints','extra']);
 const esc=value=>String(value??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[ch]);
 const attr=(name,value)=>' '+name+'="'+esc(value)+'"';
 const wrappers=(type,content,cls)=>'<'+type+(cls?attr('class',cls):'')+'>'+content+'</'+type+'>';
@@ -62,6 +62,12 @@ export function localManagerUI({dialog,onCatalog,onChoose,isBusy}) {
       '<small>'+esc(engineNames[model.engine]+' · '+([model.meta?.quantization,model.meta?.format].find(x=>x&&x.toLowerCase()!=='unknown')||'Формат неизвестен'))+'</small></button>').join(''):
       placeholder(view?'Модели не найдены. Импортируйте GGUF или откройте загрузки.':'Читаем локальный каталог…');
     if(focused)Array.from(list.querySelectorAll('button')).find(btn=>btn.dataset.key===focused)?.focus({preventScroll:true});
+    const found=$('lmm-weight-suggestions');
+    const suggestions=view?.suggestions||[];
+    const isOpen=found.querySelector('details')?.open;
+    if(!found.contains(document.activeElement))found.innerHTML=suggestions.length?card('<details'+(isOpen?' open':'')+'><summary>Найденные файлы GGUF</summary>'+
+      suggestions.map(item=>wrappers('div','<span>'+esc(item.name+' · '+engineNames[item.engine])+'</span>'+
+        button('Использовать файл','found-weights',{path:item.path}),'lmm-storage-item')).join('')+'</details>'):'';
     if(drawDetail) renderModelDetail();
   }
   function profileFields(engine,values) {
@@ -104,6 +110,7 @@ export function localManagerUI({dialog,onCatalog,onChoose,isBusy}) {
       button('В чат','choose',{kind:'api'},'primary'),
       button('Запустить','engine-start',{engine:model.engine,id:model.id}),
       ['ready','generating','loading'].includes(model.status)&&button('Выгрузить','engine-stop',{engine:model.engine}),
+      model.status==='ready'&&engineFor(model.engine)?.canClearCache&&button('Очистить слоты','engine-clear-cache',{engine:model.engine}),
       !model.hash&&model.files.length===1&&button('Вычислить SHA-256','hash'),
       button('Убрать из каталога','remove-link',{},'secondary danger')
     ];
@@ -172,18 +179,42 @@ export function localManagerUI({dialog,onCatalog,onChoose,isBusy}) {
     const data=await call(null,{},'resources');
     if(!visible()||tab!=='resources')return;
     const cardCPU=card(heading('CPU')+facts([['Процессор',data.cpu.name,true],['Загрузка',pct(data.cpu.utilization)],['Потоки',data.cpu.threads]]));
-    const cardRAM=card(heading('RAM')+facts([['Используется',size(data.ram.used)],['Всего',size(data.ram.total)]]));
+    const cardRAM=card(heading('Память Windows')+facts([['RAM доступно',size(data.ram.available)],['RAM используется',size(data.ram.used)+' / '+size(data.ram.total)],
+      ['Commit Charge / Limit',size(data.commit?.used)+' / '+size(data.commit?.limit)],['Системный кэш',size(data.cache)],['Standby',size(data.standby)]]));
     const gpus=data.gpus.length?data.gpus.map(gpu=>card(heading(gpu.name)+facts([['Загрузка GPU',pct(gpu.utilization)],
-      ['Температура',gpu.temperature==null?null:gpu.temperature+' °C'],['VRAM используется',size(gpu.used)],['VRAM всего',size(gpu.total)]]))).join(''):
+      ['Температура',gpu.temperature==null?null:gpu.temperature+' °C'],['VRAM используется',size(gpu.used)+' / '+size(gpu.total)],['VRAM доступно',size(gpu.free)]]))).join(''):
       card(heading('GPU')+placeholder('Телеметрия GPU недоступна.'));
+    const {settings:guard,history,forecast,level,reasons}=data.guard;
+    const state={normal:'Норма',warning:'Дефицит',critical:'Критический дефицит'};
+    const forecastRows=forecast?[
+      ['Источник прогноза',forecast.source,true],['RAM / VRAM',size(forecast.ram)+' / '+size(forecast.vram)],['Commit',size(forecast.commit)],
+      ['Контекст запуска',count(forecast.context)]]:[];
+    const historyOpen=$('lmm-resources-detail').querySelector('#lmm-guard-history')?.open;
+    const guardCard=card(heading('Resource Guard')+facts([['Состояние',guard.enabled?state[level]:'Выключен'],
+      ['Режим',guard.mode==='auto'?'Автоматический':'Ручной'],['Целевой запас RAM / VRAM',size(guard.ramReserve*1048576)+' / '+size(guard.vramReserve*1048576)],
+      ...(reasons.length?[['Ограничения',reasons.join(', ')]]:[]),...forecastRows])+ (history.length?
+      '<details id="lmm-guard-history"'+(historyOpen?' open':'')+'><summary>История действий</summary>'+facts(history.slice(0,15)
+        .map(item=>[new Date(item.at).toLocaleTimeString('ru-RU'),item.text,true]))+'</details>':''));
     $('lmm-resources-detail').innerHTML=placeholder('Показатели всей системы')+
-      wrappers('div',cardCPU+cardRAM+gpus+card(heading('Диски')+facts([['Учтённые веса в каталогах',size(data.bytes),true],
+      wrappers('div',guardCard+cardRAM+gpus+cardCPU+card(heading('Диски')+facts([['Учтённые веса в каталогах',size(data.bytes),true],
         ...data.disks.map(disk=>[disk.root,size(disk.free)+' свободно из '+size(disk.total),true])]))+
         card(heading('Активные модели и серверы')+facts([...data.engines.map(item=>[item.name,item.baseUrl]),
           ...data.models.map(item=>[item.name,stateLabels[item.status]||item.status])])+
           (!data.engines.length&&!data.models.length?placeholder('Серверы и модели сейчас не активны.'):''))+
-        (data.processes?.length?card(heading('Управляемые процессы')+facts(data.processes.map(item=>[
-          'PID '+item.pid,'RAM '+size(item.ram)+' · VRAM '+size(item.vram),true]))):''),'lmm-res-grid');
+        (data.processes?.length?card(heading('Процессы My AI Hub')+facts(data.processes.map(item=>[
+          (item.name||'Процесс')+' · PID '+item.pid,'Working Set '+size(item.ram)+' · Private WS '+size(item.privateRam)+
+          ' · Private Bytes '+size(item.privateBytes)+' · VRAM '+size(item.vram)+' · Shared GPU '+size(item.sharedGpu),true]))):''),'lmm-res-grid');
+    if(!$('lmm-guard-settings').childElementCount) {
+      const number=(title,key,min,max)=>field(title,input('lmm-guard-'+key,guard[key],'number',' min="'+min+'" max="'+max+'" step="1" required'));
+      $('lmm-guard-settings').innerHTML=card('<details><summary>Настройки Resource Guard</summary>'+
+        check('Защита включена','lmm-guard-enabled',guard.enabled)+
+        wrappers('div',field('Режим',select('lmm-guard-mode',[['auto','Автоматический'],['manual','Ручной']],guard.mode))+
+        field('Автовыгрузка',select('lmm-guard-policy',[['both','При дефиците и простое'],['pressure','При дефиците'],['idle','При простое'],['off','Выключена']],guard.policy))+
+        number('Запас RAM, МиБ','ramReserve',256,1048576)+number('Запас VRAM, МиБ','vramReserve',0,1048576)+
+        number('Предупреждение, %','warning',65,95)+number('Аварийный порог, %','critical',67,99)+number('Выгрузка при простое, с','idle',0,86400),'lmm-fields-grid')+
+        check('Отменять генерацию при критическом дефиците','lmm-guard-cancelActive',guard.cancelActive)+
+        actions(button('Сохранить защиту','guard-settings',{},'primary'))+'</details>');
+    }
     renderStorage(data);
   }
   async function renderJobs() {
@@ -268,6 +299,7 @@ export function localManagerUI({dialog,onCatalog,onChoose,isBusy}) {
     if(action==='show-model'){modelKey=fields.key;ollamaInfo=null;renderModels();return;}
     if(action==='show-engine'){engineKey=fields.key;releaseList=null;log=null;renderEngines();return;}
     if(action==='import-view'){$('lmm-import').open=true;$('lmm-file').focus();return;}
+    if(action==='found-weights'){$('lmm-import').open=true;$('lmm-file').value=fields.path;$('lmm-file').focus();return;}
     if(action==='scan-select'){$('lmm-file').value=fields.path;$('lmm-file').focus();return;}
     if(action==='profile-reset') {
       $('lmm-profile-values').innerHTML=profileFields(engineFor(inputValue('lmm-profile-engine')),{});
@@ -285,6 +317,15 @@ export function localManagerUI({dialog,onCatalog,onChoose,isBusy}) {
       return;
     }
     if(action==='resource-refresh'){await renderResources();return;}
+    if(action==='guard-settings') {
+      const root=$('lmm-guard-settings');
+      for(const element of root.querySelectorAll('input'))if(!element.reportValidity())return;
+      const settings=Object.fromEntries(['enabled','cancelActive','mode','policy','ramReserve','vramReserve','warning','critical','idle'].map(key=>{
+        const element=$('lmm-guard-'+key);return [key,element.type==='checkbox'?element.checked:element.type==='number'?element.valueAsNumber:element.value];
+      }));
+      if(settings.critical<settings.warning+2)throw Error('Аварийный порог должен быть хотя бы на два пункта выше порога предупреждения.');
+      await call(action,{settings});await renderResources();status('Защита настроена.');return;
+    }
     if(action==='detect'){view=await call('detect');renderEngines();status('Поиск установленных движков завершён.');return;}
     if(action==='scan') {
       const {paths}=await call('scan',{path:inputValue('lmm-scan-path')});
@@ -303,7 +344,9 @@ export function localManagerUI({dialog,onCatalog,onChoose,isBusy}) {
     if(action==='ollama-info'){ollamaInfo=await call(action,{model:model.id});renderModelDetail();return;}
     if(action==='profile'||action==='command') {
       const result=await call(action,readProfile(model));
-      if(action==='command'){$('lmm-command').innerHTML='<pre>'+esc([result.file,...result.args].map(x=>JSON.stringify(x)).join(' '))+'</pre>';return;}
+      if(action==='command'){$('lmm-command').innerHTML=(result.forecast?facts([['Прогноз RAM',size(result.forecast.ram)],
+        ['Прогноз VRAM',size(result.forecast.vram)],['Источник',result.forecast.source,true]]):'')+
+        '<pre>'+esc([result.file,...result.args].map(x=>JSON.stringify(x)).join(' '))+'</pre>';return;}
       await refresh();status('Профиль сохранён.');return;
     }
     if(action==='engine-releases') {
@@ -328,7 +371,7 @@ export function localManagerUI({dialog,onCatalog,onChoose,isBusy}) {
     }
     let fieldsFor;
     if(action==='engine-settings')fieldsFor={engine:key,host:inputValue('lmm-engine-host'),port:Number(inputValue('lmm-engine-port'))};
-    else if(['engine-start','engine-stop','engine-restart','engine-check'].includes(action)) {
+    else if(['engine-start','engine-stop','engine-restart','engine-check','engine-clear-cache'].includes(action)) {
       fieldsFor={engine:key,id:fields.id||inputValue('lmm-engine-model')};
       if(action==='engine-start'||action==='engine-restart')status('Запускаем сервер и ждём загрузки модели…');
     } else if(action==='engine-verify') {
@@ -363,6 +406,7 @@ export function localManagerUI({dialog,onCatalog,onChoose,isBusy}) {
     } else return;
     const result=await call(action,fieldsFor);
     if(action==='engine-check'){status(result.api?'API доступен.':'API недоступен.',!result.api);return;}
+    if(action==='engine-clear-cache'){status('Слоты очищены · '+count(result.tokens)+' токенов было в кэше.');return;}
     if (['ollama-pull','ollama-load','ollama-unload','engine-install','hash'].includes(action)&&result.id&&jumpJobs(result))return;
     await refresh();status(result.warning||'Готово.');
   }
@@ -385,7 +429,7 @@ export function localManagerUI({dialog,onCatalog,onChoose,isBusy}) {
     const items=[...dialog.querySelectorAll('[data-lmm-tab]')], index=items.indexOf(event.target)+(event.key==='ArrowLeft'?-1:1);
     const next=items[(index+items.length)%items.length];selectTab(next.dataset.lmmTab);next.focus();
   });
-  dialog.addEventListener('close',()=>{clearInterval(interval); $('lmm-hf-token').value='';});
+  dialog.addEventListener('close',()=>{clearInterval(interval); $('lmm-hf-token').value='';$('lmm-guard-settings').replaceChildren();});
   return {open(){
     if(!dialog.open)dialog.showModal();
     selectTab(tab);clearInterval(interval);

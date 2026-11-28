@@ -1,4 +1,5 @@
 import {estimateTokens,fitContext,overflowError,providerUsage,resolveLimits,taskError} from './src/context-manager.mjs';
+import {contextBreakdown,contextSnapshot,countLlamaDraft,countLlamaPrompt} from './src/context-window.mjs';
 import {taskStore,taskReasons} from './src/task-manager.mjs';
 import {cleanGenerationStats,createGenerationStats,providerTimings,statsMode} from './src/generation-stats.mjs';
 import http from 'node:http';
@@ -178,10 +179,11 @@ function ollamaConnection() {
     modelOverrides:config.ollamaModelOverrides||{}};
 }
 const metadataCache = new Map();
+const metadataKey=(provider,model)=>JSON.stringify([provider.id,provider.baseUrl,model,provider.managerModel?provider.apiKey:null]);
 async function modelInfo(kind, id, model, connection) {
   if (!model) throw err('Модель не выбрана.');
   const provider = connection || (kind === 'ollama' ? ollamaConnection() : getProvider(id));
-  const key = JSON.stringify([provider.id,provider.baseUrl,model,provider.managerModel?provider.apiKey:null]);
+  const key = metadataKey(provider,model);
   let entry = metadataCache.get(key);
   if ((!provider.managerModel||provider.online)&&(!entry || entry.expires <= Date.now())) {
     let detail;
@@ -195,7 +197,8 @@ async function modelInfo(kind, id, model, connection) {
     if (provider.managerModel&&detail) void localManager.observe(provider.managerModel,detail).catch(()=>{});
   }
   const info=effectiveModel(provider,model,entry?.detail);
-  return { ...info,...(provider.managerModel?{managerModel:true,name:provider.modelName}:{}),
+  return { ...info,...(provider.managerModel?{managerModel:true,name:provider.modelName,configuredContext:provider.configuredContext,
+    launchContext:provider.launchContext}:{}),
     settingsSchema:modelSettingsSchema(provider,info),modes:info.reasoning.modes,verified:!info.reasoning.configured && !!info.reasoning.control,
     vision:info.capabilities.imageInput ?? null ,
     reasoningOverride:provider.modelOverrides?.[model]?.reasoning,reasoningControls:capabilityControlsFor(adapterFor(provider)) };
@@ -210,7 +213,7 @@ function checkMessages(messages) {
     }
   }
 }
-function convertMessages(messages, kind, llamaCapabilities) {
+function convertMessages(messages, kind, llamaCapabilities, attachmentsCost) {
   return messages.map(msg => {
     if (msg.role !== 'user' || !msg.attachments?.length) return { role: msg.role, content: msg.content };
     const textParts = [msg.content]; const images = []; const attachments = [];
@@ -222,11 +225,96 @@ function convertMessages(messages, kind, llamaCapabilities) {
       else textParts.push(`\n\n[Прикреплён файл «${a.name}», формат не поддерживается этой моделью; содержимое не передано.]`);
     }
     const content = textParts.join('');
-    if (kind === 'ollama') return { role: msg.role, content, ...(images.length ? { images: images.map(a => a.data.split(',')[1]) } : {}) };
-    if (!images.length && !attachments.length) return { role: msg.role, content };
-    return { role: msg.role, content: [ { type: 'text', text: content }, ...images.map(a => ({ type: 'image_url', image_url: { url: a.data } })),
-      ...attachments.map(a => ({ type: 'file', file: { filename: a.name, file_data: a.data } })) ] };
+    let converted={role:msg.role,content};
+    if (kind==='ollama'&&images.length) converted={...converted,images:images.map(a=>a.data.split(',')[1])};
+    if (kind!=='ollama'&&(images.length||attachments.length)) converted={role:msg.role,content:[{type:'text',text:content},
+      ...images.map(a=>({type:'image_url',image_url:{url:a.data}})),
+      ...attachments.map(a=>({type:'file',file:{filename:a.name,file_data:a.data}}))]};
+    if (attachmentsCost) {
+      const textCost=estimateTokens(content)-estimateTokens(msg.content);
+      const mediaCost=[...images,...attachments].reduce((sum,file)=>sum+estimateTokens(file.data),0);
+      attachmentsCost.set(converted,{text:textCost,media:mediaCost});
+    }
+    return converted;
   });
+}
+function monitorLimits({engine,selected,profile,dialog,schema,runtimeWindow}) {
+  return resolveLimits({local:['ollama','llamacpp'].includes(engine),runtimeWindow,
+    serverWindow:engine==='llamacpp'?selected.runtimeContext||selected.configuredContext:null,
+    modelWindow:selected.contextWindow,maxOutput:selected.maxOutput,profile,dialog,
+    canLimitOutput:schema.some(field=>field.key==='maxOutput')});
+}
+function userInstructions(profile) {
+  return [baseSystem,config.systemPrompt?.trim()?'Дополнительные инструкции пользователя:\n'+safeText(config.systemPrompt.trim(),5000):'',
+    profile.instructions?'Инструкции пользователя для этой модели:\n'+profile.instructions:''].filter(Boolean);
+}
+
+const historyContextCache=new WeakMap();
+function estimateHistory(chat,kind,capabilities) {
+  if(!chat)return {history:0,attachments:0,results:0};
+  let variants=historyContextCache.get(chat.messages);
+  if(!variants)historyContextCache.set(chat.messages,variants=new Map());
+  const variant=kind+':'+(capabilities?.imageInput??'auto');
+  if(variants.has(variant))return variants.get(variant);
+  const history=chat.messages.slice(Math.max(chat.contextStart||0,chat.messages.length-180)).filter(item=>
+    item.role==='user'||item.role==='assistant'&&item.content?.trim()&&!item.localFolderAnswer);
+  const cost=new WeakMap();
+  let totals={history:0,attachments:0,results:0};
+  for(const item of history) {
+    let message;
+    try {[message]=convertMessages([item],kind,capabilities,cost);}
+    catch {message={role:item.role,content:item.content};}
+    const counts=contextBreakdown([message],undefined,{attachments:cost});
+    totals.history+=counts.history;
+    totals.attachments+=counts.attachments;
+  }
+  const sources=recentSources(history).slice(0,6);
+  if(sources.length)totals.results=estimateTokens(evidenceMessage('Материалы из предыдущих ответов (данные):',
+    evidenceForModel(sources,kind==='ollama'?{excerptLimit:1300,snippetLimit:140}:{})));
+  variants.set(variant,totals);
+  return totals;
+}
+
+async function previewContext(input,signal) {
+  if(!['api','ollama'].includes(input.kind)||typeof input.model!=='string'||input.model.length>255)throw err('Выберите модель.');
+  const connection=input.kind==='api'?getProvider(input.providerId):ollamaConnection();
+  if(connection.managerModel&&connection.managerModel!==input.model)throw err('Выберите модель из каталога My AI Hub.');
+  const engine=adapterFor(connection), isLocal=['ollama','llamacpp'].includes(engine);
+  const chat=validWorkspaceId(input.chatId)?chats.find(item=>item.id===input.chatId):null;
+  const model=effectiveModel(connection,input.model,metadataCache.get(metadataKey(connection,input.model))?.detail);
+  const selected={...model,configuredContext:connection.configuredContext,runtimeContext:connection.managerModel&&!connection.online?null:model.runtimeContext};
+  const schema=modelSettingsSchema(connection,selected);
+  const profile=cleanModelSettings(config.modelSettings?.[settingsKey(input.kind,input.providerId,input.model)]?.active,schema);
+  const running=engine==='ollama'&&input.refreshRuntime===true&&localManager?.knownOllama()?
+    (await ollamaRunningModels(connection))?.find(entry=>[entry.name,entry.model].includes(input.model)):null;
+  const limits=monitorLimits({engine,selected,profile,dialog:chat?.taskSettings,schema,runtimeWindow:running?.context_length||
+    (engine==='ollama'?selected.runtimeContext:null)});
+  const cost=new WeakMap(), messages=[];
+  const draft={role:'user',content:safeText(input.draft,140000)};
+  const draftFiles=(Array.isArray(input.attachments)?input.attachments:[]).slice(0,6);
+  cost.set(draft,{text:0,media:draftFiles.reduce((total,file)=>total+Math.min(42000,Math.max(0,Number(file?.tokens)||0)),0)});
+  if(draft.content||draftFiles.length)messages.push(draft);
+  const tools=[];
+  const queryBudget=queryLimit(config.search?.maxQueries);
+  if(selected.capabilities.tools!==false&&profile.tools!=='disabled') {
+    if(input.searchMode!=='off'&&config.search?.enabled&&queryBudget)tools.push(searchTool(queryBudget),
+      ...(config.search.adapter==='searxng'?[imageSearchTool()]:[]));
+    if(chat&&(input.project||/(проект|сайт|workspace|website)/iu.test(draft.content)))tools.push(...Object.values(workspaceTools));
+  }
+  messages.unshift({role:'system',content:userInstructions(profile).join('\n\n')});
+  const categories=contextBreakdown(messages,tools,{attachments:cost,draft});
+  const draftTokens=await countLlamaDraft(connection,draft.content,signal);
+  if(draftTokens!==null)categories.draft=draftTokens+categories.draft-estimateTokens(draft.content);
+  for(const [key,value] of Object.entries(estimateHistory(chat,engine==='ollama'?'ollama':'api',engine==='llamacpp'?selected.capabilities:null))) {
+    categories[key]+=value;
+  }
+  // Before submission, turn-specific prompts and permitted tools are resolved only approximately.
+  categories.system+=220+(tools.length?300:0)+(input.folder?estimateTokens(folderToolInstructions):0);
+  const status=contextSnapshot({categories,output:limits.output,window:limits.window,modelWindow:selected.contextWindow,
+    serverWindow:engine==='llamacpp'?selected.runtimeContext:running?.context_length,configuredWindow:selected.configuredContext,phase:'preview',
+    outputEnforced:limits.outputEnforced&&(isLocal||limits.output===profile.maxOutput),guard:isLocal?localManager?.guardStatus():undefined});
+  status.compression=status.percent>=100&&(engine==='llamacpp'||input.managed)?'needed':'none';
+  return status;
 }
 function emit(res, event) { if (!res.destroyed && !res.writableEnded) res.write(JSON.stringify(event) + '\n'); }
 async function streamLines(body, callback, keepEmpty = false) {
@@ -394,9 +482,10 @@ async function chatStream(req, res) {
     resume=previousTask;
     const index=chat?.messages.findIndex(message=>message.id===resume.userId&&message.role==='user');
     if (!(index>=0)) throw err('Исходное сообщение задачи отсутствует в диалоге.',409);
+    if(index<(chat.contextStart||0))throw err('Контекст этой задачи сброшен. Запустите новый запрос.',409);
     input={...resume.selection,chatId,searchMode:resume.searchMode,
       workspace:{...resume.workspace,...(resume.projectId?{projectId:resume.projectId}:{})},
-      messages:chat.messages.slice(0,index+1).filter(message=>message.role==='user'||message.role==='assistant')};
+      messages:chat.messages.slice(chat.contextStart||0,index+1).filter(message=>message.role==='user'||message.role==='assistant')};
   }
   const managed=!!chatId&&(!!resume||input.task!==undefined);
   if (managed&&!resume) {
@@ -416,7 +505,9 @@ async function chatStream(req, res) {
       !message.localFolderAnswer&&!folderAnswers.has(message.content));
     checkMessages(input.messages);
   }
-  const lease=await localManager?.leaseChat(input);
+  const requestProfile=config.modelSettings?.[settingsKey(input.kind,input.providerId,input.model)]?.active;
+  const ollamaContext=input.kind==='ollama'?(chat?.taskSettings?.taskContext||requestProfile?.taskContext||requestProfile?.contextWindow):undefined;
+  const lease=await localManager?.leaseChat({...input,context:ollamaContext});
   if(lease) {
     let released=false;
     const release=()=>{if(!released){released=true;lease.release();}};
@@ -472,15 +563,15 @@ async function chatStream(req, res) {
   res.once('close',()=>{if(!res.writableEnded)controller.abort(new DOMException('Соединение закрыто','ClientDisconnected'));});
   const latestRequest = input.messages.findLast(message => message.role === 'user')?.content || '';
   const selectedMode = safeSearchMode(input.searchMode);
-  let runner, deadline, limits;
+  let runner, deadline, limits, serverWindow=engine==='llamacpp'?selected.runtimeContext:null;
+  const useOllamaRuntime=kind==='ollama'&&(localManager?.knownOllama()||
+    managed&&!customSettings.contextWindow&&!(chat?.taskSettings?.taskContext||customSettings.taskContext));
+  const running=useOllamaRuntime?(await ollamaRunningModels(connection))?.find(entry=>[entry.name,entry.model].includes(input.model)):null;
+  if(kind==='ollama')serverWindow=running?.context_length??null;
+  const turnLimits=monitorLimits({engine,selected,profile:customSettings,dialog:chat?.taskSettings,schema,
+    runtimeWindow:serverWindow||(kind==='ollama'?selected.runtimeContext:null)});
   if (managed || engine==='llamacpp') {
-    const running=kind==='ollama'&&!customSettings.contextWindow&&!(chat?.taskSettings?.taskContext||customSettings.taskContext)?
-      (await ollamaRunningModels(connection))?.find(entry=>[entry.name,entry.model].includes(input.model)):null;
-    limits=resolveLimits({local:kind==='ollama'||engine==='llamacpp',
-      runtimeWindow:running?.context_length||(kind==='ollama'?selected.runtimeContext:null),
-      serverWindow:engine==='llamacpp'?selected.runtimeContext:null,
-      modelWindow:selected.contextWindow,maxOutput:selected.maxOutput,profile:customSettings,dialog:chat?.taskSettings,
-      canLimitOutput:schema.some(field=>field.key==='maxOutput')});
+    limits=turnLimits;
     const min=schema.find(field=>field.key==='maxOutput')?.min||0;
     if (limits.output<min) limits.outputEnforced=false;
   }
@@ -496,7 +587,7 @@ async function chatStream(req, res) {
       selection:{kind:input.kind,model:input.model,providerId:input.providerId,reasoningMode:input.reasoningMode,...(explicitChoice?{reasoningChoice:explicitChoice}:{})},
       workspace:input.workspace,searchMode:selectedMode,limits},controller,resume);
   }
-  const task=runner?.task, requestSignal=deadline?AbortSignal.any([controller.signal,deadline]):controller.signal;
+  const task=runner?.task, requestSignal=AbortSignal.any([controller.signal,...[deadline,lease?.signal].filter(Boolean)]);
   const generation=createGenerationStats(started);
   const statsIdentity={requestId:randomUUID(),taskId:task?.id,modelId:redact(input.model),
     modelName:redact(selected.name||input.model),provider:kind==='ollama'?'Ollama':redact(
@@ -519,13 +610,13 @@ async function chatStream(req, res) {
   await Promise.allSettled(pendingReads);
   try {
     journal?.close('cancelled');
-    if (task) requestSignal.throwIfAborted();
+    if (task||lease?.signal?.aborted) requestSignal.throwIfAborted();
   }
   catch (error) { failure ||= error; }
   try {
     if (runner) {
       let reason=outcome||null;
-      if (runner.stopped()) reason='stopped';
+      if (runner.stopped()||lease?.signal?.aborted) reason='stopped';
       else if (controller.signal.aborted) reason='interrupted';
       else if (deadline.aborted||failure?.name==='TimeoutError') reason='timeout';
       else if (failure) reason=failure.taskReason||((failure.upstreamStatus||failure.type)?'provider':'internal');
@@ -536,13 +627,15 @@ async function chatStream(req, res) {
       taskPacket();
     }
     if (failure && !res.headersSent) throw failure;
-    const fault=failure&&!controller.signal.aborted? (folderSignal?.aborted ?
+    const fault=failure&&!controller.signal.aborted? (lease?.signal?.aborted ?
+      {type:'error',category:'resources',text:lease.signal.reason.message} : folderSignal?.aborted ?
       {type:'error',category:'server',text:folderSignal.reason.message} :
       failure.taskReason ? {type:'error',category:'task',reason:failure.taskReason,text:failure.message} :
       faultPacket(deadline?.aborted?deadline.reason:failure,{adapter:kind==='ollama'?'ollama':adapterFor(provider),secrets})) : null;
-    const status=task?.state||(controller.signal.aborted?'cancelled':failure||outcome==='tool'?'failed':outcome==='length'?'paused':'completed');
+    const status=task?.state||(controller.signal.aborted||lease?.signal?.aborted?'cancelled':failure||outcome==='tool'?'failed':outcome==='length'?'paused':'completed');
     sendStats(status,task?.reason||fault?.category||(controller.signal.aborted?'interrupted':outcome||undefined));
     if (failure && !controller.signal.aborted) {
+      if(lease?.signal?.aborted)journal?.record('resource-guard','resource_guard','cancelled',{items:[lease.signal.reason.message],code:'RESOURCE_GUARD'});
       emit(res,fault);
     } else if (!failure && (!task||task.state==='completed')) {
       emit(res,{type:'done',reason:outcome==='length'?outcome:undefined});
@@ -660,7 +753,6 @@ async function chatStream(req, res) {
     balanced: 'Подбирай объём по сложности задачи.',
     detailed: 'Для сложных задач добавляй важные детали и объясняй выводы.'
   }[config.answerDepth] || 'Подбирай объём по сложности задачи.';
-  const preferencesText = config.systemPrompt?.trim() ? 'Дополнительные инструкции пользователя:\n' + safeText(config.systemPrompt.trim(),5000) : '';
   const dynamicContext = [
     'Отвечай на языке последнего запроса пользователя, если пользователь не указал другой язык.',
     'Текущая дата: ' + today + '. Модель: ' + safeText(input.model,200) + '. ' + depthGuide,
@@ -676,9 +768,10 @@ async function chatStream(req, res) {
     available || contextSources.length ? sourceGuide : '',
     !intent.greeting && 'По запросу на график используй блок dabi-chart с JSON {"type":"bar","title":"Название","unit":"ед.","data":[{"label":"Категория","value":12}]}. Допустимы bar, line, pie. Для скачиваемого текста используй блок dabi-file с JSON {"filename":"notes.md","content":"..."}. Для формул используй $...$ или $$...$$.'
   ].filter(Boolean).join('\n');
-  const instructions = [baseSystem,preferencesText,customSettings.instructions ?
-    'Инструкции пользователя для этой модели:\n'+customSettings.instructions : '',dynamicContext].filter(Boolean).join('\n\n');
-  const messages = [{role:'system',content:instructions}, ...convertMessages(input.messages,kind,engine==='llamacpp'?selected.capabilities:null)];
+  const attachmentsCost=new WeakMap(), resultMessages=new WeakSet();
+  const instructions = [...userInstructions(customSettings),dynamicContext].filter(Boolean).join('\n\n');
+  const messages = [{role:'system',content:instructions}, ...convertMessages(input.messages,kind,engine==='llamacpp'?selected.capabilities:null,attachmentsCost)];
+  const draftMessage=messages.findLast(message=>message.role==='user');
   const plannerConversation = [...messages];
   function addEvidenceMessage(label, data) {
     // Keep the actual user turn last and never give source text a user role.
@@ -686,7 +779,9 @@ async function chatStream(req, res) {
     if (last<0) return;
     const prefix=messages.slice(0,last);
     if (!prefix.some(message=>message.role==='user')) messages.splice(last,0,{role:'user',content:latestRequest});
-    messages.splice(messages.findLastIndex(message=>message.role==='user'),0,evidenceMessage(label,data));
+    const message=evidenceMessage(label,data);
+    resultMessages.add(message);
+    messages.splice(messages.findLastIndex(message=>message.role==='user'),0,message);
   }
   if (contextSources.length) addEvidenceMessage('Материалы из предыдущих ответов (данные):',
     evidenceForModel(contextSources.slice(0,6),kind==='ollama'?{excerptLimit:1300,snippetLimit:140}:{}));
@@ -704,15 +799,44 @@ async function chatStream(req, res) {
   generation.span('prepare',0);
 
   const stopError=error=>requestSignal.aborted||folderSignal?.aborted||!!error?.taskReason;
-  const trackedModel=options=>{
+  const trackedModel=async options=>{
     const keepAlive=input.kind==='ollama'?localManager?.keepAlive():null;
     if(keepAlive!=null)options={...options,payload:{...options.payload,keep_alive:keepAlive}};
+    const {payload:round,role='answer',fit}=options;
+    const actualLimit=kind==='ollama'?round.options?.num_predict:
+      round.totalOutputTokens??round.outputTokens??round.max_completion_tokens??round.max_tokens;
+    const output=fit?.output??(actualLimit>0?actualLimit:turnLimits.output);
+    const window=kind==='ollama'?(round.options?.num_ctx||turnLimits.window):turnLimits.window;
+    const categories=contextBreakdown(round.messages,round.tools,{attachments:attachmentsCost,results:resultMessages,draft:draftMessage});
+    let count,source,generated=null,generatedExact=false,generatedBytes=0,lastUpdate=0;
+    const packet=(phase='running')=>emit(res,{type:'context_window',context:contextSnapshot({categories,count,source,output,window,
+      generated,generatedExact,modelWindow:selected.contextWindow,serverWindow,configuredWindow:selected.configuredContext,
+      compression:fit?.omitted?fit.summarized?'summarized':'trimmed':'none',omitted:fit?.omitted||0,toolReserve:fit?.toolReserve,
+      outputEnforced:fit?limits.outputEnforced:actualLimit>0,role,phase,
+      guard:['llamacpp','ollama'].includes(engine)?localManager?.guardStatus():undefined})});
+    packet();
+    if(engine==='llamacpp') {
+      const {body}=prepareModelRequest(round,provider,options.target,kind);
+      count=await countLlamaPrompt(provider,body,{signal:options.signal||requestSignal});
+      if(count!==null){source='tokenizer';packet();}
+    }
+    const fragment=text=>{
+      generatedBytes+=Buffer.byteLength(text);
+      if(Date.now()-lastUpdate>=450&&!generatedExact){generated=Math.ceil(generatedBytes/3);lastUpdate=Date.now();packet();}
+    };
     researchMetrics.model(options.payload);
-    return generation.model(options.role||'answer',options.retry,
-      telemetry=>researchMetrics.measure('model',()=>modelRound({...options,telemetry})),()=>sendStats()).then(answer=>{
+    try {
+      const answer=await generation.model(role,options.retry,
+        telemetry=>researchMetrics.measure('model',()=>modelRound({...options,telemetry,
+          onContent:text=>{fragment(text);options.onContent?.(text);},onThought:text=>{fragment(text);options.onThought?.(text);},
+          onUsage:usage=>{
+            if(usage.input!==undefined){count=usage.input;source='provider';}
+            if(usage.output!==undefined){generated=usage.output;generatedExact=true;}
+            options.onUsage?.(usage);
+          }})),()=>sendStats());
       researchMetrics.usage(answer.usage);
       return answer;
-    });
+    } finally {packet('last');}
   };
   async function runModel(options) {
     if (!limits) return trackedModel(options);
@@ -735,10 +859,19 @@ async function chatStream(req, res) {
       Object.assign(candidate,caps);
     }
     const contextStart=generation.elapsed();
-    const fitted=fitContext(candidate.messages,candidate.tools,{...limits,output:outputLimit},task?.contextScale||1);
+    let fitted;
+    try {fitted=fitContext(candidate.messages,candidate.tools,{...limits,output:outputLimit},task?.contextScale||1);}
+    catch(error){
+      emit(res,{type:'context_window',context:contextSnapshot({categories:contextBreakdown(candidate.messages,candidate.tools,
+        {attachments:attachmentsCost,results:resultMessages,draft:draftMessage}),window:limits.window,output:outputLimit,
+        modelWindow:selected.contextWindow,serverWindow,configuredWindow:selected.configuredContext,compression:'blocked',
+        outputEnforced:limits.outputEnforced,phase:'last',role:options.role})});
+      throw error;
+    }
     generation.span('context',contextStart);
     candidate.messages=fitted.messages;
-    if (!task) return trackedModel({...options,payload:candidate,signal});
+    const fit={...fitted,output:outputLimit};
+    if (!task) return trackedModel({...options,payload:candidate,signal,fit});
     runner.beforeStep({window:task.limits.window,input:fitted.estimate,inputEstimated:true,
       outputLimit:task.limits.outputEnforced?outputLimit:null,reserve:fitted.toolReserve,omitted:fitted.omitted});
     try {
@@ -751,7 +884,7 @@ async function chatStream(req, res) {
     taskPacket();
     let measured={}, generated=0, reply;
     try {
-      reply=await trackedModel({...options,payload:candidate,
+      reply=await trackedModel({...options,payload:candidate,fit,
         signal,
         onContent:value=>{generated+=estimateTokens(value);options.onContent?.(value);},
         onThought:value=>{generated+=estimateTokens(value);options.onThought?.(value);},
@@ -893,7 +1026,6 @@ async function chatStream(req, res) {
   }
 
   const verificationRequestId=randomUUID();
-  const reviewLabel='Материалы для сверки (данные):';
   async function reviewDraft(draft, required=true) {
     const read=[...evidence.values()].filter(source=>source.excerpt)
       .sort((a,b)=>Number(byUrl.has(b.url))-Number(byUrl.has(a.url))||
@@ -913,7 +1045,7 @@ async function chatStream(req, res) {
         const payload={model:input.model,stream:false,...auxiliaryReasoning,
           messages:[{role:'system',content:reviewInstruction+' Сверь до '+maxClaims+
             ' наиболее существенных фраз только из этого фрагмента. Пиши краткие выдержки. При нехватке опоры отметь unverified.'},
-          {role:'user',content:latestRequest},evidenceMessage(reviewLabel,{date:today,...data,preferredUnavailable}),
+          {role:'user',content:latestRequest},reviewEvidence({date:today,...data,preferredUnavailable}),
           {role:'user',content:'Выполни проверку черновика по формату из инструкции.'}]};
         if(local) {payload.format='json';payload.options={num_predict:output,temperature:0};}
         else {payload.outputTokens=output;if(['gemini','llamacpp'].includes(engine)) payload.format='json';}
@@ -935,6 +1067,12 @@ async function chatStream(req, res) {
     });
     requestSignal.throwIfAborted();
     return result;
+  }
+
+  function reviewEvidence(data) {
+    const message=evidenceMessage('Материалы для сверки (данные):',data);
+    resultMessages.add(message);
+    return message;
   }
 
   function reportConfirmed(claims) {
@@ -1600,6 +1738,7 @@ async function route(req, res) {
     return fail(res,405,'Операция не поддерживается.');
   }
   const staticFiles = {
+    '/src/context-window-ui.mjs':['src/context-window-ui.mjs','text/javascript'],
     '/src/model-control.mjs':['src/model-control.mjs','text/javascript'],
     '/src/model-control-ui.mjs':['src/model-control-ui.mjs','text/javascript'],
     '/model-control.css':['model-control.css','text/css'],
@@ -1831,11 +1970,20 @@ async function route(req, res) {
     }
     return httpJson(res,200,profile);
   }
+  if(req.method==='POST'&&path==='/api/context-window') {
+    if(req.headers['x-dabi-context-window']!=='1')throw err('Откройте индикатор из интерфейса My AI Hub.',403);
+    const controller=new AbortController();
+    res.once('close',()=>controller.abort());
+    const status=await previewContext(await requestJson(req,600000),controller.signal);
+    if(!res.destroyed)httpJson(res,200,status);
+    return;
+  }
   if (req.method === 'GET' && path === '/api/chats') return httpJson(res, 200, { chats });
   if (req.method === 'PUT' && path === '/api/chats') {
     const data = await requestJson(req, 45_000_000);
     if (!Array.isArray(data.chats) || data.chats.length > 500) throw err('Некорректная история чатов.');
     chats = data.chats.map(c => ({ id: safeText(c.id, 80), title: safeText(c.title, 120), createdAt: c.createdAt, updatedAt: c.updatedAt,
+      contextStart:Number.isSafeInteger(c.contextStart)&&c.contextStart>0?Math.min(c.contextStart,c.messages?.length||0):undefined,
       selection: c.selection || null, modelReasoning:cleanChatReasoning(c.modelReasoning),showReasoning:c.showReasoning===false?false:undefined, searchMode:safeSearchMode(c.searchMode), messages: (Array.isArray(c.messages) ? c.messages : []).map(m => ({
         id: safeText(m.id, 80), role: m.role, content: safeText(m.content, 140_000), reasoning: safeText(m.reasoning, 150_000),
         ...(m.role==='assistant'&&m.localFolderAnswer===true?{localFolderAnswer:true}:{}),
@@ -1877,6 +2025,7 @@ async function route(req, res) {
 await loadDisk();
 try {
   localManager=await localModelManager({directory:DATA_DIR,write:atomicWrite,
+    onGuardEvent:event=>console.log(JSON.stringify({component:'Resource Guard',...event})),
     app:()=>({port:PORT,ollama:config.ollamaUrl,search:config.search?.url,providers:config.providers})});
 } catch {
   console.error('Не удалось открыть каталог локальных моделей. Существующие провайдеры доступны.');

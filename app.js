@@ -7,6 +7,7 @@ import { decodeResponseBlock } from './src/response-format.mjs';
 import { workspaceUI } from './src/workspace-ui.mjs';
 import { localFolderUI } from './src/local-folder-ui.mjs';
 import {localManagerUI} from './src/local-model-manager-ui.mjs';
+import {contextWindowUI} from './src/context-window-ui.mjs';
 
 (() => {
   'use strict';
@@ -59,13 +60,33 @@ import {localManagerUI} from './src/local-model-manager-ui.mjs';
     ensureChat:()=>{createChat();return state.chatId;},esc,highlight:highlightCode});
   const localFolder = localFolderUI({root:$('localFolderPanel'),dialog:$('folderConsent'),
     api,jsonOpts,toast,chatId:()=>state.chatId,ensureChat:()=>{createChat();return state.chatId;},saveChat:saveNow});
+  const contextWindow=contextWindowUI({root:$('contextMeter'),read:()=>state.selected&&({...state.selected,
+    busy:state.busy,chatId:state.chatId,draft:$('messageInput').value.trim(),searchMode:state.searchMode,
+    canReset:(getChat()?.messages.length||0)>(getChat()?.contextStart||0),
+    project:workspace.context().projectId,folder:!!localFolder.context(),attachments:state.attachments.map(file=>({
+      tokens:/^image\//i.test(file.mime)?512+Math.ceil(file.data.length/2048):
+        /\.(?:pdf|docx)$/i.test(file.name)?1024:Math.min(32000,Math.ceil((file.size||file.data.length*.75)/3))
+    }))}),preview:(value,signal)=>{
+      const options=jsonOpts('POST',value);options.headers['X-Dabi-Context-Window']='1';
+      return api('/api/context-window',{...options,signal});
+    },openSettings:()=>{
+      closePopups();setContext('model');
+      const el=$('modelSettingsPanel').querySelector('[name="launchContext"],[name="contextWindow"],[name="taskContext"]');
+      const parent=el?.closest('details');if(parent)parent.open=true;
+      el?.focus();
+    },reset:async()=>{
+      const chat=getChat();if(!chat||state.busy)return;
+      chat.contextStart=chat.messages.length;
+      closePopups(true);
+      try {await saveNow();toast('Контекст сброшен. Сообщения сохранены в истории.');} catch {}
+    }});
   async function saveNow() {
     clearTimeout(saveTimer);
     // Use a snapshot to avoid mutated shared state during an in-flight write.
     const snapshot = JSON.stringify({ chats: state.chats });
     saving = saving.catch(()=>{}).then(async()=> { const r=await fetch('/api/chats', { method:'PUT',headers:{'Content-Type':'application/json'},body:snapshot });
       if(!r.ok) throw Error((await r.json()).error || 'Ошибка сохранения переписки'); });
-    try { await saving; } catch(e) {toast(e.message);} return saving;
+    try { await saving; contextWindow.schedule(); } catch(e) {toast(e.message);} return saving;
   }
   function queueSave() { clearTimeout(saveTimer); saveTimer=setTimeout(()=>void saveNow().catch(()=>{}), 620); }
   function currentModel() { return state.selected?.model || ''; }
@@ -85,7 +106,7 @@ import {localManagerUI} from './src/local-model-manager-ui.mjs';
     $('openMobile').setAttribute('aria-expanded', 'true');
     $('closeMobile').focus();
   }
-  const popupTriggers = { modelPopup:'modelTrigger', composerPopup:'composerTrigger' , thinkingPopup:'thinkingTrigger'};
+  const popupTriggers = { modelPopup:'modelTrigger', composerPopup:'composerTrigger' , thinkingPopup:'thinkingTrigger',contextMeterPanel:'contextMeterButton'};
   function closePopups(restoreFocus=false) {
     for (const [panel, trigger] of Object.entries(popupTriggers)) {
       if ($(panel).classList.contains('hidden')) continue;
@@ -381,7 +402,7 @@ import {localManagerUI} from './src/local-model-manager-ui.mjs';
   async function loadModes() {
     const revision=++infoRevision, sel=state.selected;
     state.modelInfo=null;
-    renderCurrentSettings();
+    renderCurrentSettings();contextWindow.schedule({runtime:true});
     if(!sel)return;
     try {
       const info=await getModelInfo(sel);
@@ -400,7 +421,7 @@ import {localManagerUI} from './src/local-model-manager-ui.mjs';
       if(revision!==infoRevision)return;
       state.modelInfo={error:error.message};
     }
-    renderCurrentSettings();
+    renderCurrentSettings();contextWindow.schedule({runtime:true});
   }
   async function getModelInfo(sel) {
     const params = new URLSearchParams({kind:sel.kind,model:sel.model,...(sel.providerId?{id:sel.providerId}:{})});
@@ -579,6 +600,26 @@ function renderCurrentSettings() {
     const draft = modelDrafts.get(key) || { values:{...profile.active}, preset:profile.activePreset };
     modelDrafts.set(key,draft);
     root.insertAdjacentHTML('beforeend',modelInformation(info));
+    if(info.managerModel) {
+      const launch=document.createElement('form');launch.className='model-editor';
+      launch.innerHTML='<label class="field-label">Контекст запуска llama-server, токенов <input name="launchContext" type="number" min="512" max="2097152" required></label>'+
+        '<p class="field-hint">Для применения потребуется перезапуск сервера. Resource Guard проверит увеличение окна до сохранения.</p>'+
+        '<button class="button secondary small" type="submit">Сохранить окно запуска</button>';
+      launch.elements.launchContext.value=info.launchContext;
+      launch.onsubmit=async event=>{
+        event.preventDefault();const submit=launch.querySelector('button');submit.disabled=true;
+        try {
+          const opts=jsonOpts('POST',{action:'launch-context',id:sel.providerId,context:launch.elements.launchContext.valueAsNumber});
+          opts.headers['X-Dabi-Local-Manager']='1';
+          await api('/api/local-models',opts);
+          toast('Окно сохранено. Новые параметры действуют после перезапуска.');
+          if(sameModel(sel,state.selected))await loadModes();
+          else if(launch.isConnected)renderModelEditor(root,sel,await getModelInfo(sel));
+        } catch(error){toast(error.message);}
+        finally {submit.disabled=false;}
+      };
+      root.append(launch);
+    }
     if (!schema.length) return;
     const form = document.createElement('form');
     form.className = 'model-editor';
@@ -665,6 +706,7 @@ function renderCurrentSettings() {
         modelDrafts.set(key,{values:{...result.active},preset:result.activePreset});
         toast('Параметры сохранены.');
         renderQuickReasoning();
+        contextWindow.schedule({runtime:true});
       } catch (error) { toast(error.message); }
       finally {
         profilesInFlight.delete(key);
@@ -1109,13 +1151,14 @@ function renderCurrentSettings() {
     });
   }
   function renderAttachments() {
+    contextWindow.schedule();
     const root=$('attachmentPreview');root.replaceChildren();root.classList.toggle('hidden',!state.attachments.length);
     state.attachments.forEach((a,i)=>{const div=document.createElement('div');div.className='attach-pill';if(a.mime?.startsWith('image/')){const img=document.createElement('img');img.src=a.data;img.alt=a.name;div.append(img);}else{const ico=document.createElement('span');ico.innerHTML=icon('file');div.append(ico);}
       const title=document.createElement('span');title.className='attach-title';title.title=a.name;title.textContent=a.name;
       const remove=document.createElement('button');remove.textContent='×';remove.title='Удалить вложение';remove.onclick=()=>{state.attachments.splice(i,1);renderAttachments();};div.append(title,remove);root.append(div);
     });
   }
-  function resizeInput(){const el=$('messageInput');el.style.height='auto';el.style.height=Math.min(205,Math.max(45,el.scrollHeight))+'px';}
+  function resizeInput(){const el=$('messageInput');el.style.height='auto';el.style.height=Math.min(205,Math.max(45,el.scrollHeight))+'px';contextWindow.schedule();}
   function renderEverything(){renderChats();renderModels();renderConversation();renderAttachments();resizeInput();updateSearchButton();}
   function readAsDataUrl(file){return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=()=>reject(new Error('Не удалось прочитать файл.'));reader.readAsDataURL(file);});}
   const fileActions = new Set();
@@ -1138,6 +1181,7 @@ function renderCurrentSettings() {
     if (state.attachments===attachments) renderAttachments();
   }
   function updateSearchButton(){
+    contextWindow.schedule();
     const settings = state.config?.search;
     const button = $('webSwitch');
     const available = Boolean(settings?.enabled && settings.maxQueries>0);
@@ -1196,15 +1240,16 @@ function renderCurrentSettings() {
       if(c.title==='Новый чат')c.title=(text||m.attachments[0]?.name||'Чат с файлом').replace(/\s+/g,' ').slice(0,52);
     }
     if (pageEnd!==null) pageEnd=null;
+    if((edit||retryIndex!==undefined)&&c.contextStart>=c.messages.length)c.contextStart=c.messages.length-1;
     c.updatedAt=Date.now();c.selection=state.selected;
-    const messages=modelHistory(c.messages);
+    const messages=modelHistory(c.messages.slice(c.contextStart||0));
     const localFolderId=localFolder.context();
     const assistant={id:newId(),role:'assistant',content:'',reasoning:'',sources:[],citationFormat:1,media:[],time:Date.now(),model:currentModel(),activity:{searchRequested:false,searchQueries:[],queriesUsed:0,queryLimit:0,searchError:'',stages:[]}};
     assistant.generationStats=cleanGenerationStats({version:1,status:'running',modelId:currentModel()});
     responseClocks.set(assistant,performance.now());
     if (localFolderId) assistant.localFolderAnswer=true;
     c.messages.push(assistant);
-    state.busy=true;state.streamingId=assistant.id;state.status='Ожидание ответа…';state.controller=new AbortController();updateSendButton();renderChats();renderConversation();
+    state.busy=true;state.streamingId=assistant.id;state.status='Ожидание ответа…';state.controller=new AbortController();contextWindow.schedule();updateSendButton();renderChats();renderConversation();
     const payload={...state.selected,reasoningMode:modelProfile(state.selected).active.reasoningMode||'auto',
       reasoningChoice:chatReasoning()[identity(state.selected)]??null,searchMode:state.searchMode,messages,
       chatId:c.id,workspace:workspace.context(),...(localFolderId?{localFolderId}:{})};
@@ -1239,6 +1284,7 @@ function renderCurrentSettings() {
             }
             break;
           case 'work_event':keepWorkEvent(assistant,packet.event);break;
+          case 'context_window':contextWindow.receive(packet.context);break;
           case 'extension_approval':approvals.set(packet.id,extensionApproval(packet,toast));break;
           case 'extension_approval_closed':approvals.get(packet.id)?.();approvals.delete(packet.id);break;
           case 'metrics': {
@@ -1301,7 +1347,7 @@ function renderCurrentSettings() {
       localFolder.closeConsent();
       for (const close of approvals.values()) close();
       settleWork(assistant);
-      state.busy=false;state.streamingId=null;state.controller=null;state.status='';c.updatedAt=Date.now();updateSendButton();renderChats();patchStreamingMessage(assistant,false);void saveNow().catch(()=>{});
+      state.busy=false;state.streamingId=null;state.controller=null;state.status='';c.updatedAt=Date.now();contextWindow.finish();updateSendButton();renderChats();patchStreamingMessage(assistant,false);void saveNow().catch(()=>{});
       if(payload.kind==='ollama')void refreshOllama();
       else if(state.config?.localModels?.some(model=>model.id===payload.providerId))void loadModes();
     }
@@ -1421,7 +1467,7 @@ function renderCurrentSettings() {
   // Боковые панели, меню, выбор модели.
   const localModels=localManagerUI({dialog:$('localModelsModal'),isBusy:()=>state.busy,
     onChoose:selection=>void selectModel(selection),
-    onCatalog:models=>{if(state.config){state.config.localModels=models;renderModels();}}});
+    onCatalog:models=>{if(state.config){state.config.localModels=models;renderModels();contextWindow.schedule({runtime:true});}}});
   const openLocalModels=()=>{closePopups();closeMobile();localModels.open();};
   $('localModelsButton').onclick=openLocalModels;
   $('modelLocalManage').onclick=openLocalModels;
@@ -1433,6 +1479,7 @@ function renderCurrentSettings() {
   $('modelTrigger').onclick=()=>togglePopup('modelPopup');
   $('thinkingTrigger').onclick=()=>togglePopup('thinkingPopup');
   $('composerTrigger').onclick=()=>togglePopup('composerPopup');
+  $('contextMeterButton').onclick=()=>{togglePopup('contextMeterPanel');contextWindow.render();};
   $('modelSettingsButton').onclick=()=>setContext(contextMode==='model'?'':'model');
   $('workspaceButton').onclick=()=>setContext(['workspace','folder'].includes(contextMode)?'':'workspace');
   $('workspaceTab').onclick=()=>setContext('workspace');

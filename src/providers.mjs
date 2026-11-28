@@ -37,7 +37,7 @@ export function llamaBaseUrl(base) {
   return url.href;
 }
 
-function llamaServerEndpoint(provider,path) {
+export function llamaServerEndpoint(provider,path) {
   const url = new URL(provider.baseUrl);
   url.pathname = url.pathname.replace(/\/v1\/?$/, '') + path;
   return url;

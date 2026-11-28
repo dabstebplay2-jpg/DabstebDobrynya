@@ -131,7 +131,7 @@ export function fitContext(messages,tools,limits,scale=1) {
     }
   }
   const fitted=assemble();
-  return {messages:fitted,estimate:size(fitted),toolReserve,omitted:groups.length-keep.size};
+  return {messages:fitted,estimate:size(fitted),toolReserve,omitted:groups.length-keep.size,summarized:digest.length>0};
 }
 
 export function overflowError(error) {
