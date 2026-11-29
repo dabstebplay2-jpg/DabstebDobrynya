@@ -10,6 +10,7 @@ import {Readable} from 'node:stream';
 import {setTimeout as wait} from 'node:timers/promises';
 import {gzipSync} from 'node:zlib';
 import {createSearchService, publicResultUrl} from '../src/search.mjs';
+import {bareAgentToolCall,provisionalAgentAnswer,visibleAgentAnswer} from '../src/agentic-search.mjs';
 import {createPublicPageFetcher, isPublicAddress} from '../src/public-page.mjs';
 import {extractArticleText, readSearchPagesFast} from '../src/reader.mjs';
 import {storedSources, validateCitations} from '../src/evidence.mjs';
@@ -21,6 +22,18 @@ const page=(host,title,snippet,excerpt='',extra={})=>{
     readStatus:excerpt?'read':'snippet',...extra}])[0];
   return {...row,domain:host,position:1};
 };
+
+test('agent output omits a misplaced reasoning envelope and preserves code examples',()=>{
+  assert.equal(visibleAgentAnswer('Earlier reasoning\n</think>\nFinal Markdown'), 'Final Markdown');
+  assert.equal(visibleAgentAnswer('Visible\n<think>Unfinished'), 'Visible');
+  const example='~~~xml\n<think>example</think>\n~~~';
+  assert.equal(visibleAgentAnswer(example),example);
+  const brokenCall='{\n  "tool": "web_search",\n  "arguments": {"query": unquoted request}\n}';
+  assert.ok(bareAgentToolCall(brokenCall));
+  assert.ok(!bareAgentToolCall('Example tool request:\n\n'+brokenCall));
+  assert.ok(!bareAgentToolCall('~~~json\n'+brokenCall+'\n~~~'));
+  assert.doesNotMatch(provisionalAgentAnswer('A preliminary claim [S01234567, S87654321].',new Map(),'en'),/S01234567|S87654321/u);
+});
 
 test('intent parses bilingual versions, explicit follow-up, facets, and private scope',()=>{
   const ru=webIntent('Можешь найти информацию в сети по тому как собрать персонажа Альтаир после версии 5.9');
@@ -177,6 +190,28 @@ test('provider reports partial, empty, CAPTCHA, rate limit, access denied, timeo
   assert.equal(net,4);
 });
 
+test('agent batches can overlap upstream requests while retaining the original query text',async()=>{
+  const started=[], unblock=Promise.withResolvers(), second=Promise.withResolvers();
+  const service=createSearchService({pause:async()=>{},fetcher:async url=>{
+    const query=new URL(url).searchParams.get('q');
+    started.push(query);
+    if(started.length===1)await unblock.promise;
+    else second.resolve();
+    return Response.json({results:[{url:'https://docs.orionfixture.org/guide',title:'Reference'}]});
+  }});
+  const settings={adapter:'searxng',enabled:true,url:'http://localhost:8080'};
+  const first='Orion 5.4 "standard transport"', next='site:docs.orionfixture.org "Cadenza"';
+  const requests=[first,next].map(query=>service.search(settings,query,undefined,{managed:true,independent:true}));
+  try {
+    const reached=await Promise.race([second.promise.then(()=>true),wait(500).then(()=>false)]);
+    assert.equal(reached,true);
+    assert.deepEqual(started,[first,next]);
+  } finally {
+    unblock.resolve();
+    await Promise.all(requests);
+  }
+});
+
 function fakeTransport(responses) {
   const calls=[];
   const transport=(url,options,callback)=>{
@@ -271,19 +306,25 @@ test('bounded HTML extraction preserves tables, versions, malformed markup and l
 const bind=server=>new Promise(resolve=>server.listen(0,'127.0.0.1',()=>resolve(server.address().port)));
 const apiJson=(res,data)=>res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify(data));
 const passage='Orion Relay version 5.4 supports 64 concurrent connectors with the default transport profile.';
+const firstAgentQueries=['Orion Relay interoperability notes','Orion Relay transport terminology'];
+const followAgentQuery='Cadenza "concurrent connectors" site:docs.orionfixture.org';
+const discovery='The transport implementation for Orion Relay interoperability is internally called Cadenza. This overview does not publish capacity limits.';
 test('HTTP search respects budgets and off, publishes verified Markdown and cancels active stages',
   {timeout:12000},async t=>{
   const searches=[], modelBodies=[];
   let onAudit, onClosed, onSearch, onSearchClosed;
   let blockedMarkdown;
   const search=createServer((req,res)=>{
-    searches.push(new URL(req.url,'http://fixture').searchParams.get('q'));
+    const query=new URL(req.url,'http://fixture').searchParams.get('q');
+    searches.push(query);
     if(onSearch) {
       res.once('close',()=>onSearchClosed());
       onSearch();
       return;
     }
-    apiJson(res,{results:[{title:'Orion Relay documentation version 5.4',url:'https://docs.orionfixture.org/guide',
+    if(firstAgentQueries.includes(query))return apiJson(res,{results:[{title:'Orion Relay interoperability transport terminology',
+      url:'https://docs.orionfixture.org/overview',content:discovery}],unresponsive_engines:[['engine-b','CAPTCHA']]});
+    apiJson(res,{results:[{title:'Orion Relay Cadenza concurrent connectors documentation version 5.4',url:'https://docs.orionfixture.org/guide',
       content:'Orion Relay documents the connector limits and default transport profile.'}],
       unresponsive_engines:[['engine-b','CAPTCHA']]});
   });
@@ -308,6 +349,46 @@ test('HTTP search respects budgets and off, publishes verified Markdown and canc
     }
     if(evidence?.blocks) return apiJson(res,{message:{role:'assistant',content:JSON.stringify({checks:
       evidence.blocks.map(({id})=>({id,status:'supported',reason:'grounded'}))})},done:true});
+    if(body.messages[0]?.content.includes('Ты сам решаешь')&&
+        body.messages.some(row=>row.role==='user'&&row.content.startsWith('Find the supported capacity'))) {
+      const results=body.messages.filter(row=>row.role==='tool').map(row=>JSON.parse(row.content));
+      const call=queries=>apiJson(res,{message:{tool_calls:[{function:{name:'web_search',arguments:{queries}}}]},done:true});
+      if(body.messages.some(row=>row.role==='user'&&row.content.endsWith('Search for Orion cancellation proof.')))
+        return call(['Orion Relay unique cancellation fixture']);
+      if(!results.length)return call([...firstAgentQueries,'api_key=fixture-private-key']);
+      if(results.length===1){
+        assert.ok(results[0].sources.some(source=>source.excerpt?.includes('Cadenza')));
+        assert.ok(!results[0].sources.some(source=>source.excerpt?.includes('64 concurrent')));
+        return call([followAgentQuery,...firstAgentQueries,'one more over budget']);
+      }
+      const result=results[1].sources.find(source=>source.excerpt?.includes('64 concurrent'));
+      assert.ok(result,'followup result must arrive as a native tool response');
+      return apiJson(res,{message:{role:'assistant',content:'## Capacity\n\n'+
+        'Orion Relay supports 64 concurrent connectors in the default transport profile. ['+result.reference+']\n\n'+
+        '| Profile | Capacity |\n| --- | --- |\n| Default | 64 | ['+result.reference+']'},done:true});
+    }
+    const directRequest=body.messages.find(row=>row.role==='user'&&row.content.startsWith('Read this exact page'));
+    if(body.messages[0]?.content.includes('Ты сам решаешь')&&directRequest) {
+      const response=body.messages.find(row=>row.role==='tool');
+      if(!response)return apiJson(res,{message:{tool_calls:[{function:{name:'read_sources',arguments:{
+        references:['https://docs.orionfixture.org/guide','http://127.0.0.1/private']}}}]},done:true});
+      const result=JSON.parse(response.content);
+      const source=result.sources.find(item=>item.excerpt?.includes('64 concurrent'));
+      assert.ok(source);
+      assert.deepEqual(result.rejected,[{index:1,code:'PAGE_REFERENCE_NOT_ALLOWED'}]);
+      if(directRequest.content.includes('and summarize')&&body.tools?.length)
+        return apiJson(res,{message:{role:'assistant',content:'{"tool":"web_search","arguments":{"query": unfinished}}'},done:true});
+      return apiJson(res,{message:{role:'assistant',content:'Orion Relay supports 64 concurrent connectors. ['+source.reference+']'},done:true});
+    }
+    if(body.messages[0]?.content.includes('Ты сам решаешь')&&
+        body.messages.some(row=>row.role==='user'&&row.content.startsWith('Create a project and search for Orion Relay'))) {
+      const result=body.messages.filter(row=>row.role==='tool').map(row=>JSON.parse(row.content))
+        .find(row=>row.sources?.some(source=>source.excerpt?.includes('64 concurrent')));
+      if(!result)return apiJson(res,{message:{tool_calls:[{function:{name:'web_search',arguments:{
+        queries:['Orion Relay connector capacity']}}}]},done:true});
+      const source=result.sources.find(item=>item.excerpt?.includes('64 concurrent'));
+      return apiJson(res,{message:{role:'assistant',content:'Orion Relay supports 64 concurrent connectors. ['+source.reference+']'},done:true});
+    }
     const paragraph=evidence?.materials?.find(row=>typeof row.passage==='string'&&/64 concurrent/u.test(row.passage));
     if(paragraph) return apiJson(res,{message:{role:'assistant',content:JSON.stringify({blocks:[
       {markdown:'## Connector capacity\n\nThe standard profile permits 64 connections at once.',refs:[paragraph.ref]},
@@ -351,7 +432,7 @@ test('HTTP search respects budgets and off, publishes verified Markdown and canc
     "https.get=(url,options,callback)=>{",
     "  const request=new EventEmitter(); request.destroy=error=>request.emit('error',error);",
     "  queueMicrotask(()=>{",
-    "    const response=Readable.from([Buffer.from("+JSON.stringify(html)+")]);",
+    "    const response=Readable.from([Buffer.from(url.pathname==='/overview'?"+JSON.stringify('<main><p>'+discovery+'</p><p>Consult the separate transport reference to determine the connector limits for a profile in use.</p></main>')+":"+JSON.stringify(html)+")]);",
     "    response.statusCode=200; response.socket={remoteAddress:'1.1.1.1'};",
     "    response.headers={'content-type':'text/html'}; callback(response);",
     "  }); return request;",
@@ -393,7 +474,8 @@ test('HTTP search respects budgets and off, publishes verified Markdown and canc
   assert.equal(stats.verified,1);
   assert.equal(stats.rejected,1);
   const saved=await fetch(base+'/api/chats',{method:'PUT',headers:{'content-type':'application/json'},
-    body:JSON.stringify({chats:[{id:'mixed-search',title:'Mixed P03',messages:[]}]})});
+    body:JSON.stringify({chats:[{id:'mixed-search',title:'Mixed P03',messages:[]},
+      {id:'native-mixed-search',title:'Mixed P03.2',messages:[]}]})});
   assert.ok(saved.ok);
   const mixed=await packets(await turn(question+' and create a project.','auto',undefined,
     {chatId:'mixed-search',workspace:{enabled:true}}));
@@ -455,4 +537,66 @@ test('HTTP search respects budgets and off, publishes verified Markdown and canc
   await assert.rejects(pending.text(),{name:'AbortError'});
   await Promise.race([searchClosed,wait(2500).then(()=>{throw Error('Search upstream remained open');})]);
   assert.equal(modelBodies.length,beforeModel);
+
+  onSearch=undefined;
+  const settings=await fetch(base+'/api/preferences',{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify(
+    {search:{enabled:true,readPages:true,url:'http://127.0.0.1:'+searchPort,maxQueries:3,maxResults:5}})});
+  assert.ok(settings.ok);
+  const searchBeforeAgent=searches.length;
+  const modelBeforeAgent=modelBodies.length;
+  const agentic=await packets(await turn('Find the supported capacity of the transport shipped with Orion Relay.','auto',undefined,{searchProtocol:4}));
+  assert.deepEqual(searches.slice(searchBeforeAgent),[...firstAgentQueries,followAgentQuery]);
+  assert.equal(modelBodies.length-modelBeforeAgent,4);
+  const actions=agentic.filter(row=>row.type==='web_action');
+  assert.ok(actions.every(row=>row.origin==='model'));
+  assert.deepEqual(actions[0].rejected,[{index:2,code:'SEARCH_PRIVATE_QUERY'}]);
+  assert.deepEqual(actions[1].rejected.map(row=>row.code),['SEARCH_DUPLICATE','SEARCH_DUPLICATE','SEARCH_LIMIT']);
+  assert.doesNotMatch(JSON.stringify(actions),/fixture-private-key/u);
+  assert.match(agentic.findLast(row=>row.type==='validated_output').text,/\| Default \| 64 \|/u);
+  assert.equal(agentic.find(row=>row.type==='research_metrics').iterations,2);
+  const nativePlain=await packets(await turn('Explain shadows simply.','auto',undefined,{searchProtocol:4}));
+  assert.ok(nativePlain.some(row=>row.type==='validated_output'&&row.text==='Обычный ответ.'));
+  const nativeOff=await packets(await turn('Find the supported capacity of the transport shipped with Orion Relay.','off',undefined,{searchProtocol:4}));
+  assert.ok(nativeOff.some(row=>row.type==='delta'));
+  assert.ok(!nativeOff.some(row=>row.type==='web_action'));
+  const exactPage=await packets(await turn('Read this exact page https://docs.orionfixture.org/guide','auto',undefined,{searchProtocol:4}));
+  assert.equal(exactPage.find(row=>row.type==='web_action').tool,'read_sources');
+  assert.match(exactPage.findLast(row=>row.type==='validated_output').text,/docs\.orionfixture\.org\/guide/u);
+  const savedSources=exactPage.findLast(row=>row.type==='sources').items;
+  const verifyQuestion='Verify this against the saved source.';
+  const historyCheck=await packets(await turn(verifyQuestion,'auto',undefined,{searchProtocol:4,messages:[
+    {role:'user',content:'Read the Orion Relay guide.'},
+    {role:'assistant',content:'Orion Relay supports 64 concurrent connectors.',sources:savedSources},
+    {role:'user',content:verifyQuestion}
+  ]}));
+  assert.ok(!historyCheck.some(row=>row.type==='error'||row.type==='web_action'));
+  assert.match(historyCheck.findLast(row=>row.type==='validated_output').text,/Обычный ответ/u);
+  assert.equal(historyCheck.find(row=>row.type==='research_metrics').route,'model-driven');
+  const recoveredMarkup=await packets(await turn('Read this exact page and summarize it.','auto',undefined,{searchProtocol:4}));
+  assert.equal(recoveredMarkup.filter(row=>row.type==='web_action').length,1);
+  const finalText=recoveredMarkup.findLast(row=>row.type==='validated_output').text;
+  assert.match(finalText,/64 concurrent connectors/u);
+  assert.doesNotMatch(finalText,/unfinished|arguments/u);
+  assert.equal(searches.length-searchBeforeAgent,3);
+
+  const mixedAgent=await packets(await turn('Create a project and search for Orion Relay connector capacity.',
+    'auto',undefined,{searchProtocol:4,chatId:'native-mixed-search',workspace:{enabled:true}}));
+  assert.ok(mixedAgent.some(row=>row.type==='work_event'&&row.event.kind==='workspace_create'&&row.event.state==='completed'));
+  assert.ok(mixedAgent.some(row=>row.type==='web_action'&&row.tool==='web_search'));
+  assert.match(mixedAgent.findLast(row=>row.type==='validated_output').text,/Локальные операции завершены/u);
+
+  const nativeController=new AbortController();
+  const nativeSearchStarted=Promise.withResolvers(), nativeSearchClosed=Promise.withResolvers();
+  onSearch=nativeSearchStarted.resolve;
+  onSearchClosed=nativeSearchClosed.resolve;
+  const nativePending=await turn('Find the supported capacity of Orion Relay. Search for Orion cancellation proof.',
+    'auto',nativeController.signal,{searchProtocol:4});
+  try {
+    await Promise.race([nativeSearchStarted.promise,wait(2500).then(()=>{throw Error('Model search was not dispatched');})]);
+    nativeController.abort();
+    await assert.rejects(nativePending.text(),{name:'AbortError'});
+    await Promise.race([nativeSearchClosed.promise,wait(2500).then(()=>{throw Error('Model search upstream remained open');})]);
+  } finally {
+    nativeController.abort();
+  }
 });

@@ -1287,6 +1287,7 @@ function renderCurrentSettings() {
           trigger.type='button';
           trigger.className='media-open inline-image-open';
           trigger.setAttribute('aria-label','Увеличить изображение');
+      ['До первого веб-инструмента',formatDuration(stats.search?.firstToolMs)],
           trigger.dataset.mediaSrc=url;
           trigger.dataset.mediaSource=onlyLink(message.media?.find(item=>item.url===url)?.sourceUrl);
           image.replaceWith(trigger);
@@ -1492,7 +1493,7 @@ function renderCurrentSettings() {
     c.messages.push(assistant);
     state.busy=true;state.streamingId=assistant.id;state.status='Ожидание ответа…';state.controller=new AbortController();contextWindow.schedule();updateSendButton();renderChats();renderConversation();
     const payload={...state.selected,reasoningMode:modelProfile(state.selected).active.reasoningMode||'auto',
-      reasoningChoice:chatReasoning()[identity(state.selected)]??null,searchMode:state.searchMode,searchProtocol:3,messages,
+      reasoningChoice:chatReasoning()[identity(state.selected)]??null,searchMode:state.searchMode,searchProtocol:4,messages,
       chatId:c.id,workspace:workspace.context(),...(localFolderId?{localFolderId}:{})};
     const controller=state.controller;
     const timer=setInterval(()=>{

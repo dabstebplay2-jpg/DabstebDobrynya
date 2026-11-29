@@ -312,6 +312,7 @@ export function versionMatches(found, requested, relation) {
 }
 
 const instructionLike = /(?:ignore|disregard|forget|override).{0,75}(?:instructions|prompt|system)|(?:игнорируй|забудь|игнорировать).{0,75}(?:инструкци|промпт|систем)|^\s*(?:system|assistant|user|developer)\s*:/iu;
+export const safeWebPassages=text=>text.split(/\n+/u).filter(line=>!instructionLike.test(line)).join('\n');
 export const webExcerptFocus = {
   version:'версия изменения обновление version patch changes updates release',
   equipment:'оружие конус реликвии набор экипировка weapon equipment light cone relic set',

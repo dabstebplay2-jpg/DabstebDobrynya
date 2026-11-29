@@ -90,7 +90,8 @@ export function rankResults(items, query, options = {}) {
       if (title || snippet) matched++;
       score += (title ? 3 + 2 * titleRarity.get(term) : 0) + (snippet ? 1 : 0);
     }
-    return {item,score:score + matched * 2 + sourceWeight(item,options) + Math.min(0,readPriority(item))*6,matched};
+    const contextual=(options.contextTerms||[]).filter(term=>matchesTerm(term,titleWords)||matchesTerm(term,snippetWords)).length;
+    return {item,score:score + matched * 2 + Math.min(contextual,7)*.35 + sourceWeight(item,options) + Math.min(0,readPriority(item))*6,matched};
   });
   const best = candidates.reduce((max, candidate) => Math.max(max, candidate.matched), 0);
   const minimum = !terms.length ? 0 : best <= 1 ? 1 : Math.max(2, Math.ceil(best * 0.6));
@@ -224,17 +225,23 @@ export function createSearchService({fetcher=fetch,clock=Date.now,pause=delay}={
     const id=key(settings);
     if(!endpoints.has(id)){
       if(endpoints.size>=16)endpoints.delete(endpoints.keys().next().value);
-      endpoints.set(id,{pending:Promise.resolve(),last:0,healthy:new Map(),engines:new Map(),cache:new Map(),health:null});
+      endpoints.set(id,{pending:Promise.resolve(),gate:Promise.resolve(),lanes:[Promise.resolve(),Promise.resolve()],
+        nextLane:0,last:0,healthy:new Map(),engines:new Map(),cache:new Map(),health:null});
     }
     return endpoints.get(id);
   };
   async function request(state,adapter,settings,query,signal,options) {
     const now=clock();
-    const remaining=Math.max(0,state.last+120-now);
-    if(remaining)await pause(remaining,null,{signal});
-    state.last=clock();
     const engines=state.engines.size?[...state.healthy].filter(([name,at])=>!state.engines.has(name)&&at>now-600000).map(([name])=>name):[];
     for(let attempt=0;;attempt++){
+      const slot=state.gate.catch(()=>{}).then(async()=>{
+        signal?.throwIfAborted();
+        const remaining=Math.max(0,state.last+120-clock());
+        if(remaining)await pause(remaining,null,{signal});
+        state.last=clock();
+      });
+      state.gate=slot;
+      await slot;
       options.onRequest?.();
       try {
         const timeout=AbortSignal.timeout(4200);
@@ -256,7 +263,8 @@ export function createSearchService({fetcher=fetch,clock=Date.now,pause=delay}={
     },
     search(settings,query,signal,options={}){
       const adapter=searchAdapter(settings), state=endpoint(settings);
-      const run=state.pending.catch(()=>{}).then(async()=>{
+      const lane=options.independent?state.nextLane++%state.lanes.length:null;
+      const run=(lane===null?state.pending:state.lanes[lane]).catch(()=>{}).then(async()=>{
         signal?.throwIfAborted();
         const now=clock();
         const signature=JSON.stringify([query.normalize('NFKC').trim().toLowerCase().replace(/\s+/gu,' '),options.language||settings.language||'all',options.freshnessDays||0,
@@ -308,7 +316,8 @@ export function createSearchService({fetcher=fetch,clock=Date.now,pause=delay}={
           return {...result,items:[]};
         }
       });
-      state.pending=run;
+      if(lane===null)state.pending=run;
+      else state.lanes[lane]=run;
       return run;
     }
   };

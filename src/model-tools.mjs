@@ -2,19 +2,22 @@
 // enforces the per-answer query budget and executes the selected tool.
 export const queryLimit = value => Math.max(0, Math.min(10, Number.isFinite(Number(value)) ? Math.floor(Number(value)) : 3));
 
-export function searchTool(remaining) {
+export function searchTool(remaining, agentic=false) {
   return {
     type: 'function',
     function: {
       name: 'web_search',
-      description: `Search the web when asked, including agreement to an earlier offer to look something up, or when current or uncertain facts need checking. Up to ${remaining} distinct queries remain. Match the latest topic. For fact checks, target known primary sources with a site: filter.`,
+      description: agentic?`Search the public web using your own queries. Batch independent queries. ${remaining} distinct queries remain. If evidence is insufficient, narrow the next query to what is missing.`:
+        `Search the web when asked, including agreement to an earlier offer to look something up, or when current or uncertain facts need checking. Up to ${remaining} distinct queries remain. Match the latest topic. For fact checks, target known primary sources with a site: filter.`,
       parameters: {
         type: 'object',
         properties: {
           queries: { type: 'array', description: 'Short distinct search queries. Preserve unfamiliar names and versions. The runtime executes only the remaining number of unique queries.', items: { type: 'string' }, minItems: 1, maxItems: 10 },
           purpose: { type: 'string', description: 'Why searching is useful; short explanation, in the user language.' },
           preferredDomains: { type: 'array', items: { type: 'string' }, description: 'Domains of primary sources explicitly requested by the user or known to publish the original material.' },
-          freshnessDays: { type: 'integer', minimum: 1, maximum: 365, description: 'Requested age in days for time-sensitive news. Omit for general research.' }
+          freshnessDays: { type: 'integer', minimum: 1, maximum: 365, description: 'Requested age in days for time-sensitive news. Omit for general research.' },
+          ...(agentic?{language:{type:'string',maxLength:16,pattern:'^(?:all|[a-z]{2,3}(?:-[A-Za-z]{2,4})?)$'},
+            maxResults:{type:'integer',minimum:1,maximum:10},readTopResults:{type:'boolean',description:'Read top results automatically unless false.'}}:{})
         },
         required: ['queries']
       }
@@ -22,11 +25,13 @@ export function searchTool(remaining) {
   };
 }
 
-export function readSourcesTool() {
+export function readSourcesTool(agentic=false) {
   return { type:'function', function:{ name:'read_sources',
-    description:'Read pages or retrieve a focused excerpt of a previously read page by its reference. No new search query is issued.',
+    description:agentic?'Read public pages by source ID or public URL in a batch. Use focus to find relevant passages, or offset for the next section.':
+      'Read pages or retrieve a focused excerpt of a previously read page by its reference. No new search query is issued.',
     parameters:{type:'object',properties:{references:{type:'array',minItems:1,maxItems:6,items:{type:'string'}},
-      focus:{type:'string',maxLength:180,description:'Terms or heading for the section to retrieve'}},required:['references']} } };
+      focus:{type:'string',maxLength:180,description:'Terms or heading for the section to retrieve'},
+      ...(agentic?{offset:{type:'integer',minimum:0,maximum:179999}}:{})},required:['references']} } };
 }
 
 export function publishSectionTool() {

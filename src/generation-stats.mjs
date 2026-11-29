@@ -157,7 +157,8 @@ export function cleanGenerationStats(raw) {
     phases:pick(raw.phases,phases,number),calls,tools:pick(raw.tools,['calls','success','errors','retries'],count),
     ...(raw.execution?{execution:pick(raw.execution,['attempted','executed','successful','failed','blocked','usefulRepeats','repeated','finalCalls','remaining'],count)}:{}),
     issues:pick(raw.issues,issueNames,count),search:pick(raw.search,['searchQueries','found','read','retries','webRequests','foundRaw','filtered',
-      'failedReads','searchCacheHits','pageCacheHits','evidence','verified','rejected','firstSearchMs','publishedBlocks','repaired'],count)};
+      'failedReads','searchCacheHits','pageCacheHits','evidence','verified','rejected','firstSearchMs','firstToolMs',
+      'iterations','resultBytes','publishedBlocks','repaired'],count)};
 }
 
 export function summarizeGeneration(stats) {
