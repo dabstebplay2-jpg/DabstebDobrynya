@@ -85,25 +85,25 @@ function getPage(url, record, signal, transport) {
       }
       if (status!==200) {
         response.destroy();
-        reject(Object.assign(Error('HTTP '+status),{unavailable:true}));
+        reject(Object.assign(Error('HTTP '+status),{unavailable:true,code:'PAGE_HTTP_'+status}));
         return;
       }
       const type=String(headers['content-type'] || '').toLowerCase();
       if (!/^(?:text\/(?:html|plain)|application\/xhtml\+xml)(?:\s*;|$)/u.test(type)) {
         response.destroy();
-        reject(Error('Страница не текстовая.'));
+        reject(Object.assign(Error('Страница не текстовая.'),{code:'PAGE_CONTENT_TYPE'}));
         return;
       }
       const max=850_000;
       if (Number(headers['content-length'])>max) {
-        request.destroy(Error('Страница слишком большая.'));
+        request.destroy(Object.assign(Error('Страница слишком большая.'),{code:'PAGE_SIZE'}));
         return;
       }
       let size=0;
       const chunks=[];
       response.on('data',chunk=>{
         size+=chunk.length;
-        if (size>max) request.destroy(Error('Страница слишком большая.'));
+        if (size>max) request.destroy(Object.assign(Error('Страница слишком большая.'),{code:'PAGE_SIZE'}));
         else chunks.push(chunk);
       });
       response.on('end',()=>{
@@ -120,7 +120,10 @@ function getPage(url, record, signal, transport) {
           try {decoder=new TextDecoder(charset);}
           catch {decoder=new TextDecoder();}
           resolve({body:decoder.decode(buffer),type,finalUrl:url.href});
-        } catch(error) {reject(error);}
+        } catch(error) {
+          if(error?.code==='ERR_BUFFER_TOO_LARGE')error.code='PAGE_SIZE';
+          reject(error);
+        }
       });
       response.on('error',reject);
     });

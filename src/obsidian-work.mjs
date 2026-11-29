@@ -83,6 +83,7 @@ function result(message) {
   const status=message.generationStats?.status;
   if (status==='running'||status==='cancelled') return 'cancelled';
   if (status==='failed') return 'failed';
+  if (status==='partial') return 'partial';
   if (status==='paused') return 'limited';
   if (message.activity?.searchError || message.warning || workEntries(message).some(event=>event.state==='partial'||
     event.kind==='verify'&&['error','cancelled'].includes(event.state))) return 'partial';

@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-import {searchTerms, matchesTerm, isListing, readPriority, requestedSource} from './search.mjs';
+import {searchTerms, matchesTerm, isListing, publicResultUrl, readPriority, requestedSource} from './search.mjs';
 import {equivalentSearchTerm} from './search-intent.mjs';
 import {literalPassage, sourceLink} from './evidence.mjs';
 import {strictPlannerJson} from './model-tools.mjs';
@@ -29,6 +29,11 @@ const aspectRules = [
   ['team', 'Состав команды', /команд|отряд|напарник|\b(?:team|party|companions)\b/iu]
 ];
 const generic = new Set(searchTerms('версия версии версиях патч после перед начиная позднее для обновление последний latest version patch after before current текущая актуальная документация documentation docs release releases официальная официальный official software how to guide гайд как билд build сборка сборку собрать персонаж персонажа character новости новостей news today сегодня this week неделя неделе неделей сравни сравните сравнение сравнить compare comparison recommend best and vs versus or или и давай расскажи объясни мне нужно какой какая какие что нужно включить флаг нужен нужен ли официальную документацию свежие свежих эту этой за про официальный информацию характеристики процессора многопользовательской записи'));
+const identityLead = /^(?:кто (?:так(?:ой|ая|ое|ие)\s+)?|что (?:такое|ты знаешь (?:про|о|об)|известно (?:про|о|об))\s+|who (?:is|was|are)\s+|what (?:is|was|do you know about)\s+|расскажи (?:про|о|об)\s+)/iu;
+const topicMarker = /^(?:персонаж\p{L}*|компани\p{L}*|проект\p{L}*|character|company|project)\s+/iu;
+const leadingName = /^\p{Lu}[\p{L}\p{M}\p{N}'’.-]*(?:\s+(?:(?:de|van|von|да|де)\s+)?\p{Lu}[\p{L}\p{M}\p{N}'’.-]*){0,5}/u;
+const referencesBack = /^(?:(?:а|и|теперь|what about|and|now)\s+)?(?:после|до|в\s+версии|для\s+версии|after|before|in\s+version)\s+|^(?:(?:а|и|теперь|and|what about)\s+)(?:.*(?<!\p{L})(?:ей|ему|е[её]|его|них|него|не[её]|этот|эта|этой|тот|them|her|him|it|these)(?!\p{L})|(?:какие\s+(?:есть\s+)?)?(?:альтернативы|alternatives|options)(?!\p{L}))/iu;
+const correctionLead = /^(?:я имел[аи]? в виду|точнее|исправление|i meant|actually i meant)\s+/iu;
 const timestamp = /(?:сегодня|свеж|актуальн|сейчас|что нового|текущ|этой неделе|\b(?:today|latest|current|this week|recent|breaking)\b)/iu;
 const freshDays = text => /сегодня|\btoday\b/iu.test(text) ? 1 : timestamp.test(text) ? 7 : 0;
 const phrase = text => searchTerms(text).join(' ');
@@ -44,8 +49,17 @@ function cleanQuery(text) {
     .replace(/(?:^|\s)![\w.-]+/g, ' ').replace(/\s+/gu, ' ').trim().slice(0, 300);
 }
 
-function anchorsFor(text) {
+function anchorsFor(text, enhanced=false) {
   const named = [...text.matchAll(/[«“"]([^»”"\n]{2,60})[»”"]/gu)].map(row => row[1]);
+  if (enhanced) {
+    const normalized=text.replace(correctionLead,'').replace(requestLead,'');
+    const described=normalized.replace(identityLead,'');
+    const afterMarker=described.replace(topicMarker,'');
+    const start=described!==normalized||afterMarker!==described||correctionLead.test(text)?afterMarker:
+      normalized.match(/(?:персонаж\p{L}*|character|продукт\p{L}*|product)\s+(.+)$/iu)?.[1];
+    const known=start?.match(leadingName)?.[0]?.replace(/[.,!?]+$/u,'');
+    if (known || named.length) return [...new Set([...named,...(known?[known]:[])])].slice(0,4);
+  }
   const category = text.match(/(?:персонаж\p{L}*|продукт\p{L}*|character|product)\s+([\p{L}][\p{L}\p{N}-]{2,40})/iu)?.[1];
   if (named.length || category) return [...new Set([...named, ...(category ? [category] : [])])].slice(0, 4);
   const reduced = text.replace(requestLead, '').replace(/^(?:а |и |теперь |what about |and |now )/iu, '')
@@ -62,28 +76,50 @@ function anchorsFor(text) {
   }).slice(0, 4);
 }
 
-export function webIntent(question, {previous = '', forced = false, privateTurn = false, safe = value => value} = {}) {
-  const query = cleanQuery(safe(question));
-  const inherits = !privateTurn && followup.test(query) && !!previous && webRequest.test(previous) && !webRequest.test(query);
+export function webIntent(question, {previous = '', forced = false, privateTurn = false, safe = value => value, enhanced = false} = {}) {
+  const sanitized = safe(question);
+  const explicitUrl=sanitized.match(/https?:\/\/[^\s<>"»]+/iu)?.[0];
+  const directUrl = enhanced && !privateTurn && explicitUrl && !sensitive.test(sanitized) ?
+    publicResultUrl(explicitUrl.replace(/[.,!?]{1,2}$/u,'')) : '';
+  const query = cleanQuery(sanitized) || (directUrl ? 'Analyze the page' : '');
+  const inherits = !privateTurn && !!previous && (enhanced ? referencesBack.test(query) &&
+    (webRequest.test(previous)||identityLead.test(previous)||timestamp.test(previous)||versionsIn(previous).length>0) :
+    followup.test(query) && webRequest.test(previous) && !webRequest.test(query));
   const prior = inherits ? cleanQuery(safe(previous)) : '';
-  const relevantContext = prior ? anchorsFor(prior).slice(0, 3) : [];
+  const relevantContext = prior ? anchorsFor(prior,enhanced).slice(0, 3) : [];
   const combined = [query, ...relevantContext].join(' ');
   const versions = versionsIn(query).length ? versionsIn(query) : versionsIn(prior);
   const language = /\p{Script=Cyrillic}/u.test(query) ? 'ru' : /[a-z]/i.test(query) ? 'en' : 'all';
   const category = categories.find(([, match]) => match.test(query))?.[0] ||
     categories.find(([, match]) => match.test(prior))?.[0] || 'fact';
-  const entities = (relevantContext.length && /^(?:а |теперь |what about |now )(?:после|до|для версии|в версии|after|before|in version)(?=\s|$)/iu.test(query) ?
-    [] : anchorsFor(query));
+  const entities = relevantContext.length&&enhanced ? [] : (relevantContext.length && /^(?:а |теперь |what about |now )(?:после|до|для версии|в версии|after|before|in version)(?=\s|$)/iu.test(query) ?
+    [] : anchorsFor(query,enhanced));
   const builds = category === 'guide' && /билд|персонаж|сборк|\b(?:build|character)\b/iu.test(combined+' '+prior);
+  const namedQuestion=enhanced&&identityLead.test(query)&&leadingName.test(query.replace(identityLead,'').replace(topicMarker,''));
   const facets = builds ? aspectRules.map(([id, label]) => ({id, label})) : [{id:'core',label:'Ответ на запрос'}];
+  if(enhanced&&builds&&versions.length)facets.unshift({id:'version',label:'Изменения версии'});
+  if(namedQuestion&&facets.length===1)facets[0]={id:'identity',label:'Кто или что это и в каком контексте'};
+  if(enhanced&&category==='documentation'&&/установ|настро|install|configur/iu.test(query))
+    facets.push({id:'setup',label:'Установка и настройка'});
+  if(enhanced&&category==='comparison'){
+    const focus=query.match(/\s+(?:с акцентом на|по части|по |in terms of|focusing on|with respect to)\s*(.{4,110})/iu)?.[1];
+    if(focus)facets.push({id:'focus',label:focus.replace(/[.?!]+$/u,'')});
+  }
   if (category === 'comparison') for (const name of entities) facets.push({id:'subject-' + facets.length,label:name});
-  const days = freshDays(query) || (category === 'news' && !/\b20\d\d\b/u.test(query) ? 7 : 0);
-  return {question:query, privateTurn, enabled:!!query && !noWeb.test(question),
-    immediate:forced || webRequest.test(query) || !!prior || days > 0 && !privateTurn,
-    language, category, entities:entities.length ? entities : relevantContext, aliases:[], context:relevantContext,
+  const days = enhanced&&['documentation','guide'].includes(category)&&
+    !/сегодня|недел|обновлен|\b(?:today|last week|recent changes)\b/iu.test(query)?0:
+    freshDays(query) || (category === 'news' && !/\b20\d\d\b/u.test(query) ? 7 : 0);
+  const route=directUrl?'direct':webRequest.test(query)?'explicit':forced?'forced':prior?'followup':
+    days>0?'current':enhanced&&versions.length?'version':namedQuestion||enhanced&&correctionLead.test(query)?'entity':
+    enhanced&&category==='comparison'?'comparison':enhanced&&category==='documentation'?'documentation':'ordinary';
+  return {question:query, privateTurn, enhanced, directUrl, route, enabled:!!query && !noWeb.test(question),
+    selfContained:enhanced&&route==='ordinary'&&/^(?:объясни|объясните|вычисли|реши|переведи|explain|calculate|solve|translate)\b|^(?:объясни|объясните|вычисли|реши|переведи)\s/iu.test(query),
+    immediate:enhanced ? route!=='ordinary'&&(!privateTurn||forced||route==='explicit') :
+      forced || webRequest.test(query) || !!prior || days > 0 && !privateTurn,
+    language, category, entities:directUrl?[]:entities.length ? entities : relevantContext, aliases:[], context:relevantContext,
     versions, days, refresh:days > 0 || /перепроверь|обнови поиск|\brefresh\b/iu.test(query),
     versionRelation:/после|after|since|newer than/iu.test(query) ? 'after' : /до версии|before/iu.test(query) ? 'before' : 'specified',
-    facets, ambiguity:entities.length === 1 && category !== 'comparison' && searchTerms(entities[0]).length === 1 ? 'possible' : 'open'};
+    facets, ambiguity:entities.length === 1 && category !== 'comparison' && (namedQuestion||searchTerms(entities[0]).length === 1) ? 'possible' : 'open'};
 }
 
 function equivalentQuery(left, right) {
@@ -108,14 +144,17 @@ export function planWebQueries(intent, max, depth) {
     const qualifier=intent.versionRelation==='after'?(intent.language==='ru'?'после версии':'after version'):
       intent.versionRelation==='before'?(intent.language==='ru'?'до версии':'before version'):'';
     add([intent.entities[0],guideWord,...(intent.versions.length?[qualifier,...intent.versions]:[])].filter(Boolean).join(' '));
-  } else add([initialText, ...intent.context].join(' '));
+  } else {
+    const nameOnly=intent.enhanced&&intent.route==='entity'&&intent.entities.length===1;
+    add(nameOnly?intent.entities[0]:[initialText, ...intent.context].join(' '));
+  }
   if (complex && !intent.privateTurn && intent.entities.length) {
     if (intent.category==='documentation') add([...intent.entities,...intent.versions,'documentation reference'].join(' '));
     else if (intent.category === 'comparison' && intent.entities.length > 1) {
       const details=initialText.split(/\s+(?:по|при|для|for|on|when|regarding)\s+/iu).slice(1).join(' ');
       intent.entities.forEach(entity=>add([entity,details||intent.entities.filter(name=>name!==entity).join(' ')].join(' ')));
     }
-    else add(intent.entities.join(' ') + (intent.language === 'ru' ? ' ' + (intent.facets.length > 1 ? 'сборка гайд' : 'обзор') :
+    else if (!intent.enhanced || guides || intent.category==='research') add(intent.entities.join(' ') + (intent.language === 'ru' ? ' ' + (intent.facets.length > 1 ? 'сборка гайд' : 'обзор') :
       intent.facets.length > 1 ? ' build guide' : ' overview'));
   }
   if (!initial.length) add(intent.question);
@@ -125,6 +164,21 @@ export function planWebQueries(intent, max, depth) {
 }
 
 const siteGroup = host => host.split('.').slice(/\.(?:co|com|org|net)\.[a-z]{2}$/u.test(host) ? -3 : -2).join('.');
+export function assessWebSource(source, intent, now=Date.now()) {
+  const url=new URL(source.url);
+  const details=[source.title||'',source.snippet||''].join(' ');
+  const document=/\/(?:docs?|documentation|reference|manual|release[-_]?notes)(?:\/|$)|\b(?:official documentation|official announcement|release notes)\b|официальн\p{L}+\s+документац/iu.test(url.pathname+' '+details);
+  const requested = !!source.direct || requestedSource(source.url,{domains:intent.domains||[]});
+  const community=/\/(?:forum|forums|threads|discussions|community|comments)(?:\/|$)|\b(?:rumou?r|leaks?|unconfirmed|forum)\b|слух|утечк/iu.test(url.pathname+' '+details);
+  const date=Date.parse(source.datePublished||source.dateModified||source.published||'');
+  const age=(now-date)/86400000;
+  const fresh=!!intent.days&&Number.isFinite(age)&&age>=0&&age<=intent.days;
+  const version=!!source.version;
+  const kind=requested?'requested':document?'documentation':community?'community':'secondary';
+  return {kind,requested,fresh,version,score:Number(requested)*4+Number(document)*3+
+    Number(fresh)*2+Number(version)*2+Number(!!source.excerpt)-Number(community)*2-Number(isListing(source))*2};
+}
+
 const scopeStop = new Set([...generic,...searchTerms('лучший лучшие лучшие гайд guide советы описание персонажей reddit youtube related gameplay game игры игра source sources page wiki community гайды лучший рейти рейтинг russian english рус языке игры')]);
 function signalTerms(text) {
   return searchTerms(text).filter(word => !scopeStop.has(word) && !/^\d/u.test(word));
@@ -198,7 +252,7 @@ export function resolveWebEntities(intent, sources, previous = []) {
     const old = previous.find(row => row.name === name);
     const locked = intent.ambiguity === 'possible' && ['guide','fact','recommendation'].includes(intent.category) &&
       best && (!competing || best.strength >= competing.strength+3);
-    const bareAmbiguity=intent.ambiguity==='possible' && intent.category==='fact' && !locked && titleContexts.size>=3;
+    const bareAmbiguity=searchTerms(name).length===1 && intent.ambiguity==='possible' && intent.category==='fact' && !locked && titleContexts.size>=3;
     return {name, scope:locked ? best.scope : '', aliases:locked ? [best.scope] : [],
       status:locked ? 'locked' : bareAmbiguity || intent.ambiguity === 'possible' && competing && best.strength < competing.strength+3 ? 'ambiguous' : 'open',
       alternatives:bareAmbiguity?[...titleContexts.keys()].slice(0,3).map(name=>({name,domains:1})) :
@@ -207,6 +261,7 @@ export function resolveWebEntities(intent, sources, previous = []) {
   });
 }
 
+const sourceRank = source => source.relevance + (source.quality?.score||0);
 export function rankWebSources(intent, sources, entities = [], now = Date.now()) {
   const terms = [...new Set(intent.entities.flatMap(searchTerms))];
   const queryWords = searchTerms(intent.question).filter(word => !generic.has(word));
@@ -222,17 +277,18 @@ export function rankWebSources(intent, sources, entities = [], now = Date.now())
     const preferred = requestedSource(source.url,{domains:intent.domains || []});
     const competing = entities.some(entity=>entity.scope && !hasAnchor(text,entity.scope) &&
       entity.alternatives.some(row=>row.name!==entity.scope && hasAnchor(source.title,row.name)));
-    const topical = (!intent.restrictDomains || preferred) && !competing && (terms.length ? termsInPage >= Math.min(2,terms.length) ||
+    const topical = source.direct || (!intent.restrictDomains || preferred) && !competing && (terms.length ? termsInPage >= (intent.enhanced&&intent.category!=='comparison' ? Math.max(1,Math.floor(terms.length*0.75)) : Math.min(2,terms.length)) ||
       intent.entities.some(name => hasAnchor(text,name)) : !queryWords.length || overlap(intent.question,text)>0);
     const guideTitle = intent.facets.length>1 && intent.category==='guide' ?
       2*intent.facets.filter(aspect=>coversFacet(aspect,source.title)).length : 0;
     const score = termsInTitle*5 + termsInPage*2 + overlap(queryWords.join(' '),text) + Number(scope)*5 + guideTitle +
       Number(version)*4 + Number(dated)*3 + Number(preferred)*2 + readPriority(source) -
       Number(isListing(source))*3 + 1/(source.position || 1);
-    return {...source, preferred, relevance:Math.round(score*10)/10, topical, scope, version,
+    const quality=intent.enhanced?assessWebSource({...source,version},intent,now):undefined;
+    return {...source, quality, preferred, relevance:Math.round(score*10)/10, topical, scope, version,
       subjects:intent.entities.filter(name=>hasAnchor(text,name))};
-  }).filter(source => source.topical && readPriority(source) >= 0)
-    .sort((a,b) => b.relevance-a.relevance);
+  }).filter(source => source.topical && (source.direct || readPriority(source) >= 0))
+    .sort((a,b) => sourceRank(b)-sourceRank(a));
   const unique = [], hosts = new Map();
   for (const row of rows) {
     if (unique.some(source => source.url === row.url ||
@@ -244,7 +300,7 @@ export function rankWebSources(intent, sources, entities = [], now = Date.now())
     unique.push({...row, relevance:row.relevance - count*4, domain:new URL(row.url).hostname});
     hosts.set(host,count+1);
   }
-  return unique.sort((a,b) => b.relevance-a.relevance);
+  return unique.sort((a,b) => sourceRank(b)-sourceRank(a));
 }
 
 export function versionMatches(found, requested, relation) {
@@ -256,14 +312,25 @@ export function versionMatches(found, requested, relation) {
 }
 
 const instructionLike = /(?:ignore|disregard|forget|override).{0,75}(?:instructions|prompt|system)|(?:игнорируй|забудь|игнорировать).{0,75}(?:инструкци|промпт|систем)|^\s*(?:system|assistant|user|developer)\s*:/iu;
-const coversFacet = (aspect, text) => aspect.id==='core' || (aspect.id.startsWith('subject-') ? hasAnchor(text,aspect.label) :
+export const webExcerptFocus = {
+  version:'версия изменения обновление version patch changes updates release',
+  equipment:'оружие конус реликвии набор экипировка weapon equipment light cone relic set',
+  stats:'характеристики показатели скорость крит пробитие stats speed SPD attributes critical ATK',
+  team:'отряд команда союзник team party allies formation',
+  identity:'персонаж оперативник профиль character operator profile role affiliation',
+  setup:'установка настройка команды install setup configuration env commands'
+};
+const coversFacet = (aspect, text) => aspect.id==='core' || (aspect.id==='identity'&&/\p{L}{4,}/u.test(text)) ||
+  (aspect.id==='version'&&/\b(?:version|patch|change|update|added)|патч|верси|измен|обновл/iu.test(text)) ||
+  (aspect.id==='setup'&&/\b(?:install|setup|configuration|configur)\w*|установ|настро|параметр/iu.test(text)) ||
+  (aspect.id==='focus'&&overlap(aspect.label,text)>=Math.min(2,searchTerms(aspect.label).length)) || (aspect.id.startsWith('subject-') ? hasAnchor(text,aspect.label) :
   aspectRules.find(([id])=>aspect.id===id)?.[2].test(text));
 
 function passageRows(source, intent) {
   const read = !!source.excerpt;
   const text = read ? source.excerpt : source.snippet;
   if (!text) return [];
-  const lines = text.split(/\n+|(?<=[.!?])(?=\s*[А-ЯЁA-Z])/u)
+  const lines = (intent.enhanced ? text.split(/\n+/u) : text.split(/\n+|(?<=[.!?])(?=\s*[А-ЯЁA-Z])/u))
     .flatMap(line=>line.match(/.{1,400}/gu)||[]).map(line=>line.trim()).filter(Boolean);
   const rows = [];
   for (let i=0; i<lines.length; i++) {
@@ -279,16 +346,16 @@ function passageRows(source, intent) {
     const dated = source.datePublished || source.dateModified || '';
     const age = (Date.now()-Date.parse(dated))/86400000;
     const anchors=intent.entities.filter(name=>hasAnchor(fragment,name)).length;
-    const score = aspects.length*2 + overlap(intent.question,fragment)*2 + Number(version)*3 + Number(i<2) + anchors*3;
+    const score = (source.quality?.score||0) + aspects.length*2 + overlap(intent.question,fragment)*2 + Number(version)*3 + Number(i<2) + anchors*3;
     rows.push({sourceId:source.reference, evidenceId:'E'+digest(source.url+'\n'+fragment), url:source.url,
-      title:source.title, domain:source.domain, published:source.datePublished || source.published || '',
+      title:source.title, domain:source.domain, quality:source.quality?.kind, published:source.datePublished || source.published || '',
       retrieved:source.retrieved || '', entities:intent.entities.filter(name=>hasAnchor(sourceText(source),name)),
       aspects:aspects.map(aspect=>aspect.id), fragment,
       context:lines[i-1]&&!instructionLike.test(lines[i-1])?lines[i-1].slice(-170):'', type:read?'page':'snippet',
       status:source.readStatus, relevance:score, version:!!version,
       recent:!intent.days || Number.isFinite(age) && age>=0 && age<=intent.days});
   }
-  return rows.sort((a,b)=>b.relevance-a.relevance).slice(0, read ? 4 : 1);
+  return rows.sort((a,b)=>b.relevance-a.relevance).slice(0, read ? intent.enhanced?8:4 : 1);
 }
 
 export function makeEvidenceBundle(intent, sources, entities, limitations, window = 8192) {
@@ -298,9 +365,10 @@ export function makeEvidenceBundle(intent, sources, entities, limitations, windo
   const evidence=[], covered=new Set(), used=new Map();
   let bytes=0;
   const ceiling=Math.min(24500,Math.max(3600,window*1.45));
-  for (const row of rows) {
+  const priorities=intent.enhanced?intent.facets.flatMap(facet=>rows.filter(row=>row.type==='page'&&row.aspects.includes(facet.id)).slice(0,2)):[];
+  for (const row of new Set([...priorities,...rows])) {
     const count = used.get(row.sourceId)||0;
-    if (count >= 3 || evidence.some(other=>nearCopy(row.fragment,other.fragment))) continue;
+    if (count >= (intent.enhanced?intent.facets.length>1?5:4:3) || evidence.some(other=>nearCopy(row.fragment,other.fragment))) continue;
     const size = Buffer.byteLength(JSON.stringify(row));
     if (bytes+size>ceiling) continue;
     evidence.push(row);
@@ -327,20 +395,23 @@ export function makeEvidenceBundle(intent, sources, entities, limitations, windo
 }
 
 export function supplementalQuery(intent, plan, bundle, queries) {
-  if (queries.length >= plan.max || intent.privateTurn) return null;
+  if (queries.length >= plan.max || intent.privateTurn || intent.directUrl) return null;
   const entity = bundle.entities.find(row=>row.scope);
   const gap = bundle.gaps.find(aspect => aspect.id !== 'core');
+  const profile=intent.enhanced&&intent.facets.some(facet=>facet.id==='identity');
+  const fetched=new Set(bundle.evidence.filter(row=>row.type==='page').map(row=>row.sourceId));
   const base = [intent.entities.join(' '),entity?.scope,intent.versions.join(' ')].filter(Boolean).join(' ') ||
     intent.question.replace(requestLead,'');
   const attempts = [
-    [entity && !queries.some(query=>query.includes(entity.scope)), 'Уточнение сущности', [base,intent.language==='ru'?'гайд':'guide'].join(' ')],
+    [entity && !queries.some(query=>query.includes(entity.scope)), 'Уточнение сущности', [base,intent.language==='ru'?profile?'профиль':'гайд':profile?'profile':'guide'].join(' ')],
     [intent.versions.length && !bundle.evidence.some(row=>row.type==='page'&&row.version), 'Нет подтверждения версии', [base,'patch notes'].join(' ')],
     [intent.days && !bundle.evidence.some(row=>row.type==='page'&&row.recent), 'Нет свежих страниц', [base,intent.language==='ru'?'последние новости':'latest news'].join(' ')],
     [bundle.conflicts.length, 'Источники приводят разные значения', [base,'primary source'].join(' ')],
     [gap, 'Пробел: '+(gap?.label||''), gap?.id.startsWith('subject-') ?
       [gap.label,intent.question.split(/\s+(?:по|при|для|for|on|when)\s+/iu).at(-1),'reference'].join(' ') :
       [base,intent.language==='ru'?gap?.label:gap?.id].join(' ')],
-    [bundle.evidence.filter(row=>row.type==='page').length<2, 'Мало прочитанных подтверждений', [base,intent.language==='ru'?'справка':'reference'].join(' ')]
+    [profile&&fetched.size===0, 'Вариант написания имени и формулировки запроса', intent.question],
+    [(intent.enhanced?fetched.size:bundle.evidence.filter(row=>row.type==='page').length)<2, 'Мало прочитанных подтверждений', [base,intent.language==='ru'?'справка':'reference'].join(' ')]
   ];
   for (const [needed,reason,text] of attempts) {
     const query=cleanQuery(text);

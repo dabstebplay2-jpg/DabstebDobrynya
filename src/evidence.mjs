@@ -17,6 +17,7 @@ export function storedSources(values) {
       url, number: index + 1, reference, title: String(source.title || new URL(url).hostname).slice(0, 200),
       snippet: String(source.snippet || '').slice(0, 550), excerpt, readStatus,
       readError: String(source.readError || '').slice(0, 160),
+      ...(typeof source.readCode==='string' && /^PAGE_[A-Z0-9_]{1,32}$/u.test(source.readCode) ? {readCode:source.readCode} : {}),
       published: String(source.published || '').slice(0, 10),
       ...(source.datePublished ? { datePublished: String(source.datePublished).slice(0, 10) } : {}),
       ...(source.dateModified ? { dateModified: String(source.dateModified).slice(0, 10) } : {}),

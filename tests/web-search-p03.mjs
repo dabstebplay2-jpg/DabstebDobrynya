@@ -186,7 +186,8 @@ function fakeTransport(responses) {
       options.lookup(url.hostname,{all:true},(_error,pinned)=>{
         calls.push({url:url.href,pinned,agent:options.agent});
         const result=responses.shift()||{};
-        const response=Readable.from([result.body||Buffer.from('Readable public text')]);
+        const response=result.response||Readable.from([result.body||Buffer.from('Readable public text')]);
+        if(result.response)options.signal.addEventListener('abort',()=>response.destroy(options.signal.reason),{once:true});
         response.headers=result.headers||{'content-type':'text/plain'};
         response.statusCode=result.status||200;
         response.socket={remoteAddress:result.peer||pinned[0].address};
@@ -222,20 +223,34 @@ test('reader checks each DNS answer, binds the validated address, and rejects re
   await assert.rejects(mixed('http://[::ffff:7f00:1]/'),/Локальные/u);
 });
 
-test('reader bounds compressed and decompressed payloads and cancels pending DNS',async()=>{
+test('reader classifies HTTP failures and payload limits and cancels DNS and body reads',async()=>{
   const payloads=fakeTransport([
     {body:Buffer.alloc(851000),headers:{'content-type':'text/plain'}},
-    {body:gzipSync(Buffer.alloc(1700001)),headers:{'content-type':'text/plain','content-encoding':'gzip'}}
+    {body:gzipSync(Buffer.alloc(1700001)),headers:{'content-type':'text/plain','content-encoding':'gzip'}},
+    {status:202},{status:403},{status:429}
   ]);
   const fetcher=createPublicPageFetcher({...payloads,lookup:async()=>[{address:'1.1.1.1',family:4}]});
-  await assert.rejects(fetcher('https://orion.org/'),/большая/u);
-  await assert.rejects(fetcher('https://orion.org/'),/1700000|large/u);
+  await assert.rejects(fetcher('https://orion.org/'),{code:'PAGE_SIZE'});
+  await assert.rejects(fetcher('https://orion.org/'),{code:'PAGE_SIZE'});
+  for(const status of [202,403,429])
+    await assert.rejects(fetcher('https://orion.org/'),{code:'PAGE_HTTP_'+status});
   const controller=new AbortController();
   const slow=createPublicPageFetcher({...payloads,lookup:()=>new Promise(()=>{})});
   const pending=slow('https://orion.org/',controller.signal);
   controller.abort();
   await assert.rejects(pending,{name:'AbortError'});
-  assert.equal(payloads.calls.length,2);
+  assert.equal(payloads.calls.length,5);
+
+  const opened=Promise.withResolvers();
+  const body=new Readable({read(){opened.resolve();}});
+  const transport=fakeTransport([{response:body}]);
+  const bodyFetcher=createPublicPageFetcher({...transport,lookup:async()=>[{address:'1.1.1.1',family:4}]});
+  const readController=new AbortController();
+  const reading=bodyFetcher('https://orion.org/',readController.signal);
+  await opened.promise;
+  readController.abort();
+  await assert.rejects(reading,{name:'AbortError'});
+  assert.ok(body.destroyed);
 });
 
 test('bounded HTML extraction preserves tables, versions, malformed markup and later material',async()=>{
@@ -256,10 +271,11 @@ test('bounded HTML extraction preserves tables, versions, malformed markup and l
 const bind=server=>new Promise(resolve=>server.listen(0,'127.0.0.1',()=>resolve(server.address().port)));
 const apiJson=(res,data)=>res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify(data));
 const passage='Orion Relay version 5.4 supports 64 concurrent connectors with the default transport profile.';
-test('HTTP P03 buffers proposed claims, uses one real search slot, respects off and cancels verification',
+test('HTTP search respects budgets and off, publishes verified Markdown and cancels active stages',
   {timeout:12000},async t=>{
   const searches=[], modelBodies=[];
   let onAudit, onClosed, onSearch, onSearchClosed;
+  let blockedMarkdown;
   const search=createServer((req,res)=>{
     searches.push(new URL(req.url,'http://fixture').searchParams.get('q'));
     if(onSearch) {
@@ -283,6 +299,21 @@ test('HTTP P03 buffers proposed claims, uses one real search slot, respects off 
     }
     const packet=body.messages?.find(row=>row.role==='assistant'&&row.content.startsWith('Публичные материалы'));
     const evidence=packet&&JSON.parse(packet.content.slice(packet.content.indexOf('\n')+1));
+    const markdownCall=evidence?.blocks?'review':evidence?.materials?.some(row=>row.passage)?'synthesis':null;
+    if(markdownCall&&blockedMarkdown?.stage===markdownCall) {
+      const {started,closed}=blockedMarkdown;
+      res.once('close',closed);
+      started();
+      return;
+    }
+    if(evidence?.blocks) return apiJson(res,{message:{role:'assistant',content:JSON.stringify({checks:
+      evidence.blocks.map(({id})=>({id,status:'supported',reason:'grounded'}))})},done:true});
+    const paragraph=evidence?.materials?.find(row=>typeof row.passage==='string'&&/64 concurrent/u.test(row.passage));
+    if(paragraph) return apiJson(res,{message:{role:'assistant',content:JSON.stringify({blocks:[
+      {markdown:'## Connector capacity\n\nThe standard profile permits 64 connections at once.',refs:[paragraph.ref]},
+      {markdown:'| Profile | Connections |\n| --- | --- |\n| Default | 64 |',refs:[paragraph.ref]},
+      {markdown:'The system permits 92 connections.',refs:[paragraph.ref]}
+    ]})},done:true});
     if (evidence?.claims && onAudit) {
       res.once('close',()=>onClosed());
       onAudit();
@@ -368,6 +399,20 @@ test('HTTP P03 buffers proposed claims, uses one real search slot, respects off 
     {chatId:'mixed-search',workspace:{enabled:true}}));
   assert.ok(mixed.some(row=>row.type==='work_event'&&row.event.kind==='workspace_create'&&row.event.state==='completed'));
   assert.match(mixed.find(row=>row.type==='validated_output')?.text||'',/Локальные операции/u);
+  const quality=await packets(await turn(question,'auto',undefined,{searchProtocol:3}));
+  const published=quality.filter(row=>row.type==='validated_output');
+  assert.ok(published.length>=2);
+  assert.match(published[0].text,/^## Connector capacity/u);
+  assert.match(published.at(-1).text,/\| --- \| --- \|/u);
+  assert.doesNotMatch(published.at(-1).text,/92 connections/u);
+  assert.equal(published.at(-1).text.match(/## Connector capacity/gu).length,1);
+  assert.ok(!quality.some(row=>row.type==='draft_answer'));
+  assert.equal(quality.findLast(row=>row.type==='metrics').status,'partial');
+  assert.equal(quality.find(row=>row.type==='research_metrics').publishedBlocks,2);
+  const fileOnly=await packets(await turn('Analyze https://docs.orionfixture.org/guide','auto',undefined,{searchProtocol:3}));
+  assert.equal(fileOnly.find(row=>row.type==='research_metrics').webRequests,0);
+  assert.ok(fileOnly.some(row=>row.type==='pages_read'&&row.count>0));
+  assert.ok(fileOnly.findLast(row=>row.type==='validated_output').text.includes('https://docs.orionfixture.org/guide'));
   const beforeCancel=searches.length;
   const controller=new AbortController();
   const audit=new Promise(resolve=>{onAudit=resolve;});
@@ -378,6 +423,27 @@ test('HTTP P03 buffers proposed claims, uses one real search slot, respects off 
   await assert.rejects(response.text(),{name:'AbortError'});
   await Promise.race([closed,wait(2500).then(()=>{throw Error('Audit upstream remained open');})]);
   assert.equal(searches.length,beforeCancel);
+
+  for(const stage of ['synthesis','review']) {
+    const controller=new AbortController();
+    const started=Promise.withResolvers(), closed=Promise.withResolvers();
+    blockedMarkdown={stage,started:started.resolve,closed:closed.resolve};
+    const response=await turn(question,'auto',controller.signal,{searchProtocol:3});
+    const received=[];
+    const reading=(async()=>{
+      for await(const chunk of response.body.pipeThrough(new TextDecoderStream()))received.push(chunk);
+    })();
+    try {
+      await Promise.race([started.promise,wait(2500).then(()=>{throw Error('Markdown never reached '+stage);})]);
+      controller.abort();
+      await assert.rejects(reading,{name:'AbortError'});
+      await Promise.race([closed.promise,wait(2500).then(()=>{throw Error('Markdown upstream remained open');})]);
+      assert.doesNotMatch(received.join(''),/validated_output/u);
+    } finally {
+      controller.abort();
+      blockedMarkdown=null;
+    }
+  }
 
   const searchController=new AbortController();
   const searchStarted=new Promise(resolve=>{onSearch=resolve;});

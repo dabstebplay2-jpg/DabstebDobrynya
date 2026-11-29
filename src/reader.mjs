@@ -30,9 +30,9 @@ function visibleText(fragment) {
     .replace(/[^\S\n]+/g, ' ').replace(/ *\n */g, '\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
-export function extractArticleText(html, contentType='text/html') {
+function visibleArticle(html) {
   html=html.slice(0,1_700_000);
-  if (contentType.includes('text/plain')) return cleanExtractedResearchText(html.replace(/\r/g,''));
+  const structured=[];
   for (const match of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)) {
     if (match[2].length>350_000) continue;
     if (!/application\/ld\+json|__NEXT_DATA__|__NUXT_DATA__/i.test(match[1])) continue;
@@ -44,7 +44,7 @@ export function extractArticleText(html, contentType='text/html') {
         for (const [key,value] of Object.entries(part)) {
           if (['articleBody','bodyHtml','body_html','articleContent','htmlContent'].includes(key) && typeof value==='string') {
             const text=cleanExtractedResearchText(visibleText(cleanResearchHtml(value)));
-            if (text.length>=120) return text;
+            if (text.length>=120&&structured.length<4) structured.push(text);
           }
           if (value && typeof value==='object') stack.push(value);
         }
@@ -56,7 +56,40 @@ export function extractArticleText(html, contentType='text/html') {
   const region = main?.[1] || clean;
   const articles = [...region.matchAll(/<article\b[^>]*>([\s\S]*?)<\/article\s*>/gi)];
   const text = articles.length === 1 ? visibleText(articles[0][1]) : '';
-  return cleanExtractedResearchText(text.length>=120?text:visibleText(region));
+  const visible=cleanExtractedResearchText(text.length>=120?text:visibleText(region));
+  const substantial=structured.sort((left,right)=>right.length-left.length)[0]||'';
+  if(substantial.length>visible.length*1.5) return {text:substantial,method:'structured'};
+  if(visible.length>=120 && searchTerms(visible.slice(0,1200)).length>=10) return {text:visible,method:'html'};
+  if(substantial) return {text:substantial,method:'structured'};
+  const following=region!==clean?cleanExtractedResearchText(visibleText(clean)):'';
+  return following.length>visible.length?{text:following,method:'body'}:{text:visible,method:'html'};
+}
+
+export function extractArticleText(html, contentType='text/html') {
+  return contentType.includes('text/plain')?cleanExtractedResearchText(html.replace(/\r/g,'')):visibleArticle(html).text;
+}
+
+export function inspectPage(page) {
+  const html=!page.type?.includes('text/plain');
+  const body=String(page.body||'').slice(0,1_700_000);
+  const {text,method}=html?visibleArticle(body):{text:extractArticleText(body,'text/plain'),method:'plain'};
+  const prefix=text.slice(0,300);
+  const title=html?body.match(/<title\b[^>]*>([^<]{0,160})/iu)?.[1]||'':'';
+  const challenge=/^(?:access denied|attention required|just a moment|verify (?:that )?you are human|checking your browser|доступ запрещ[её]н)\b/iu;
+  const blocked=challenge.test(prefix)||challenge.test(title)||text.length<500&&
+    /(?:captcha|enable cookies to continue|security check|подтвердите, что вы не робот)/iu.test(prefix);
+  const sample=text.slice(0,6000);
+  const unreadableEncoding=(sample.match(/\uFFFD/gu)||[]).length>Math.max(4,sample.length/50);
+  const readable=!blocked&&!unreadableEncoding&&text.length>=120&&searchTerms(text).length>=10;
+  const shell=html&&body.length>=120 &&
+    /(?:__NEXT_DATA__|__NUXT__|<script\b[^>]+src=|id=["'](?:app|root|__next)["']|enable javascript)/iu.test(body);
+  const readCode=readable?'':blocked?'PAGE_CHALLENGE':unreadableEncoding?'PAGE_ENCODING':!body.trim()?'PAGE_EMPTY':
+    shell?'PAGE_DYNAMIC':html&&body.length>=120&&text.length<40?'PAGE_EXTRACT_EMPTY':'PAGE_SHORT';
+  const descriptions={PAGE_CHALLENGE:'Страница требует подтверждения доступа.',PAGE_ENCODING:'Не удалось надёжно декодировать текст.',
+    PAGE_EMPTY:'Сервер вернул пустое тело ответа.',PAGE_DYNAMIC:'В доступном HTML есть оболочка приложения без читаемой статьи.',
+    PAGE_EXTRACT_EMPTY:'HTML загружен, содержательный текст не извлечён.',PAGE_SHORT:'Полученный текст слишком короткий.'};
+  return {text:readable?text:'',readStatus:readable?'read':blocked?'unavailable':'short',
+    readError:descriptions[readCode]||'',readCode,extractMethod:method};
 }
 
 export function pageDates(html) {
@@ -72,7 +105,7 @@ export function pageDates(html) {
   return fields;
 }
 
-export function pageExcerpt(text, query) {
+export function pageExcerpt(text, query, focuses = []) {
   const limit = 3200, terms = searchTerms(query || '');
   if (text.length <= limit || !terms.length) return text.slice(0, limit);
   // Keep the opening for orientation and select later passages grounded in the query.
@@ -83,7 +116,12 @@ export function pageExcerpt(text, query) {
   }).sort((a, b) => b.score - a.score || a.index - b.index);
   const picked = new Set([0, 1].filter(index => index < passages.length));
   let length = [...picked].reduce((sum, index) => sum + passages[index].length + 1, 0);
-  for (const { passage, index } of ranked) {
+  const candidates=focuses.flatMap(focus=>{
+    const keys=searchTerms(focus);
+    return ranked.map(row=>({...row,focus:keys.filter(key=>matchesTerm(key,searchTerms(row.passage))).length}))
+      .filter(row=>row.focus>0).sort((left,right)=>right.focus-left.focus||right.score-left.score).slice(0,2);
+  });
+  for (const { passage, index } of [...candidates,...ranked]) {
     if (picked.has(index) || length + passage.length + 1 > limit) continue;
     picked.add(index);
     length += passage.length + 1;
@@ -120,7 +158,7 @@ export async function readSearchPagesFast(sources,signal,count=4,options={}) {
       const cached=!options.fetcher && readCached(s.url,options.refresh,Date.now());
       if(cached) {
         const {until,text,...fields}=cached;
-        result[i]={...s,...fields,pageCached:true,excerpt:text?pageExcerpt(text,s.query):''};
+        result[i]={...s,...fields,pageCached:true,excerpt:text?pageExcerpt(text,s.query,options.focuses):''};
         if(text){read++;options.onText?.(s.url,text);}
         return;
       }
@@ -129,25 +167,23 @@ export async function readSearchPagesFast(sources,signal,count=4,options={}) {
       finally {options.onTiming?.('pageDownload',performance.now()-fetching);}
       if (combined.aborted) return;
       const extraction=performance.now();
-      const extracted=extractArticleText(page.body,page.type);
-      const blocked=/^(?:access denied|attention required|just a moment|verify (?:that )?you are human|checking your browser|доступ запрещ[её]н)\b/iu.test(extracted);
-      const readable = !blocked&&extracted.length >= 120 && searchTerms(extracted).length >= 10;
+      const inspected=inspectPage(page);
+      const {text:extracted,...quality}=inspected;
+      const readable=!!extracted;
       const dates = page.type?.includes('html') ? pageDates(page.body.slice(0,350_000)) : {};
       const retrieved = new Date().toISOString();
       if(!options.fetcher) storePage(s.url,{...dates,retrieved,finalUrl:page.finalUrl,
-        readStatus:readable?'read':blocked?'unavailable':'short',text:readable?extracted.slice(0,180000):'',
-        readError:readable?'':blocked?'Страница требует подтверждения доступа.':'Слишком мало читаемого текста'},
+        ...quality,text:extracted.slice(0,180000)},
       readable?(options.fresh?120_000:600_000):60_000);
-      result[i]={...s,...dates,retrieved,finalUrl:page.finalUrl,readStatus:readable?'read':blocked?'unavailable':'short',excerpt:readable?pageExcerpt(extracted, s.query):'',
-        readError:readable?'':blocked?'Страница требует подтверждения доступа.':'Слишком мало читаемого текста'};
+      result[i]={...s,...dates,...quality,retrieved,finalUrl:page.finalUrl,excerpt:readable?pageExcerpt(extracted,s.query,options.focuses):''};
       options.onTiming?.('pageExtraction',performance.now()-extraction);
       if(result[i].readStatus==='read'){read++;options.onText?.(s.url,extracted.slice(0,180000));}
     }catch(e){
       if(signal?.aborted)return;
-      if(!local.signal.aborted)result[i]={...s,readStatus:e?.unavailable || /^HTTP (401|403|404|410|429|451)\b/.test(e?.message)
+      if(!local.signal.aborted)result[i]={...s,readCode:e?.code||'PAGE_FETCH_ERROR',readStatus:e?.unavailable || /^HTTP (401|403|404|410|429|451)\b/.test(e?.message)
         || /Локальные адреса/.test(e?.message) ? 'unavailable' : 'error',excerpt:'',readError:String(e?.message||'Ошибка загрузки').slice(0,160)};
       if(!options.fetcher&&!local.signal.aborted&&e?.unavailable)
-        storePage(s.url,{readStatus:result[i].readStatus,readError:result[i].readError},60_000);
+        storePage(s.url,{readStatus:result[i].readStatus,readError:result[i].readError,readCode:result[i].readCode},60_000);
     }finally{
       completed++;
       if(!local.signal.aborted)report();

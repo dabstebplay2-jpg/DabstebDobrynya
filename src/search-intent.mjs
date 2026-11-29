@@ -8,7 +8,8 @@ export const equivalentSearchTerm = (left,right) => {
   if (matchesTerm(left,[right]) || matchesTerm(a,[b])) return true;
   const width = Math.min(a.length,b.length);
   if (width<6||Math.abs(a.length-b.length)>1) return false;
-  return [...a.slice(0,width)].filter((letter,index)=>letter!==b[index]).length<=1;
+  const swaps=[...a.slice(0,width)].filter((letter,index)=>letter!==b[index]).length;
+  return swaps<=1 || width>=8 && a.slice(0,3)===b.slice(0,3) && swaps<=2;
 };
 const anchorsMatch = (groups, candidates) => groups.some(group=>group.every(term=>
   /^\d/.test(term)?matchesTerm(term,candidates):candidates.some(word=>equivalentSearchTerm(term,word))));

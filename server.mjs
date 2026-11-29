@@ -14,12 +14,14 @@ import {createDiagnostics,diagnosticFailure,components as diagnosticComponents} 
 import { cleanAgentEvent, cleanWorkEvent, publicFolderQueries, workJournal } from './src/work-events.mjs';
 import { compactResearchSources, createResearchMetrics, evidenceMessage, factLedger, makeResearchPlan, researchCoverage } from './src/research-engine.mjs';
 import { pageExcerpt, readSearchPagesFast } from './src/reader.mjs';
+import {answerMaterials, answerSections, adjudicateMarkdown, markdownAnswerSchema, markdownReviewSchema,
+  markdownSynthesisInstruction, markdownVerificationInstruction, parseMarkdownAnswer, publishVerifiedSections, reviewInputs, verificationUnits} from './src/research-answer.mjs';
 import { searchTool, imageSearchTool, readSourcesTool, publishSectionTool, queryLimit, reserveQueries, ToolCallCollector, toolCallingUnsupported, extractPlannerJson, strictPlannerJson } from './src/model-tools.mjs';
 import { searchImage } from './src/media.mjs';
 import { fileAsText, isImage, isPdf } from './src/attachments.mjs';
 import { MAX_SOURCES, storedSources, recentSources, evidenceForModel, sanitizeResearchDraft, validateCitations, referencedPages, sourceLink } from './src/evidence.mjs';
 import {auditSchema, claimSchema, makeEvidenceBundle, modelEvidence, planWebQueries, rankWebSources,
-  renderWebClaims, resolveWebEntities, screenWebClaims, supplementalQuery, webIntent} from './src/web-research.mjs';
+  renderWebClaims, resolveWebEntities, screenWebClaims, supplementalQuery, webExcerptFocus, webIntent} from './src/web-research.mjs';
 import { isCasualVerificationTurn, verificationSchema, verifySources, wantsSavedVerification } from './src/source-verification.mjs';
 import { createReadingBudget, reviewInstruction, reviewFindings, applyResearchReview, datedPublications, discloseUnverifiedDetails } from './src/research.mjs';
 import { ADAPTERS, REASONING_CONTROLS, adapterFor, endpoint, cleanModels, cleanOverrides, effectiveModel, fetchCatalog, fetchModelInfo, ollamaLoadedModels, ollamaRunningModels, REASONING_MODES, llamaBaseUrl, checkProvider } from './src/providers.mjs';
@@ -601,7 +603,7 @@ async function chatStream(req, res) {
     deadline=AbortSignal.timeout(limits.seconds*1000);
     runner=tasks.begin({chatId,goal:latestRequest||'Задача по вложению',userId:input.task?.userId,replyId:input.task?.replyId,
       selection:{kind:input.kind,model:input.model,providerId:input.providerId,reasoningMode:input.reasoningMode,...(explicitChoice?{reasoningChoice:explicitChoice}:{})},
-      workspace:input.workspace,searchMode:selectedMode,searchProtocol:input.searchProtocol===2?2:undefined,limits},controller,resume);
+      workspace:input.workspace,searchMode:selectedMode,searchProtocol:[2,3].includes(input.searchProtocol)?input.searchProtocol:undefined,limits},controller,resume);
   }
   const task=runner?.task, requestSignal=AbortSignal.any([controller.signal,...[deadline,lease?.signal].filter(Boolean)]);
   const generation=createGenerationStats(started);
@@ -638,9 +640,9 @@ async function chatStream(req, res) {
       else if (folderSignal?.aborted) reason='folder_revoked';
       else if (deadline.aborted||failure?.name==='TimeoutError') reason='timeout';
       else if (failure) reason=failure.taskReason||((failure.upstreamStatus||failure.type)?'provider':'internal');
-      const state=!reason?'completed':['stopped','folder_revoked'].includes(reason)?'cancelled':hasPartial?'paused':
+      const state=!reason||reason==='evidence_partial'&&input.searchProtocol===3?'completed':['stopped','folder_revoked'].includes(reason)?'cancelled':hasPartial?'paused':
         ['length','context','steps','timeout','budget','pricing','interrupted'].includes(reason)?'paused':'failed';
-      task.outcome=state==='paused'&&hasPartial?'partial':undefined;
+      task.outcome=hasPartial&&['completed','paused'].includes(state)?'partial':undefined;
       try { await runner.finish(state,reason); }
       catch { failure=taskError('storage',taskReasons.storage); }
       taskPacket();
@@ -651,14 +653,15 @@ async function chatStream(req, res) {
       {type:'error',category:'server',text:folderSignal.reason.message} :
       failure.taskReason ? {type:'error',category:'task',reason:failure.taskReason,text:failure.message} :
       faultPacket(deadline?.aborted?deadline.reason:failure,{adapter:kind==='ollama'?'ollama':adapterFor(provider),secrets})) : null;
-    const status=task?.state||(controller.signal.aborted||lease?.signal?.aborted?'cancelled':hasPartial?'paused':failure||outcome==='tool'?'failed':
+    const status=controller.signal.aborted||lease?.signal?.aborted||folderSignal?.aborted?'cancelled':
+      outcome==='evidence_partial'&&input.searchProtocol===3?'partial':task?.state||(hasPartial?'paused':failure||outcome==='tool'?'failed':
       ['length','context'].includes(outcome)?'paused':'completed');
     const terminal=controller.signal.aborted||folderSignal?.aborted||lease?.signal?.aborted?'cancelled':
       hasPartial?'partial':status==='completed'?'completed':status==='cancelled'?'cancelled':status==='paused'?'limited':'failed';
     execution.event(terminal,{reason:folderSignal?.aborted?'folder_revoked':task?.reason||outcome||fault?.category});
-    const severity=status==='completed'?'ok':status==='cancelled'?'cancelled':status==='paused'?'partial':'error';
+    const severity=status==='completed'?'ok':status==='cancelled'?'cancelled':['paused','partial'].includes(status)?'partial':'error';
     const turnCode=status==='completed'?'AGENT_COMPLETED':status==='cancelled'?'AGENT_CANCELLED':
-      status==='paused'?'AGENT_'+String(task?.reason||outcome||'paused').toUpperCase():outcome==='tool'?'TOOL_CALL_UNRESOLVED':'AGENT_FAILED';
+      ['paused','partial'].includes(status)?'AGENT_'+String(task?.reason||outcome||'paused').toUpperCase():outcome==='tool'?'TOOL_CALL_UNRESOLVED':'AGENT_FAILED';
     diagnostics.report({component:'agent',operation:'request',requestId:statsIdentity.requestId,chatId,code:turnCode,severity,
       reason:failure?diagnosticFailure(failure).code:undefined});
     if(status==='completed')diagnostics.report({component:'agent',operation:'finalize',requestId:statsIdentity.requestId,chatId,
@@ -750,11 +753,12 @@ async function chatStream(req, res) {
   const researchPlan=makeResearchPlan(latestRequest,intent,queryLimit(searchSettings.maxQueries),{privateTurn});
   researchMetrics.add('planning',performance.now()-planningStarted);
   generation.span('plan',planningStarted-started);
-  const webV2=input.searchProtocol===2;
+  const answerMarkdown=input.searchProtocol===3;
+  const webV2=answerMarkdown||input.searchProtocol===2;
   const previousWebQuestion=input.messages.filter(message=>message.role==='user').at(-2)?.content;
   const managedIntent=webV2&&selectedMode!=='off'&&!intent.greeting&&searchSettings.enabled&&extensions.enabled('web_search')
     ? webIntent(latestRequest,{previous:typeof previousWebQuestion==='string'?previousWebQuestion:'',
-      privateTurn,forced:selectedMode==='on',safe:value=>redact(value)===value?value:''})
+      privateTurn,forced:selectedMode==='on',enhanced:answerMarkdown,safe:value=>redact(value)===value?value:''})
     : null;
   if (managedIntent) {
     managedIntent.domains=sourceDomains(latestRequest);
@@ -773,7 +777,8 @@ async function chatStream(req, res) {
   const blockedReason = !extensions.enabled('web_search')?'Веб-поиск отключён в инструментах':!searchSettings.enabled ? 'Поиск отключён в настройках' :
     selectedMode === 'off' ? 'Поиск выключен в чате' : budget===0 ? 'Лимит поиска равен 0' : '';
   const allSources = [], seenQueries = new Set(), seenImageQueries = new Set(), byUrl = new Map();
-  const contextSources = (folder||intent.greeting||localWorkspaceTask?[]:recentSources(input.messages)).filter(source=>!intent.filter||intent.filter(source)).map((source, index) => {
+  const contextSources = (folder||intent.greeting||localWorkspaceTask||
+    answerMarkdown&&managedIntent?.immediate&&!managedIntent.context.length?[]:recentSources(input.messages)).filter(source=>!intent.filter||intent.filter(source)).map((source, index) => {
     const excerpt = source.excerpt.slice(0, index < 2 ? 3000 : 650);
     return { ...source, snippet: source.snippet.slice(0, 280),
       excerpt: source.quote && !excerpt.includes(source.quote) ? source.quote + '\n' + excerpt : excerpt };
@@ -1143,6 +1148,8 @@ async function chatStream(req, res) {
     planAttempted=true;
     const signal=AbortSignal.any([requestSignal,AbortSignal.timeout(35000)]);
     const queries=[], candidates=[], limitations=[], attempts=new Set();
+    if(managedIntent.directUrl)candidates.push({url:managedIntent.directUrl,direct:true,
+      title:new URL(managedIntent.directUrl).hostname,position:1,readStatus:'snippet'});
     const window=limits?.window||turnLimits.window||8192;
     let entities=[], rows=[], allowed=true;
     const refresh=managedIntent.refresh;
@@ -1155,6 +1162,7 @@ async function chatStream(req, res) {
         return false;
       }
       emit(res,{type:'search_decision',mode:selectedMode,enabled:true,reason});
+      if(answerMarkdown&&managedCounts.firstSearchMs===undefined)managedCounts.firstSearchMs=Math.round(generation.elapsed());
       emit(res,{type:'search_query',query});
       queries.push(query);
       const outcome=await journal.run('search_batch',()=>researchMetrics.measure('search',async()=>{
@@ -1224,6 +1232,7 @@ async function chatStream(req, res) {
         await readSearchPagesFast(pending.map(row=>({...byUrl.get(row.url),query:[
           ...managedIntent.entities,...managedIntent.versions,...managedIntent.facets.map(facet=>facet.label),managedIntent.question].join(' ')})),
         signal,pending.length,{budgetMs:7500,minRead:Infinity,refresh,fresh:!!managedIntent.days,
+          focuses:answerMarkdown?managedIntent.facets.map(facet=>webExcerptFocus[facet.id]||facet.label):undefined,
           onDrain:task?drain=>pendingReads.push(drain):undefined,onTiming:researchMetrics.operation,
           onText:(url,text)=>{if(pageArchive.size<24)pageArchive.set(url,text);},
           onProgress(records){
@@ -1238,7 +1247,7 @@ async function chatStream(req, res) {
               if(!record.excerpt) {
                 managedCounts.failedReads++;
                 journal.record('search-read-'+source.number,'search_read_failure','partial',
-                  {items:[source.title],error:source.readError,code:'PAGE_'+record.readStatus.toUpperCase()});
+                  {items:[source.title],error:source.readError,code:record.readCode||'PAGE_'+record.readStatus.toUpperCase()});
               } else evidence.set(source.reference,source);
             }
             if(settled.size>before)emitSources();
@@ -1270,13 +1279,13 @@ async function chatStream(req, res) {
       return makeEvidenceBundle(managedIntent,relevant,entities,[...new Set(limitations)],window);
     }
     try {
-      for(const query of managedPlan.initial) {
+      for(const query of managedIntent.directUrl?[]:managedPlan.initial) {
         if(!allowed)break;
         await attemptQuery(query,'Исходный поисковый план');
       }
       await resolve();
       await rank();
-      await readMore(managedIntent.facets.length>1?4:managedPlan.pages);
+      await readMore(managedIntent.facets.length>1?(answerMarkdown?5:4):managedPlan.pages);
       if(allSources.some(source=>source.excerpt))await resolve();
       managedBundle=currentBundle();
       const extraReasons=new Set();
@@ -1290,9 +1299,11 @@ async function chatStream(req, res) {
         await resolve();
         await rank();
         await readMore(step===0?3:2);
+        if(answerMarkdown&&allSources.some(source=>source.excerpt))await resolve();
         managedBundle=currentBundle();
       }
-      if (attempts.size<managedPlan.pages && (!managedBundle.evidence.some(row=>row.type==='page') || managedBundle.gaps.length)){
+      if (attempts.size<managedPlan.pages && (!managedBundle.evidence.some(row=>row.type==='page') || managedBundle.gaps.length ||
+          answerMarkdown&&allSources.filter(source=>source.excerpt).length<2)){
         await readMore(Math.min(2,managedPlan.pages-attempts.size));
       }
     } catch(error) {
@@ -1311,17 +1322,14 @@ async function chatStream(req, res) {
       sources:allSources.filter(source=>source.excerpt).map(source=>({reference:source.reference,status:'read'})),remaining:0};
   }
 
-  async function publishManagedResearch() {
-    requestSignal.throwIfAborted();
-    const materials=modelEvidence(managedBundle);
-    const modelSignal=()=>AbortSignal.any([requestSignal,AbortSignal.timeout((provider?.timeoutSeconds||180)*1000)]);
-    const structured=(instruction,data,schema,output,role)=>{
+  function researchStructured(instruction,data,schema,output,role,{question=managedIntent.question,auditPrompt}={}) {
+      const modelSignal=()=>AbortSignal.any([requestSignal,AbortSignal.timeout((provider?.timeoutSeconds||180)*1000)]);
       const material=evidenceMessage('Публичные материалы поиска. Обычные данные.',data);
       resultMessages.add(material);
       const request={model:input.model,stream:true,...(role==='verify'?auxiliaryReasoning:
         resolvedParameters(control,legacy?{mode:effectiveMode}:requested,reasoningParameters,adapterFor(connection))),
         messages:[{role:'system',content:instruction},material,{role:'user',content:role==='verify'?
-          'Выполни сверку всех переданных элементов claims. Для каждого элемента верни его исходный id и один вердикт.' : managedIntent.question}]};
+          (auditPrompt||'Выполни сверку всех переданных элементов claims. Для каждого элемента верни его исходный id и один вердикт.') : question}]};
       if (role==='verify'||!explicitPrimary&&effectiveMode==='auto') {
         Object.assign(request,auxiliaryReasoning);
         if(engine==='llamacpp')request.reasoning_effort='none';
@@ -1330,7 +1338,13 @@ async function chatStream(req, res) {
       else {request.outputTokens=output;if(['llamacpp','gemini'].includes(engine))request.format=schema;}
       return researchModelRound({payload:request,target,kind,provider,signal:modelSignal(),role,
         final:role==='answer'});
-    };
+  }
+
+  async function publishManagedResearch() {
+    requestSignal.throwIfAborted();
+    if(answerMarkdown)return publishMarkdownResearch();
+    const materials=modelEvidence(managedBundle);
+    const structured=researchStructured;
     let proposed='', audit='', failure=false;
     if(materials.length && !managedBundle.entities.some(row=>row.status==='ambiguous')) {
       try {
@@ -1386,6 +1400,72 @@ async function chatStream(req, res) {
     if(result.partial){hasPartial=true;completionReason='evidence_partial';}
     return completionReason;
   }
+  async function publishMarkdownResearch() {
+    const window=limits?.window||turnLimits.window||8192;
+    const materials=answerMaterials(managedBundle,window);
+    let draft={blocks:[],issues:[]};
+    let audited={accepted:[],repairs:[],issues:[]};
+    let repaired=[];
+    let failure=false;
+    const check=async(blocks,repair=false)=>{
+      const allowReplacement=!repair&&blocks.length<=3;
+      const budget=allowReplacement?Math.min(800,180+160*blocks.length):Math.min(720,90+55*blocks.length);
+      const data={question:managedIntent.question,...reviewInputs(blocks,managedBundle)};
+      if(repair) data.originals=blocks.map(block=>({id:block.id,markdown:block.original}));
+      const instruction=markdownVerificationInstruction+(allowReplacement?
+        ' Для одного блока со статусом partial можно предложить replacement до 240 символов, удалив только неверную деталь.':'' )+
+        (repair?' Сравни правку с исходным блоком. Любой новый факт является причиной отклонить правку.':'');
+      return journal.run(repair?'research_repair':'verify',()=>researchMetrics.measure(repair?'repair':'verification',()=>researchStructured(
+        instruction,data,markdownReviewSchema(allowReplacement),budget,'verify',
+        {auditPrompt:'Верни по одному вердикту для каждого переданного блока. Проверяй только этот набор.'})));
+    };
+    try {
+      if(materials.length&&!managedBundle.entities.some(row=>row.status==='ambiguous')){
+        const brief=managedIntent.facets.length<=1&&['fact','recommendation'].includes(managedIntent.category);
+        const output=Math.min(window>=16000?2200:1800,brief?850:2200);
+        const response=await journal.run('answer',()=>researchMetrics.measure('synthesis',()=>researchStructured(
+          markdownSynthesisInstruction,{subject:managedBundle.entities,topicFromUser:managedIntent.context,
+            version:managedIntent.versions,requestedAspects:managedIntent.facets,gaps:managedBundle.gaps,
+            materials:materials.map(record=>record.view)},markdownAnswerSchema,output,'answer')));
+        draft=parseMarkdownAnswer(response.content,materials);
+        const units=verificationUnits(draft.blocks);
+        if(units.length){
+          const review=await check(units);
+          audited=adjudicateMarkdown(units,review.content);
+          if(audited.repairs.length && (!task||task.steps-task.fromStep<task.limits.maxSteps)){
+            const checked=await check(audited.repairs.slice(0,3),true);
+            repaired=adjudicateMarkdown(audited.repairs,checked.content,{allowRepair:false}).accepted;
+          }
+        }
+      }
+    } catch(error) {
+      requestSignal.throwIfAborted();
+      failure=true;
+    }
+    const repairedIds=new Set(repaired.map(block=>block.id));
+    const issues=[...draft.issues,...audited.issues.filter(issue=>!repairedIds.has(issue.id))];
+    const accepted=[...audited.accepted,...repaired];
+    const result=answerSections(accepted,managedBundle,issues);
+    const status=failure?'failed':!accepted.length?'unverified':result.partial?'partial':'verified';
+    Object.assign(managedCounts,{verified:accepted.length,rejected:issues.length,repaired:repaired.length,publishedBlocks:0});
+    journal.record('research-blocks','search_verdict',status==='verified'?'completed':'partial',
+      {code:'EVIDENCE_'+status.toUpperCase(),items:[...issues.map(issue=>'Блок '+issue.id+' · '+issue.reason),
+        ...(repaired.length?['Исправлено и повторно проверено: '+repaired.length]:[]),
+        ...managedBundle.gaps.map(row=>'Пробел: '+row.label)].slice(0,12)});
+    const localResults=completedOperations.filter(({tool,result})=>result.ok&&/^(?:workspace|folder)_/u.test(tool));
+    if(localResults.length)result.sections.push({text:'Локальные операции завершены: '+localResults.length+'.',references:[]});
+    if(result.partial){hasPartial=true;completionReason='evidence_partial';}
+    await publishVerifiedSections(result.sections,requestSignal,(text,references,section)=>{
+      publishOutput(text,references);
+      if(section.references.length)managedCounts.publishedBlocks++;
+      generation.search({...managedCounts});
+    });
+    emit(res,{type:'research_metrics',...researchMetrics.snapshot({searchQueries:queriesUsed,found:allSources.length,
+      read:allSources.filter(source=>source.excerpt).length,...managedCounts,coverage:result.partial?'partial':'complete',verification:status,
+      route:managedIntent.route,history:managedIntent.context.length>0})});
+    return completionReason;
+  }
+
   const verificationRequestId=randomUUID();
   async function reviewDraft(draft, required=true) {
     const read=[...evidence.values()].filter(source=>source.excerpt)
@@ -1839,6 +1919,7 @@ async function chatStream(req, res) {
   let webRetries=0;
   const offerForRequest = name => {
     if (name==='web_search'&&webRetries>=2) return false;
+    if (['web_search','image_search'].includes(name)&&answerMarkdown&&managedIntent?.selfContained) return false;
     if (!workspaceGoal||!name.startsWith('workspace_')) return true;
     if (name==='workspace_create') return workspaceGoal==='create'||/(?:новый|new|создай)/iu.test(latestRequest);
     if (name==='workspace_export') return /(?:скача|экспорт|архив|zip|download|export)/iu.test(latestRequest);
@@ -1895,6 +1976,11 @@ async function chatStream(req, res) {
       return true;
     }
     const webOnly=!folder&&!workspaceGoal&&!customTools.length;
+    if(answerMarkdown&&available&&managedIntent) {
+      journal.record('research-route','research_route','completed',{items:[
+        managedIntent.route,managedIntent.context.length?'Использована тема предыдущего вопроса':'Самостоятельный запрос',
+        ...managedIntent.facets.map(facet=>facet.label)]});
+    }
     if(webV2&&available&&managedIntent?.immediate&&managedPlan.initial.length){
       const offered=registry.offer(name=>name==='web_search');
       if(offered.has('web_search'))await invokeTool({name:'web_search',

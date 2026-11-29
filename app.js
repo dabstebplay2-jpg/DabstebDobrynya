@@ -631,7 +631,7 @@ import {diagnosticsUI} from './src/diagnostics-ui.mjs';
       ['Resource Guard',{normal:'Норма',warning:'Дефицит памяти',critical:'Критический дефицит'}[context.guard?.level]]]:[['Контекст','Нет данных']]);
     const stats=getChat()?.messages.findLast(message=>message.role==='assistant'&&message.generationStats)?.generationStats;
     const totals=stats?summarizeGeneration(stats):null;
-    rowset('infoStats',stats?[['Модель',stats.modelName||stats.modelId],['Состояние',statsStatus[stats.status]],
+    rowset('infoStats',stats?[['Модель',stats.modelName||stats.modelId],['Состояние',generationStatusLabel(stats)],
       ['Длительность',stats.totalMs==null?null:clockText(stats.totalMs)],
       ['Входные токены · всего',token(totals.tokens.input.value)],['Выходные токены · всего',token(totals.tokens.output.value)],
       ['Скорость генерации',totals.generation.value==null?null:token(totals.generation.value)+' ток/с']]:[['Статистика','Нет данных']]);
@@ -1181,7 +1181,9 @@ function renderCurrentSettings() {
   const statsNumber = new Intl.NumberFormat('ru', {maximumFractionDigits:1});
   const statsSeconds = new Intl.NumberFormat('ru',{maximumFractionDigits:2});
   const formatDuration = value => value==null?'Нет данных':value<1000?statsNumber.format(value)+' мс':statsSeconds.format(value/1000)+' с';
-  const statsStatus = {running:'Выполняется',completed:'Готово',failed:'Ошибка',paused:'Приостановлено',cancelled:'Остановлено'};
+  const generationStatusLabel = stats => stats.reason==='evidence_partial'&&stats.status==='paused' ?
+    statsStatus.partial : statsStatus[stats.status]||'';
+  const statsStatus = {running:'Выполняется',completed:'Готово',partial:'Частичный результат',failed:'Ошибка',paused:'Приостановлено',cancelled:'Остановлено'};
   const statsReasons={length:'Лимит вывода',steps:'Лимит раундов',context:'Лимит контекста',timeout:'Тайм-аут',
     budget:'Бюджет расходов',pricing:'Требуются тарифы',stopped:'Остановка пользователем',interrupted:'Поток прерван',
     tool:'Ошибка инструмента',provider:'Ошибка провайдера',network:'Ошибка сети',server:'Ошибка сервера',
@@ -1204,7 +1206,7 @@ function renderCurrentSettings() {
     updateStatsClock(article,message);
     if (panel.record===stats) return;
     panel.record=stats;
-    panel.querySelector('[data-stats-status]').textContent=stats.status==='running'&&!responseClocks.has(message)?'Прервано':statsStatus[stats.status]||'';
+    panel.querySelector('[data-stats-status]').textContent=stats.status==='running'&&!responseClocks.has(message)?'Прервано':generationStatusLabel(stats);
     const summary=summarizeGeneration(stats);
     const amount=({value,partial},suffix='')=>value==null?'Нет данных':statsNumber.format(value)+suffix+(partial?' · частично':'');
     const rows=[
@@ -1215,7 +1217,9 @@ function renderCurrentSettings() {
         stats.status==='completed'&&stats.modelFinishReason==='stop'?'Обычное завершение':stats.modelFinishReason)],
       ['На сервере',stats.totalMs==null?null:clockText(stats.totalMs)],
       ['Первый фрагмент провайдера',formatDuration(stats.firstProviderMs)],
+      ['До первого поиска',formatDuration(stats.search?.firstSearchMs)],
       ['До показа текста',formatDuration(stats.firstVisibleMs)],
+      ['Опубликованные блоки',stats.search?.publishedBlocks],['Сверенные исправления',stats.search?.repaired],
       ['До текста модельного ответа',formatDuration(stats.firstAnswerMs)],
       ['Входные токены',amount(summary.tokens.input)],['Выходные токены',amount(summary.tokens.output)],
       ['Всего токенов'+(summary.totalCalculated?' · сумма':''),amount(summary.tokens.total)],['Токены рассуждений',summary.tokens.reasoning.value==null?null:amount(summary.tokens.reasoning)],
@@ -1488,7 +1492,7 @@ function renderCurrentSettings() {
     c.messages.push(assistant);
     state.busy=true;state.streamingId=assistant.id;state.status='Ожидание ответа…';state.controller=new AbortController();contextWindow.schedule();updateSendButton();renderChats();renderConversation();
     const payload={...state.selected,reasoningMode:modelProfile(state.selected).active.reasoningMode||'auto',
-      reasoningChoice:chatReasoning()[identity(state.selected)]??null,searchMode:state.searchMode,searchProtocol:2,messages,
+      reasoningChoice:chatReasoning()[identity(state.selected)]??null,searchMode:state.searchMode,searchProtocol:3,messages,
       chatId:c.id,workspace:workspace.context(),...(localFolderId?{localFolderId}:{})};
     const controller=state.controller;
     const timer=setInterval(()=>{

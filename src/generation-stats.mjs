@@ -6,7 +6,7 @@ export const phaseLabels = Object.freeze({
 });
 const phases = Object.keys(phaseLabels);
 const roles = ['answer','plan','verify','recovery'];
-const statuses = ['running','completed','failed','cancelled','paused'];
+const statuses = ['running','completed','partial','failed','cancelled','paused'];
 const counts = ['input','output','total','reasoning'];
 const timings = ['loadMs','promptMs','decodeMs','promptEvaluated','decodeTokens','generationRate'];
 const reasons = ['length','steps','context','budget','pricing','timeout','stopped','interrupted','provider',
@@ -157,7 +157,7 @@ export function cleanGenerationStats(raw) {
     phases:pick(raw.phases,phases,number),calls,tools:pick(raw.tools,['calls','success','errors','retries'],count),
     ...(raw.execution?{execution:pick(raw.execution,['attempted','executed','successful','failed','blocked','usefulRepeats','repeated','finalCalls','remaining'],count)}:{}),
     issues:pick(raw.issues,issueNames,count),search:pick(raw.search,['searchQueries','found','read','retries','webRequests','foundRaw','filtered',
-      'failedReads','searchCacheHits','pageCacheHits','evidence','verified','rejected'],count)};
+      'failedReads','searchCacheHits','pageCacheHits','evidence','verified','rejected','firstSearchMs','publishedBlocks','repaired'],count)};
 }
 
 export function summarizeGeneration(stats) {
