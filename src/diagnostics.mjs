@@ -89,7 +89,8 @@ export function diagnosticFailure(error) {
   const filesystem={EACCES:'FILESYSTEM_DENIED',EPERM:'FILESYSTEM_DENIED',ENOSPC:'FILESYSTEM_FULL',EBUSY:'FILESYSTEM_BUSY'};
   const code=Object.hasOwn(filesystem,error?.code)?filesystem[error.code]:typeof error?.code==='string'&&codePattern.test(error.code)?error.code:
     error?.taskReason==='context'?'CONTEXT_LIMIT':error?.name==='TimeoutError'?'OPERATION_TIMEOUT':
-    error?.type==='network'?'CONNECTION_UNAVAILABLE':status===429?'PROVIDER_RATE_LIMIT':status===403||status===401?'ACCESS_DENIED':
+    error?.type==='network'?'CONNECTION_UNAVAILABLE':error?.type==='protocol'?'PROVIDER_STREAM_PROTOCOL':
+    error?.type==='interrupted'?'PROVIDER_STREAM_INTERRUPTED':status===429?'PROVIDER_RATE_LIMIT':status===403||status===401?'ACCESS_DENIED':
     status===503?'SERVICE_UNAVAILABLE':status===404?'NOT_FOUND':status===400?'INVALID_REQUEST':'OPERATION_FAILED';
   const reason=error?.name==='TimeoutError'?'TimeoutError':safeId(error?.code);
   return {code,reason,httpStatus:status,retryable:status===429||status>=500||error?.type==='network'||error?.name==='TimeoutError'||error?.code==='EBUSY'};

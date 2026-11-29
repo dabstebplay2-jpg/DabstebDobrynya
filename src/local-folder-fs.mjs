@@ -30,6 +30,7 @@ const forbidden = () => folderError('FOLDER_PATH_BLOCKED', 'Этот путь и
 const unavailable = () => folderError('FOLDER_UNAVAILABLE', 'Папка недоступна. Если её переместили, подключите её заново.', 409);
 const unavailableFile = () => folderError('FOLDER_ENTRY_UNAVAILABLE', 'Файл или каталог недоступен.', 404);
 const sameEntry = (a,b) => a.dev===b.dev && a.ino===b.ino;
+const sameVersion = (a,b) => sameEntry(a,b)&&a.mtimeNs===b.mtimeNs&&a.ctimeNs===b.ctimeNs&&a.size===b.size;
 const samePath = (a,b) => path.relative(a,b)==='';
 const inside = (root, candidate) => {
   const relative = path.relative(root, candidate);
@@ -167,7 +168,7 @@ export async function connectFolder(raw, protectedPaths, signal) {
   },signal);
 }
 
-function diskFolder(resource, guard, signal) {
+function diskFolder(resource, guard, signal, cache) {
   async function checkRoot() {
     signal?.throwIfAborted();
     const current = await verifyPath(resource.root).catch(()=>{throw unavailable();});
@@ -211,7 +212,9 @@ function diskFolder(resource, guard, signal) {
   }
 
   async function list(relative, maxEntries = 160) {
-    return fromPath(relative,'directory',async (target,_before,entry)=>{
+    return fromPath(relative,'directory',async (target,before,entry)=>{
+      const snapshot=cache?.empty.get(relative);
+      if(snapshot&&sameVersion(snapshot,before))return {entries:[],truncated:false};
       const entries = [];
       const directory = await opendir(entry);
       let visited = 0;
@@ -224,6 +227,10 @@ function diskFolder(resource, guard, signal) {
         entries.push({path:[relative,item.name].filter(Boolean).join('/'),name:item.name,
           type:item.isDirectory()?'directory':'file'});
       }
+      if(cache){
+        if(visited===0&&cache.empty.size<32)cache.empty.set(relative,before);
+        else cache.empty.delete(relative);
+      }
       const permitted = guard ? new Set(await guard.filter(entries.map(item=>path.join(target,item.name)))) : null;
       const visible = entries.filter(item=>!permitted||permitted.has(path.join(target,item.name)));
       visible.sort((a,b)=>a.type.localeCompare(b.type)||a.name.localeCompare(b.name,'ru',{numeric:true}));
@@ -234,6 +241,8 @@ function diskFolder(resource, guard, signal) {
   async function read(relative) {
     if (!folderPathParts(relative).length || !textName(relative.split('/').at(-1))) throw forbidden();
     return fromPath(relative,'file',async (_target,before,entry)=>{
+      const cached=cache?.files.get(relative);
+      if(cached&&sameVersion(cached.stat,before))return cached.text;
       if (before.size>BigInt(maxFileBytes)) {
         throw folderError('FOLDER_FILE_TOO_LARGE', 'Лимит размера текстового файла — 256 КБ.', 413);
       }
@@ -256,6 +265,7 @@ function diskFolder(resource, guard, signal) {
         catch { throw folderError('FOLDER_FILE_NOT_TEXT', 'Файл должен содержать текст в UTF-8.', 415); }
         if (nonText.test(text)) throw folderError('FOLDER_FILE_NOT_TEXT', 'Файл должен содержать текст в UTF-8.', 415);
         if (likelySecret.test(text)) throw forbidden();
+        if(cache&&(cache.files.size<16||cache.files.has(relative)))cache.files.set(relative,{stat:opened,text});
         return text;
       } finally { await file.close(); }
     });
@@ -266,8 +276,8 @@ function diskFolder(resource, guard, signal) {
   }};
 }
 
-export function withDiskFolder(resource, signal, run) {
+export function withDiskFolder(resource, signal, run, cache) {
   const timeout = AbortSignal.timeout(12000);
   const operation = signal ? AbortSignal.any([signal,timeout]) : timeout;
-  return withGuard(guard=>run(diskFolder(resource,guard,operation),operation),operation);
+  return withGuard(guard=>run(diskFolder(resource,guard,operation,cache),operation),operation);
 }

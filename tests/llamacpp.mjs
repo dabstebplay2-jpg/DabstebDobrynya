@@ -172,7 +172,7 @@ test('llama.cpp uses the existing chat stream, harness, history and provider con
   assert.equal((await ask('Read notes.txt',{chatId:chat.id,workspace:{enabled:true,projectId:project.id}}))
     .findLast(p=>p.type==='metrics').tools.calls,0);
   assert.equal(requests.at(-1).tools,undefined);
-  assert.equal((await ask('Malformed JSON')).find(p=>p.type==='error').category,'provider');
+  assert.equal((await ask('Malformed JSON')).find(p=>p.type==='error').category,'protocol');
   assert.equal((await ask('Incomplete stream')).find(p=>p.type==='error').category,'interrupted');
   const closed=new Promise(resolve=>{wireClosed=resolve;});
   const pending=await req('/api/chat','POST',chatBody('Long answer'));

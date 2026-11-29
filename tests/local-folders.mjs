@@ -9,6 +9,7 @@ import {fileURLToPath,pathToFileURL} from 'node:url';
 import {test} from 'node:test';
 import {localFolderPermission,localFolders,folderRecipient} from '../src/local-folders.mjs';
 import {toolRegistry} from '../src/tool-registry.mjs';
+import {createAgentExecution} from '../src/agent-execution.mjs';
 
 const source = fileURLToPath(new URL('../',import.meta.url));
 const code = expected=>error=>error.toolProblem?.code===expected;
@@ -166,6 +167,45 @@ test('folder tools require per-result consent and bind AGENTS to the file',async
   assert.throws(()=>folders.decide('chat-one',last.id,true),code('FOLDER_CONSENT_EXPIRED'));
   assert.equal(folderRecipient('http://127.0.0.1:11434','Ollama','test').external,false);
   assert.equal(folderRecipient('http://localhost:11434','Ollama','test').external,true);
+});
+
+test('P04 limits folder consent to one turn, observes empty repeats and invalidates reads after changes',{timeout:20000},async t=>{
+  const {root}=await fixture(t);
+  await mkdir(join(root,'empty'));
+  const folders=localFolders({consentMs:4000}), folder=await folders.attach('scoped-folder',root);
+  const requests=[];
+  let scope='turn';
+  const cloud=()=>folderTools(folders,'scoped-folder',folder,{external:true,notify:packet=>{
+    if(packet.type!=='folder_consent')return;
+    requests.push(packet);
+    folders.decide('scoped-folder',packet.id,true,scope);
+  }});
+  const firstTurn=cloud(), progress=createAgentExecution(()=>{});
+  for(let repeat=0;repeat<2;repeat++){
+    progress.admit();
+    const step=await firstTurn.call('folder_list',{path:'empty'});
+    assert.deepEqual(step.result.entries,[]);
+    progress.observe(step);
+  }
+  assert.equal(requests.length,0);
+  assert.equal(progress.snapshot().repeated,1);
+  await writeFile(join(root,'empty','new.md'),'A new file.');
+  assert.deepEqual((await firstTurn.call('folder_list',{path:'empty'})).result.entries.map(entry=>entry.name),['new.md']);
+  assert.equal(requests.length,1);
+  assert.match((await firstTurn.call('folder_read',{path:'empty/new.md'})).result.text,/A new file/u);
+  await writeFile(join(root,'empty','new.md'),'The file changed after the earlier read.');
+  assert.match((await firstTurn.call('folder_read',{path:'empty/new.md'})).result.text,/changed after/u);
+  assert.equal(requests.length,1);
+  scope=undefined;
+  assert.ok((await cloud().call('folder_read',{path:'empty/new.md'})).result.ok);
+  assert.equal(requests.length,2);
+  const access=folders.modelAccess(folders.require('scoped-folder',folder.id));
+  assert.equal(folders.setAccess('scoped-folder',folder.id,false).readAllowed,false);
+  assert.ok(access.aborted);
+  assert.equal((await firstTurn.call('folder_list',{path:'empty'})).result.error.code,'FOLDER_PERMISSION_REVOKED');
+  assert.equal((await folders.browse('scoped-folder',folder.id,'list',{path:'empty'})).entries.length,1);
+  assert.equal(folders.setAccess('scoped-folder',folder.id,true).readAllowed,true);
+  assert.ok(access.aborted,'restoring access must not revive an old request');
 });
 
 test('DTR rejects unsafe folder paths before disk use and remembers blocked entries',async t=>{

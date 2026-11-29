@@ -13,19 +13,29 @@ const finishReason = reason => ['max_tokens','MAX_TOKENS','length'].includes(rea
 export function toolMarkupFilter(emit,{toolNames=[]}={}) {
   const starts={'<|tool_call_start|>':'<|tool_call_end|>','<tool_call>':'</tool_call>',
     '<tool_calls>':'</tool_calls>','<function_call>':'</function_call>'};
-  const endings=Object.values(starts);
-  let pending = '', closing = '', seen = false, fenced=false, first=true, possibleJson='';
+  const thoughtStarts={'<think>':'</think>','<thinking>':'</thinking>'};
+  const hidden={...starts,...thoughtStarts};
+  const endings=Object.values(hidden);
+  const fences=['```','~~~'];
+  let pending='', closing='', seen=false, fence='', first=true, possibleJson='', discardJson=false;
   const names=new Set(toolNames);
+  const namedCall = value => {
+    const match=value.match(/^\s*\{\s*(?:"function"\s*:\s*\{\s*)?"(?:name|tool)"\s*:\s*"([^"]*)"(?:\s*,\s*"arguments"\s*:\s*)?/u);
+    return !!match&&names.has(match[1])&&(/"arguments"\s*:/u.test(value)||value.trimEnd().endsWith(match[0].trimEnd()));
+  };
   function text(chunk) {
     pending += chunk;
     let visible='';
     while (pending) {
-      const markers=closing?[closing]:fenced?['```']:[...Object.keys(starts),...endings,'```'];
+      const markers=closing?[closing]:fence?[fence]:[...Object.keys(hidden),...endings,...fences];
       const next=markers.map(marker=>({marker,at:pending.indexOf(marker)})).filter(item=>item.at>=0).sort((a,b)=>a.at-b.at)[0];
       if(next){
         if(!closing&&next.at>0)visible+=pending.slice(0,next.at);
-        if(next.marker==='```'){visible+=next.marker;fenced=!fenced;}
-        else {seen=true;closing=starts[next.marker]||'';}
+        if(fences.includes(next.marker)){visible+=next.marker;fence=fence?'':next.marker;}
+        else {
+          if(!Object.hasOwn(thoughtStarts,next.marker)&&!Object.values(thoughtStarts).includes(next.marker))seen=true;
+          closing=hidden[next.marker]||'';
+        }
         pending=pending.slice(next.at+next.marker.length);
         continue;
       }
@@ -39,25 +49,30 @@ export function toolMarkupFilter(emit,{toolNames=[]}={}) {
     if(visible)emit(visible);
   }
   function push(chunk) {
+    if(discardJson)return;
     if(first&&names.size&&chunk.trimStart().startsWith('{'))possibleJson=chunk;
     else if(possibleJson)possibleJson+=chunk;
     else text(chunk);
     if(chunk.trim())first=false;
-    if(possibleJson.length>16000){text(possibleJson);possibleJson='';}
+    if(possibleJson.length>16000){
+      discardJson=names.size>0&&namedCall(possibleJson);
+      if(discardJson)seen=true;else text(possibleJson);
+      possibleJson='';
+    }
   }
   function finish() {
     if(possibleJson){
-      let internal=false;
+      let internal=namedCall(possibleJson);
       try {
         const value=JSON.parse(possibleJson.trim());
         const call=value?.function||value;
-        internal=!!call&&names.has(call.name||call.tool)&&Object.hasOwn(call,'arguments')&&
+        internal ||= !!call&&names.has(call.name||call.tool)&&Object.hasOwn(call,'arguments')&&
           Object.keys(call).every(key=>['name','tool','arguments','type','id'].includes(key));
       } catch {/* Keep ordinary text and JSON examples. */}
       if(internal)seen=true;else text(possibleJson);
       possibleJson='';
     }
-    if (pending.startsWith('<|')) seen = true;
+    if (!fence&&pending.startsWith('<')&&[...Object.keys(hidden),...endings].some(marker=>marker.startsWith(pending))) seen = true;
     else if (!closing && pending) emit(pending);
     pending = '';
     return seen;
@@ -264,8 +279,8 @@ export function toolExchange(answer,exchanges,kind) {
   });
   const assistant={role:'assistant',content:kind==='ollama'?answer.content:answer.content||null,tool_calls:tools};
   if (nativeParts) assistant.nativeParts=nativeParts;
-  else if (answer.thought && (kind==='ollama'||answer.reasoningField)) {
-    assistant[kind==='ollama'?'thinking':answer.reasoningField]=answer.thought;
+  else if ((answer.replayThought||answer.thought) && (kind==='ollama'||answer.reasoningField)) {
+    assistant[kind==='ollama'?'thinking':answer.reasoningField]=answer.replayThought??answer.thought;
   }
   return [assistant,...exchanges.map(({call,result,nativeId})=>({
     role:'tool',...(kind==='ollama'?{tool_name:toolName(call.name)}:{tool_call_id:call.wireId}),

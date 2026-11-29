@@ -1,0 +1,112 @@
+{
+  "visibleBeforeFinish": 104,
+  "completeAt": 583,
+  "downloads": [
+    "index.html",
+    "styles.css",
+    "main.js"
+  ],
+  "cancelled": true,
+  "reload": true,
+  "screenshots": [
+    {
+      "name": "streaming-desktop",
+      "screen": 1440,
+      "scroll": 1440,
+      "files": 0
+    },
+    {
+      "name": "downloads-desktop",
+      "screen": 1440,
+      "scroll": 1440,
+      "files": 3
+    },
+    {
+      "name": "artifacts-360",
+      "screen": 360,
+      "scroll": 360,
+      "files": 3
+    },
+    {
+      "name": "artifacts-390",
+      "screen": 390,
+      "scroll": 390,
+      "files": 3
+    },
+    {
+      "name": "artifacts-768",
+      "screen": 768,
+      "scroll": 768,
+      "files": 3
+    },
+    {
+      "name": "artifacts-2560",
+      "screen": 2560,
+      "scroll": 2560,
+      "files": 3
+    },
+    {
+      "name": "partial-history-desktop",
+      "screen": 1440,
+      "scroll": 1440,
+      "files": 3
+    }
+  ],
+  "stats": {
+    "version": 1,
+    "status": "completed",
+    "modelFinishReason": "stop",
+    "totalMs": 193,
+    "clientTotalMs": 204,
+    "firstProviderMs": 25,
+    "firstAnswerMs": 26,
+    "firstPublishedMs": 26,
+    "firstReceivedMs": 36,
+    "firstVisibleMs": 52,
+    "renderLagMs": 16,
+    "requestId": "af42ce02-7c1a-4291-b98e-60dbc9abe18e",
+    "taskId": "",
+    "modelId": "browser-fixture",
+    "modelName": "browser-fixture",
+    "provider": "Local browser fixture",
+    "phases": {
+      "prepare": 18,
+      "context": 0,
+      "plan": 0,
+      "answer": 173
+    },
+    "calls": [
+      {
+        "role": "answer",
+        "retry": false,
+        "status": "completed",
+        "finishReason": "stop",
+        "offsetMs": 20,
+        "durationMs": 173,
+        "firstFragmentMs": 6,
+        "usage": {},
+        "timing": {}
+      }
+    ],
+    "tools": {
+      "calls": 0,
+      "success": 0,
+      "errors": 0,
+      "retries": 0
+    },
+    "execution": {
+      "attempted": 0,
+      "executed": 0,
+      "successful": 0,
+      "failed": 0,
+      "blocked": 0,
+      "usefulRepeats": 0,
+      "repeated": 0,
+      "finalCalls": 0,
+      "remaining": 24
+    },
+    "issues": {},
+    "search": {}
+  },
+  "errors": []
+}

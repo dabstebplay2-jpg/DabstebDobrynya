@@ -1,0 +1,1797 @@
+[
+  {
+    "run": "baseline",
+    "scenario": "html",
+    "prompt": "Напиши пример аккуратной одностраничной HTML-страницы портфолио. Сначала коротко опиши структуру, затем дай цельный самостоятельный HTML с 4 секциями и адаптивным CSS.",
+    "content": "Модель достигла лимита до формирования текста. Итоговый ответ не получен.",
+    "first": 61036,
+    "firstUseful": 61036,
+    "tool": null,
+    "ms": 61036,
+    "finish": {
+      "type": "done",
+      "reason": "length"
+    },
+    "stats": {
+      "type": "metrics",
+      "version": 1,
+      "requestId": "3e90960f-ce12-41b8-b88b-6975bc2004ad",
+      "modelId": "local-a33c0c68-56a2-4986-a1d8-80e25605dc00",
+      "modelName": "Ternary-Bonsai-2.5-27B",
+      "provider": "llama.cpp · Prism ML",
+      "status": "paused",
+      "reason": "length",
+      "modelFinishReason": "length",
+      "totalMs": 61035,
+      "firstProviderMs": 4101,
+      "firstAnswerMs": null,
+      "calls": [
+        {
+          "role": "answer",
+          "retry": false,
+          "offsetMs": 13,
+          "firstFragmentMs": 4088,
+          "usage": {
+            "input": 2079,
+            "output": 2048,
+            "total": 4127
+          },
+          "timing": {
+            "promptMs": 3835.963,
+            "decodeMs": 57176.31,
+            "promptEvaluated": 2079,
+            "decodeTokens": 2048,
+            "generationRate": 35.80154088292861
+          },
+          "status": "completed",
+          "finishReason": "length",
+          "durationMs": 61021
+        }
+      ],
+      "phases": {
+        "plan": 0,
+        "prepare": 1,
+        "context": 11,
+        "answer": 61021,
+        "finalize": 0
+      },
+      "tools": {
+        "calls": 0,
+        "success": 0,
+        "errors": 0,
+        "retries": 0
+      },
+      "issues": {},
+      "search": {},
+      "execution": {
+        "attempted": 0,
+        "executed": 0,
+        "successful": 0,
+        "failed": 0,
+        "blocked": 0,
+        "usefulRepeats": 0,
+        "repeated": 0,
+        "finalCalls": 0,
+        "remaining": 24
+      }
+    },
+    "queries": [],
+    "faults": [],
+    "window": {
+      "window": 8192,
+      "serverWindow": 8192,
+      "configuredWindow": 8192,
+      "compression": "none",
+      "omitted": 0
+    },
+    "sources": []
+  },
+  {
+    "run": "baseline",
+    "scenario": "tech",
+    "prompt": "Объясни, почему SQLite в режиме WAL допускает одного писателя. Коротко, с простым примером.",
+    "content": "Коротко: SQLite в WAL-режиме сохраняет данные в отдельном файле **WAL**, а основной файл базы обновляется только при коммите транзакции. Это позволяет нескольким читателям одновременно читать базу, но при этом **одновременно может быть только один писатель** — потому что записи в WAL и изменение структуры базы должны происходить последовательно, иначе данные могут повредиться.\n\nПример:\n\n```sql\n-- В режиме WAL\n-- Читатель 1 может читать данные, пока писатель работает\nSELECT * FROM users;\n\n-- Писатель начинает транзакцию\nBEGIN IMMEDIATE;\nUPDATE users SET age = 30 WHERE id = 1;\nCOMMIT;\n```\n\n- Пока писатель работает в транзакции, другие процессы **не могут писать**, но могут **читать** данные из WAL.\n- После `COMMIT` данные становятся видимыми для остальных.\n\nЕсли бы было несколько писателей одновременно, они могли бы конфликтовать при записи в WAL и при коммите в основной файл — из-за этого SQLite допускает только одного писателя.",
+    "first": 23870,
+    "firstUseful": 23870,
+    "tool": null,
+    "ms": 23871,
+    "finish": {
+      "type": "done"
+    },
+    "stats": {
+      "type": "metrics",
+      "version": 1,
+      "requestId": "c5db0f99-defa-4ac2-82b3-2d4b95cf7ea3",
+      "modelId": "local-a33c0c68-56a2-4986-a1d8-80e25605dc00",
+      "modelName": "Ternary-Bonsai-2.5-27B",
+      "provider": "llama.cpp · Prism ML",
+      "status": "completed",
+      "modelFinishReason": "stop",
+      "totalMs": 23867,
+      "firstProviderMs": 17416,
+      "firstAnswerMs": 17416,
+      "calls": [
+        {
+          "role": "answer",
+          "retry": false,
+          "offsetMs": 13994,
+          "firstFragmentMs": 3422,
+          "usage": {
+            "input": 1759,
+            "output": 234,
+            "total": 1993
+          },
+          "timing": {
+            "promptMs": 3407.953,
+            "decodeMs": 6450.07,
+            "promptEvaluated": 1759,
+            "decodeTokens": 234,
+            "generationRate": 36.12363896825926
+          },
+          "status": "completed",
+          "finishReason": "stop",
+          "durationMs": 9872
+        }
+      ],
+      "phases": {
+        "plan": 0,
+        "prepare": 13972,
+        "context": 19,
+        "answer": 9872,
+        "finalize": 0
+      },
+      "tools": {
+        "calls": 0,
+        "success": 0,
+        "errors": 0,
+        "retries": 0
+      },
+      "issues": {},
+      "search": {},
+      "execution": {
+        "attempted": 0,
+        "executed": 0,
+        "successful": 0,
+        "failed": 0,
+        "blocked": 0,
+        "usefulRepeats": 0,
+        "repeated": 0,
+        "finalCalls": 0,
+        "remaining": 24
+      }
+    },
+    "queries": [],
+    "faults": [],
+    "window": {
+      "window": 8192,
+      "serverWindow": 8192,
+      "configuredWindow": 8192,
+      "compression": "none",
+      "omitted": 0
+    },
+    "sources": []
+  },
+  {
+    "run": "ollama",
+    "scenario": "greet",
+    "prompt": "Привет!",
+    "content": "",
+    "first": null,
+    "firstUseful": null,
+    "tool": null,
+    "ms": 3,
+    "queries": [],
+    "faults": [
+      {
+        "category": "ollama",
+        "status": 409,
+        "text": "GGUF: unsupported tensor output.weight size overflows"
+      }
+    ],
+    "window": null,
+    "sources": []
+  },
+  {
+    "run": "ollama-smollm2",
+    "scenario": "greet",
+    "prompt": "Hello!",
+    "content": "Hello! I'm glad you're here, I'm glad you're here! I'm ready to help you. Are you looking for information, or are you ready to start?",
+    "first": 62277,
+    "firstUseful": 62378,
+    "tool": null,
+    "ms": 62424,
+    "finish": {
+      "type": "done"
+    },
+    "stats": {
+      "type": "metrics",
+      "version": 1,
+      "requestId": "4abb6a61-144e-4f79-abbc-dd9fc2efe759",
+      "modelId": "dd-p04-smollm2:latest",
+      "modelName": "dd-p04-smollm2:latest",
+      "provider": "Ollama",
+      "status": "completed",
+      "modelFinishReason": "stop",
+      "totalMs": 62422,
+      "firstProviderMs": 62275,
+      "firstAnswerMs": 62275,
+      "firstPublishedMs": 62275,
+      "calls": [
+        {
+          "role": "answer",
+          "retry": false,
+          "offsetMs": 1610,
+          "firstFragmentMs": 60665,
+          "usage": {
+            "input": 151,
+            "output": 37,
+            "total": 188
+          },
+          "timing": {
+            "loadMs": 14335.9491,
+            "promptMs": 46325.168,
+            "decodeMs": 147.608,
+            "promptEvaluated": 151
+          },
+          "status": "completed",
+          "finishReason": "stop",
+          "durationMs": 60812,
+          "totalCalculated": true
+        }
+      ],
+      "phases": {
+        "plan": 0,
+        "prepare": 1610,
+        "context": 0,
+        "answer": 60812
+      },
+      "tools": {
+        "calls": 0,
+        "success": 0,
+        "errors": 0,
+        "retries": 0
+      },
+      "issues": {},
+      "search": {},
+      "execution": {
+        "attempted": 0,
+        "executed": 0,
+        "successful": 0,
+        "failed": 0,
+        "blocked": 0,
+        "usefulRepeats": 0,
+        "repeated": 0,
+        "finalCalls": 0,
+        "remaining": 24
+      }
+    },
+    "queries": [],
+    "faults": [],
+    "window": {
+      "window": 4096,
+      "serverWindow": null,
+      "configuredWindow": null,
+      "compression": "none",
+      "omitted": 0
+    },
+    "sources": []
+  },
+  {
+    "run": "ollama-smollm2",
+    "scenario": "tech",
+    "prompt": "In one sentence, explain how a queue processes tasks.",
+    "content": "A queue processes tasks by receiving tasks from a list of previously processed tasks and assigning them to a new task, ensuring that tasks are not overworked. This approach helps manage workload by enabling tasks to be performed repeatedly without overloading the system with new tasks.",
+    "first": 1985,
+    "firstUseful": 2000,
+    "tool": null,
+    "ms": 2092,
+    "finish": {
+      "type": "done"
+    },
+    "stats": {
+      "type": "metrics",
+      "version": 1,
+      "requestId": "04006079-c7ac-4221-9e46-56f8bc44fdc0",
+      "modelId": "dd-p04-smollm2:latest",
+      "modelName": "dd-p04-smollm2:latest",
+      "provider": "Ollama",
+      "status": "completed",
+      "modelFinishReason": "stop",
+      "totalMs": 2091,
+      "firstProviderMs": 1984,
+      "firstAnswerMs": 1985,
+      "firstPublishedMs": 1985,
+      "calls": [
+        {
+          "role": "answer",
+          "retry": false,
+          "offsetMs": 480,
+          "firstFragmentMs": 1505,
+          "usage": {
+            "input": 1986,
+            "output": 52,
+            "total": 2038
+          },
+          "timing": {
+            "loadMs": 1233.4262,
+            "promptMs": 264.491,
+            "decodeMs": 106.155,
+            "promptEvaluated": 1986
+          },
+          "status": "completed",
+          "finishReason": "stop",
+          "durationMs": 1611,
+          "totalCalculated": true
+        }
+      ],
+      "phases": {
+        "plan": 0,
+        "prepare": 479,
+        "context": 0,
+        "answer": 1611
+      },
+      "tools": {
+        "calls": 0,
+        "success": 0,
+        "errors": 0,
+        "retries": 0
+      },
+      "issues": {},
+      "search": {},
+      "execution": {
+        "attempted": 0,
+        "executed": 0,
+        "successful": 0,
+        "failed": 0,
+        "blocked": 0,
+        "usefulRepeats": 0,
+        "repeated": 0,
+        "finalCalls": 0,
+        "remaining": 24
+      }
+    },
+    "queries": [],
+    "faults": [],
+    "window": {
+      "window": 4096,
+      "serverWindow": null,
+      "configuredWindow": null,
+      "compression": "none",
+      "omitted": 0
+    },
+    "sources": []
+  },
+  {
+    "run": "ollama",
+    "scenario": "tech",
+    "prompt": "Объясни, почему SQLite в режиме WAL допускает одного писателя. Коротко, с простым примером.",
+    "content": "",
+    "first": null,
+    "firstUseful": null,
+    "tool": null,
+    "ms": 5,
+    "queries": [],
+    "faults": [
+      {
+        "category": "ollama",
+        "status": 409,
+        "text": "GGUF: unsupported tensor output.weight size overflows"
+      }
+    ],
+    "window": null,
+    "sources": []
+  },
+  {
+    "run": "prism16-final",
+    "scenario": "html-direct",
+    "prompt": "Покажи в сообщении самостоятельный пример HTML-разметки страницы. Начни с одного предложения, затем HTML-код примерно на 40 строк с двумя секциями, таблицей и стилями.",
+    "content": "Ниже приведён самостоятельный пример HTML-разметки страницы.\n\n```html\n<!DOCTYPE html>\n<html lang=\"ru\">\n<head>\n  <meta charset=\"UTF-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n  <title>Пример страницы</title>\n  <style>\n    body {\n      font-family: Arial, sans-serif;\n      margin: 0;\n      padding: 20px;\n      background-color: #f4f4f4;\n      color: #333;\n    }\n    header {\n      background-color: #333;\n      color: #fff;\n      padding: 15px;\n      text-align: center;\n    }\n    section {\n      background-color: #fff;\n      padding: 20px;\n      margin-bottom: 20px;\n      border-radius: 8px;\n    }\n    table {\n      width: 100%;\n      border-collapse: collapse;\n    }\n    th, td {\n      padding: 10px;\n      border: 1px solid #ddd;\n      text-align: left;\n    }\n    th {\n      background-color: #4a90e2;\n      color: #fff;\n    }\n  </style>\n</head>\n<body>\n  <header>\n    <h1>Моя страница</h1>\n  </header>\n  <section>\n    <h2>О нас</h2>\n    <p>Это пример страницы с двумя секциями и таблицей.</p>\n  </section>\n  <section>\n    <h2>Таблица данных</h2>\n    <table>\n      <thead>\n        <tr>\n          <th>Имя</th>\n          <th>Возраст</th>\n          <th>Город</th>\n        </tr>\n      </thead>\n      <tbody>\n        <tr>\n          <td>Иван</td>\n          <td>25</td>\n          <td>Москва</td>\n        </tr>\n        <tr>\n          <td>Мария</td>\n          <td>30</td>\n          <td>Санкт-Петербург</td>\n        </tr>\n        <tr>\n          <td>Андрей</td>\n          <td>35</td>\n          <td>Екатеринбург</td>\n        </tr>\n      </tbody>\n    </table>\n  </section>\n</body>\n</html>\n```",
+    "first": 9846,
+    "firstUseful": 10027,
+    "tool": null,
+    "ms": 26867,
+    "finish": {
+      "type": "done"
+    },
+    "stats": {
+      "type": "metrics",
+      "version": 1,
+      "requestId": "5a5e7a2e-ddf3-41cd-895e-42d6640b9282",
+      "modelId": "local-a33c0c68-56a2-4986-a1d8-80e25605dc00",
+      "modelName": "Ternary-Bonsai-2.5-27B",
+      "provider": "llama.cpp · Prism ML",
+      "status": "completed",
+      "modelFinishReason": "stop",
+      "totalMs": 26864,
+      "firstProviderMs": 9843,
+      "firstAnswerMs": 9844,
+      "firstPublishedMs": 9844,
+      "calls": [
+        {
+          "role": "answer",
+          "retry": false,
+          "offsetMs": 6040,
+          "firstFragmentMs": 3804,
+          "usage": {
+            "input": 1860,
+            "output": 610,
+            "total": 2470
+          },
+          "timing": {
+            "promptMs": 3787.118,
+            "decodeMs": 17019.7,
+            "promptEvaluated": 1860,
+            "decodeTokens": 610,
+            "generationRate": 35.78206431370705
+          },
+          "status": "completed",
+          "finishReason": "stop",
+          "durationMs": 20824
+        }
+      ],
+      "phases": {
+        "plan": 0,
+        "prepare": 6011,
+        "context": 25,
+        "answer": 20824
+      },
+      "tools": {
+        "calls": 0,
+        "success": 0,
+        "errors": 0,
+        "retries": 0
+      },
+      "issues": {},
+      "search": {},
+      "execution": {
+        "attempted": 0,
+        "executed": 0,
+        "successful": 0,
+        "failed": 0,
+        "blocked": 0,
+        "usefulRepeats": 0,
+        "repeated": 0,
+        "finalCalls": 0,
+        "remaining": 24
+      }
+    },
+    "queries": [],
+    "faults": [],
+    "window": {
+      "window": 16384,
+      "serverWindow": 16384,
+      "configuredWindow": 16384,
+      "compression": "none",
+      "omitted": 0
+    },
+    "sources": []
+  },
+  {
+    "run": "prism16",
+    "scenario": "hsr-saved",
+    "prompt": "Ответь по полученным источникам. Что из этого точно относится к ноябрю?",
+    "content": "> Предварительный ответ. Эти сведения ещё требуют подтверждения по источникам.\n\n### Подтверждено через внешние источники с датой объявления\n\n- **2 ноя** — официальный анонс HoYoverse: версия 4.7 выходит **11 ноября** (сообщение Inven Global, датированное 2 ноя, со ссылкой на HoYoverse).\n- **13 ноября** — публикация исследовательского проекта miHoYo «Gamer» (AI играет в Star Rail по экрану) — по VGTimes; касается студии, а не самого релиза HSR.\n- **25 ноября** — старт финального закрытого бета-теста **Honkai: Nexus Anima** (регистрация открыта 12 ноября) — по VGTimes; это отдельная игра, не Star Rail.\n\n### Требует оговорок (не считается подтверждённым)\n\n- **27 ноября** — список кодов на promptowy.com — это неофициальный ресурс, не материал издателя.\n- **12 ноября** — моды на Aha — неофициальные, не от издателя.\n- В списке honkai.gg есть запись **11 ноября без заголовка** в excerpt — её точное название по собранным материалам не подтверждено.\n\n**Не хватает в материалах:** точного времени релиза 4.7, полного перечня изменений версии и подтверждения того, что короткометражный фильм вышел именно 11 ноября (в списке на honkai.gg зафиксирована дата 11 ноября, но в excerpt нет деталей о дате премьеры).",
+    "first": 48456,
+    "firstUseful": 48684,
+    "tool": null,
+    "ms": 73844,
+    "finish": {
+      "type": "done",
+      "reason": "evidence_partial",
+      "partial": true
+    },
+    "stats": {
+      "type": "metrics",
+      "version": 1,
+      "requestId": "5360ca73-bab8-46b4-bd2e-067c116d2bbf",
+      "modelId": "local-a33c0c68-56a2-4986-a1d8-80e25605dc00",
+      "modelName": "Ternary-Bonsai-2.5-27B",
+      "provider": "llama.cpp · Prism ML",
+      "status": "partial",
+      "reason": "evidence_partial",
+      "modelFinishReason": "stop",
+      "totalMs": 73843,
+      "firstProviderMs": 7467,
+      "firstAnswerMs": 48455,
+      "firstPublishedMs": 48455,
+      "calls": [
+        {
+          "role": "answer",
+          "retry": false,
+          "offsetMs": 15,
+          "firstFragmentMs": 7452,
+          "usage": {
+            "input": 4124,
+            "output": 2046,
+            "total": 6170
+          },
+          "timing": {
+            "promptMs": 7441.782,
+            "decodeMs": 59743.421,
+            "promptEvaluated": 4124,
+            "decodeTokens": 2046,
+            "generationRate": 34.22971041447392
+          },
+          "status": "completed",
+          "finishReason": "stop",
+          "durationMs": 67195
+        },
+        {
+          "role": "verify",
+          "retry": false,
+          "offsetMs": 67241,
+          "firstFragmentMs": 2712,
+          "usage": {
+            "input": 1414,
+            "output": 138,
+            "total": 1552
+          },
+          "timing": {
+            "promptMs": 2706.193,
+            "decodeMs": 3888.937,
+            "promptEvaluated": 1414,
+            "decodeTokens": 138,
+            "generationRate": 35.22813560620807
+          },
+          "status": "completed",
+          "finishReason": "stop",
+          "durationMs": 6601
+        }
+      ],
+      "phases": {
+        "plan": 0,
+        "prepare": 2,
+        "context": 21,
+        "answer": 67195,
+        "verify": 6610,
+        "finalize": 0
+      },
+      "tools": {
+        "calls": 0,
+        "success": 0,
+        "errors": 0,
+        "retries": 0
+      },
+      "issues": {},
+      "search": {
+        "webRequests": 0,
+        "foundRaw": 0,
+        "filtered": 0,
+        "failedReads": 0,
+        "searchCacheHits": 0,
+        "pageCacheHits": 0,
+        "evidence": 15,
+        "verified": 0,
+        "rejected": 6,
+        "repaired": 0,
+        "publishedBlocks": 0,
+        "iterations": 0,
+        "readBatches": 0,
+        "resultBytes": 0,
+        "termination": "model_answer"
+      },
+      "execution": {
+        "attempted": 0,
+        "executed": 0,
+        "successful": 0,
+        "failed": 0,
+        "blocked": 0,
+        "usefulRepeats": 0,
+        "repeated": 0,
+        "finalCalls": 0,
+        "remaining": 24
+      }
+    },
+    "queries": [],
+    "faults": [],
+    "window": {
+      "window": 16384,
+      "serverWindow": 16384,
+      "configuredWindow": 16384,
+      "compression": "none",
+      "omitted": 0
+    },
+    "sources": []
+  },
+  {
+    "run": "prism16",
+    "scenario": "hsr",
+    "prompt": "Какие официальные новости были у Honkai: Star Rail в ноябре 2026? Найди материалы издателя и дай даты, если они есть.",
+    "content": "> Предварительный ответ. Эти сведения ещё требуют подтверждения по источникам.\n\nОфициальные новости издателя (HoYoverse / miHoYo) по Honkai: Star Rail за ноябрь 2026 — по доступным данным:\n\n- **11.11.2026** — релиз версии **4.7 «Now, Lay Laughter to All Stars»**\n  - Новая ограниченная 5-звёздная персонажа **Aeon★Aha** (путь Elation)\n  - Новый система развития персонажей **EX-Eidolon**\n  - Постоянный контент **Currency Wars** переходит в **Season 2**\n\n- **11.11.2026** — подробности обновления версии 4.7\n\n- **11.11.2026** — анимационный короткометражный фильм **«A Joyful Funeral Beneath the Moon»**\n\n- **11.11.2026** — **«A Moment Among the Stars — \"All's Well That Ends Well\"»**\n\n- **11.10.2026** — трейлер персонажа **Aeon★Aha**: **«Let the Die Fly»**\n\n- **11.08.2026** — трейлер **Improv Tour**: **«When Aha Comes Knocking»**\n\n- **11.13.2026** — новый merchandise Honkai: Star Rail на Amazon\n\n- **11.02.2026** — объявление HoYoverse о дате релиза версии 4.7 (11.11.2026)\n\n**Официальные ссылки:**\n- hsr.hoyoverse.com/en-us/news (официальный сайт издателя)\n- honkai.gg/news",
+    "first": 28802,
+    "firstUseful": 29100,
+    "tool": 5943,
+    "ms": 55101,
+    "finish": {
+      "type": "done",
+      "reason": "evidence_partial",
+      "partial": true
+    },
+    "stats": {
+      "type": "metrics",
+      "version": 1,
+      "requestId": "ff0de539-0cc1-4d3f-aff4-c85318fe8411",
+      "modelId": "local-a33c0c68-56a2-4986-a1d8-80e25605dc00",
+      "modelName": "Ternary-Bonsai-2.5-27B",
+      "provider": "llama.cpp · Prism ML",
+      "status": "partial",
+      "reason": "evidence_partial",
+      "modelFinishReason": "stop",
+      "totalMs": 55100,
+      "firstProviderMs": 2276,
+      "firstAnswerMs": 28800,
+      "firstPublishedMs": 28800,
+      "calls": [
+        {
+          "role": "answer",
+          "retry": false,
+          "offsetMs": 22,
+          "firstFragmentMs": 2255,
+          "usage": {
+            "input": 2290,
+            "output": 140,
+            "total": 2430
+          },
+          "timing": {
+            "promptMs": 1984.312,
+            "decodeMs": 3921.86,
+            "promptEvaluated": 946,
+            "decodeTokens": 140,
+            "generationRate": 35.44236663215923
+          },
+          "status": "completed",
+          "finishReason": "tool_calls",
+          "durationMs": 5916
+        },
+        {
+          "role": "answer",
+          "retry": false,
+          "offsetMs": 12474,
+          "firstFragmentMs": 8685,
+          "usage": {
+            "input": 4592,
+            "output": 83,
+            "total": 4675
+          },
+          "timing": {
+            "promptMs": 8466.902,
+            "decodeMs": 2311.209,
+            "promptEvaluated": 4592,
+            "decodeTokens": 83,
+            "generationRate": 35.479266479145764
+          },
+          "status": "completed",
+          "finishReason": "tool_calls",
+          "durationMs": 10793
+        },
+        {
+          "role": "answer",
+          "retry": false,
+          "offsetMs": 23566,
+          "firstFragmentMs": 5234,
+          "usage": {
+            "input": 5202,
+            "output": 553,
+            "total": 5755
+          },
+          "timing": {
+            "promptMs": 5218.465,
+            "decodeMs": 15828.561,
+            "promptEvaluated": 2861,
+            "decodeTokens": 553,
+            "generationRate": 34.87366918572067
+          },
+          "status": "completed",
+          "finishReason": "stop",
+          "durationMs": 21063
+        },
+        {
+          "role": "verify",
+          "retry": false,
+          "offsetMs": 44664,
+          "firstFragmentMs": 3207,
+          "usage": {
+            "input": 1725,
+            "output": 260,
+            "total": 1985
+          },
+          "timing": {
+            "promptMs": 3201.081,
+            "decodeMs": 7226.01,
+            "promptEvaluated": 1725,
+            "decodeTokens": 260,
+            "generationRate": 35.84274032280609
+          },
+          "status": "completed",
+          "finishReason": "stop",
+          "durationMs": 10433
+        }
+      ],
+      "phases": {
+        "plan": 0,
+        "prepare": 9,
+        "context": 77,
+        "answer": 37771,
+        "search": 3620,
+        "read": 3147,
+        "tool": 6777,
+        "verify": 10443,
+        "finalize": 0
+      },
+      "tools": {
+        "calls": 2,
+        "success": 2,
+        "errors": 0,
+        "retries": 0
+      },
+      "issues": {},
+      "search": {
+        "firstToolMs": 5938,
+        "searchQueries": 4,
+        "firstSearchMs": 5941,
+        "found": 24,
+        "read": 4,
+        "webRequests": 4,
+        "searchCacheHits": 0,
+        "foundRaw": 90,
+        "filtered": 58,
+        "failedReads": 3,
+        "pageCacheHits": 0,
+        "evidence": 16,
+        "verified": 0,
+        "rejected": 8,
+        "repaired": 0,
+        "publishedBlocks": 0,
+        "iterations": 2,
+        "readBatches": 1,
+        "resultBytes": 8356,
+        "termination": "model_answer"
+      },
+      "execution": {
+        "attempted": 2,
+        "executed": 2,
+        "successful": 2,
+        "failed": 0,
+        "blocked": 0,
+        "usefulRepeats": 0,
+        "repeated": 0,
+        "finalCalls": 0,
+        "remaining": 22
+      }
+    },
+    "queries": [
+      "Honkai: Star Rail official news November 2026 miHoYo",
+      "Honkai Star Rail November 2026 version update official",
+      "Honkai Star Rail news November 2026 mihoyo.com",
+      "Honkai Star Rail November 2026 release official"
+    ],
+    "faults": [],
+    "window": {
+      "window": 16384,
+      "serverWindow": 16384,
+      "configuredWindow": 16384,
+      "compression": "none",
+      "omitted": 0
+    },
+    "sources": [
+      {
+        "title": "Honkai: Star Rail news — latest news and updates (November 2026)",
+        "url": "https://vgtimes.com/games/honkai-star-rail/news/",
+        "readStatus": "read",
+        "readCode": ""
+      },
+      {
+        "title": "Honkai: Star Rail to Release Version 4.7 Update on November 11",
+        "url": "https://www.invenglobal.com/articles/28022/honkai-star-rail-to-release-version-47-update-on-november-11",
+        "readStatus": "read",
+        "readCode": ""
+      },
+      {
+        "title": "Honkai: Star Rail version 4.7 launches November 11, 2026, with ...",
+        "url": "https://www.facebook.com/slimebynmia/posts/the-upcoming-version-47-of-honkai-star-rail-now-lay-laughter-to-all-stars-will-o/1063495523390910/",
+        "readStatus": "short",
+        "readCode": "PAGE_DYNAMIC"
+      },
+      {
+        "title": "Honkai: Star Rail version 4.7 update 'Now, Lay Laughter to All Stars ...",
+        "url": "https://www.gematsu.com/2026/10/honkai-star-rail-version-4-7-update-now-lay-laughter-to-all-stars-launches-november-11",
+        "readStatus": "unavailable",
+        "readCode": "PAGE_HTTP_403"
+      },
+      {
+        "title": "Honkai: Star Rail Codes (November 2026) - Promptowy",
+        "url": "https://promptowy.com/de/spiel-codes/honkai-star-rail/",
+        "readStatus": "read",
+        "readCode": ""
+      },
+      {
+        "title": "News - Honkai.gg",
+        "url": "https://honkai.gg/news/",
+        "readStatus": "read",
+        "readCode": ""
+      },
+      {
+        "title": "Honkai: Star Rail official website | May this journey lead us starward",
+        "url": "https://hsr.hoyoverse.com/en-us/news",
+        "readStatus": "short",
+        "readCode": "PAGE_DYNAMIC"
+      },
+      {
+        "title": "miHoYo News by LG on X: \"The November 12 (Thursday) issue of ...",
+        "url": "https://x.com/mihoyonewsbylg/status/2119913394216255787",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "Honkai: Star Rail 4.7 Banners, Events, and Release Date - Game8",
+        "url": "https://game8.co/games/Honkai-Star-Rail/archives/622573",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "Honkai Star Rail codes for November 2026 and how to redeem them",
+        "url": "https://www.eurogamer.net/honkai-star-rail-codes-livestream-active-working-how-to-redeem-9321",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "Version 4.7 Update and Maintenance Notice Honkai: Star Rail",
+        "url": "https://www.hoyolab.com/article/47375930",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "Honkai: Star Rail - Latest Updates - Respec",
+        "url": "https://www.respec.net/games/177-honkai-star-rail",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "Screenshots of Honkai: Star Rail update 4.7. miHoYo showed Aha, a ...",
+        "url": "https://ixbt.games/en/news/2026/11/01/skrinsoty-obnovleniia-honkai-star-rail-47-mihoyo-pokazala-axu-skin-pervoproxoda-i-ne-tolko.html",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "Honkai: Star Rail Version 4.7 launches on November 11: Steam-News",
+        "url": "https://store.steampowered.com/news/group/6070552/view/679639664218343614?l=german",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "Honkai Star Rail Yokohama 2026: Ultimate Event & Merch Guide",
+        "url": "https://japan.asoventure.jp/en/article/honkai-star-rail-yokohama-event-guide-2026",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "Aha Joins Honkai: Star Rail When Patch 4.7 Debuts in November",
+        "url": "https://www.siliconera.com/aha-joins-honkai-star-rail-when-patch-4-7-debuts-in-november/",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "All New and Upcoming Characters (November 2026) | Honkai ...",
+        "url": "https://game8.co/games/Honkai-Star-Rail/archives/415899",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "Honkai: Star Rail 4.7: Aha und neue Inhalte ab 11. November",
+        "url": "https://game2gether.de/2026/10/honkai-star-rail-version-4-7/",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "\"The upcoming Version 4.7 of Honkai: Star Rail, \"Now, Lay Laughter ...",
+        "url": "https://www.instagram.com/p/DfIHExQj8nD/",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "Honkai: Star Rail 4.7 - Keeping Turn-Based RPGs Fresh",
+        "url": "https://cdkeyprices.com/news/honkai-star-rail-4-7-designer-explains-how-turn-based-rpgs-stay-fresh",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "Honkai: Star Rail Version 4.7 Launches November 11 With Aha and ...",
+        "url": "https://www.4scarrsgaming.com/2026/11/honkai-star-rail-version-47-aha-free-5-star.html",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "Honkai Star Rail 4.7: Aha Banner, Events and End Date - EB24",
+        "url": "https://eloboost24.eu/blog/honkai-star-rail-4-7-aha-banner-events",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "Honkai: Star Rail's Silver Wolf gets her own Razer gaming gear ...",
+        "url": "https://www.dlcompare.com/gaming-news/honkai-star-rail-s-silver-wolf-gets-her-own-razer-gaming-gear-collection-91815",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "Honkai Star Rail 4.7 erscheint am 11. November mit neuer Figur ...",
+        "url": "https://gamingnerd.net/reviews/games/honkai-star-rail-4-7-erscheint-am-11-november-mit-neuer-figur-aeon-aha-0851932/",
+        "readStatus": "snippet"
+      }
+    ]
+  },
+  {
+    "run": "prism16",
+    "scenario": "html-direct",
+    "prompt": "Покажи в сообщении самостоятельный пример HTML-разметки страницы. Начни с одного предложения, затем HTML-код примерно на 40 строк с двумя секциями, таблицей и стилями.",
+    "content": "Операция в Workspace не завершена. Модель не подтвердила выполнение.",
+    "first": 15234,
+    "firstUseful": 15234,
+    "tool": null,
+    "ms": 15235,
+    "finish": {
+      "type": "done",
+      "reason": "tool_unavailable",
+      "partial": true
+    },
+    "stats": {
+      "type": "metrics",
+      "version": 1,
+      "requestId": "cda7c26f-d6de-4779-afc6-eb6fb6af8dde",
+      "modelId": "local-a33c0c68-56a2-4986-a1d8-80e25605dc00",
+      "modelName": "Ternary-Bonsai-2.5-27B",
+      "provider": "llama.cpp · Prism ML",
+      "status": "paused",
+      "reason": "tool_unavailable",
+      "modelFinishReason": "stop",
+      "totalMs": 15234,
+      "firstProviderMs": 1330,
+      "firstAnswerMs": 1331,
+      "firstPublishedMs": 15234,
+      "calls": [
+        {
+          "role": "answer",
+          "retry": false,
+          "offsetMs": 12,
+          "firstFragmentMs": 1319,
+          "usage": {
+            "input": 1860,
+            "output": 505,
+            "total": 2365
+          },
+          "timing": {
+            "promptMs": 1310.513,
+            "decodeMs": 13901.697,
+            "promptEvaluated": 605,
+            "decodeTokens": 505,
+            "generationRate": 36.25456661873727
+          },
+          "status": "completed",
+          "finishReason": "stop",
+          "durationMs": 15220
+        }
+      ],
+      "phases": {
+        "plan": 0,
+        "prepare": 2,
+        "context": 10,
+        "answer": 15220,
+        "finalize": 0
+      },
+      "tools": {
+        "calls": 0,
+        "success": 0,
+        "errors": 0,
+        "retries": 0
+      },
+      "issues": {},
+      "search": {},
+      "execution": {
+        "attempted": 0,
+        "executed": 0,
+        "successful": 0,
+        "failed": 0,
+        "blocked": 0,
+        "usefulRepeats": 0,
+        "repeated": 0,
+        "finalCalls": 0,
+        "remaining": 24
+      }
+    },
+    "queries": [],
+    "faults": [],
+    "window": {
+      "window": 16384,
+      "serverWindow": 16384,
+      "configuredWindow": 16384,
+      "compression": "none",
+      "omitted": 0
+    },
+    "sources": []
+  },
+  {
+    "run": "prism16",
+    "scenario": "tech",
+    "prompt": "Объясни, почему SQLite в режиме WAL допускает одного писателя. Коротко, с простым примером.",
+    "content": "SQLite в режиме WAL (Write-Ahead Logging) допускает **одного** писателя (writer), но несколько читателей (readers) одновременно.\n\n### Почему только один писатель?\n\n1. **Защита данных и целостность**: Если два процесса пишут одновременно, данные могут повредиться. Один писатель гарантирует, что транзакции применяются последовательно, без конфликтов.\n2. **Простота синхронизации**: WAL-файл содержит записи о изменениях. Чтобы сохранить последовательность этих записей и корректно обновлять основной БД-файл, нужен один координирующий процесс (писатель).\n3. **Блокировки**: SQLite использует файлово-файловые блокировки (file locking). Писатель получает эксклюзивную блокировку на WAL-файл и главный файл БД, чтобы исключить конфликт с другими писателями.\n\n### Простой пример\n\nДопустим, у вас есть две таблицы:\n\n```sql\nCREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);\nINSERT INTO users VALUES (1, 'Alice');\n```\n\nДва процесса пытаются выполнить:\n\n```sql\n-- Процесс A\nUPDATE users SET name = 'Bob' WHERE id = 1;\nBEGIN;\nUPDATE users SET name = 'Bob' WHERE id = 1;\nCOMMIT;\n\n-- Процесс B (одновременно с A)\nBEGIN;\nUPDATE users SET name = 'Charlie' WHERE id = 1;\nCOMMIT;\n```\n\n- **Процесс A** получает блокировку и завершает свою транзакцию.\n- **Процесс B** ждёт, пока процесс A закончит работу, а затем выполняет свою.\n\nТаким образом, в WAL-режиме **только один** процесс может писать в базу за раз, но **многие** могут читать одновременно без блокировок.",
+    "first": 7166,
+    "firstUseful": 7394,
+    "tool": null,
+    "ms": 18262,
+    "finish": {
+      "type": "done"
+    },
+    "stats": {
+      "type": "metrics",
+      "version": 1,
+      "requestId": "ea67b0d9-be1c-4be3-bcfa-23fc65d6710d",
+      "modelId": "local-a33c0c68-56a2-4986-a1d8-80e25605dc00",
+      "modelName": "Ternary-Bonsai-2.5-27B",
+      "provider": "llama.cpp · Prism ML",
+      "status": "completed",
+      "modelFinishReason": "stop",
+      "totalMs": 18259,
+      "firstProviderMs": 7163,
+      "firstAnswerMs": 7164,
+      "firstPublishedMs": 7164,
+      "calls": [
+        {
+          "role": "answer",
+          "retry": false,
+          "offsetMs": 3858,
+          "firstFragmentMs": 3305,
+          "usage": {
+            "input": 1771,
+            "output": 405,
+            "total": 2176
+          },
+          "timing": {
+            "promptMs": 3294.231,
+            "decodeMs": 11095.616,
+            "promptEvaluated": 1771,
+            "decodeTokens": 405,
+            "generationRate": 36.41077701319151
+          },
+          "status": "completed",
+          "finishReason": "stop",
+          "durationMs": 14400
+        }
+      ],
+      "phases": {
+        "plan": 0,
+        "prepare": 3845,
+        "context": 12,
+        "answer": 14400
+      },
+      "tools": {
+        "calls": 0,
+        "success": 0,
+        "errors": 0,
+        "retries": 0
+      },
+      "issues": {},
+      "search": {},
+      "execution": {
+        "attempted": 0,
+        "executed": 0,
+        "successful": 0,
+        "failed": 0,
+        "blocked": 0,
+        "usefulRepeats": 0,
+        "repeated": 0,
+        "finalCalls": 0,
+        "remaining": 24
+      }
+    },
+    "queries": [],
+    "faults": [],
+    "window": {
+      "window": 16384,
+      "serverWindow": 16384,
+      "configuredWindow": 16384,
+      "compression": "none",
+      "omitted": 0
+    },
+    "sources": []
+  },
+  {
+    "run": "prism8",
+    "scenario": "ai",
+    "prompt": "Какие два релиза моделей ИИ за ноябрь 2026 подтверждены официальными публикациями? Поищи, укажи даты и ссылки.",
+    "content": "> Предварительный ответ. Эти сведения ещё требуют подтверждения по источникам.\n\nНа основе предоставленного контекста и результатов поиска, **два релиза моделей ИИ за ноябрь 2026 подтверждены официальными публикациями OpenAI**.\n\n### 1. GPT-6.2 Astra and Sol\n\n*   **Датa:** **18 ноября 2026** (дата публикации новостной статьи, которая анонсировала релиз).\n*   **Описание:** Новые модели, позиционируемые как «новый стандарт для профессиональной работы» («A new standard for professional work»).\n*   **Ссылка на официальный источник:** Introducing GPT-6.2 Astra and Sol - OpenAI\n\n### 2. GPT-Image-2.6 Sunburst\n\n*   **Дата:** **4 ноября 2026** (дата запуска, указанная во внешнем источнике).\n*   **Описание:** Модель генерации изображений (Image generation).\n*   **Ссылка на официальный источник:** GPT-Image-2.6 Sunburst Model | OpenAI API",
+    "first": 51186,
+    "firstUseful": 51324,
+    "tool": 6589,
+    "ms": 74036,
+    "finish": {
+      "type": "done",
+      "reason": "evidence_partial",
+      "partial": true
+    },
+    "stats": {
+      "type": "metrics",
+      "version": 1,
+      "requestId": "124bbba7-328c-4e3d-8338-6d3d143c75c3",
+      "modelId": "local-a33c0c68-56a2-4986-a1d8-80e25605dc00",
+      "modelName": "Ternary-Bonsai-2.5-27B",
+      "provider": "llama.cpp · Prism ML",
+      "status": "partial",
+      "reason": "evidence_partial",
+      "modelFinishReason": "stop",
+      "totalMs": 74036,
+      "firstProviderMs": 3547,
+      "firstAnswerMs": 51185,
+      "firstPublishedMs": 51185,
+      "calls": [
+        {
+          "role": "answer",
+          "retry": false,
+          "offsetMs": 12,
+          "firstFragmentMs": 3535,
+          "usage": {
+            "input": 1780,
+            "output": 109,
+            "total": 1889
+          },
+          "timing": {
+            "promptMs": 3305.077,
+            "decodeMs": 3260.817,
+            "promptEvaluated": 1780,
+            "decodeTokens": 109,
+            "generationRate": 33.12053390300652
+          },
+          "status": "completed",
+          "finishReason": "tool_calls",
+          "durationMs": 6573
+        },
+        {
+          "role": "answer",
+          "retry": false,
+          "offsetMs": 10218,
+          "firstFragmentMs": 7289,
+          "usage": {
+            "input": 3821,
+            "output": 87,
+            "total": 3908
+          },
+          "timing": {
+            "promptMs": 7072.97,
+            "decodeMs": 2447.52,
+            "promptEvaluated": 3821,
+            "decodeTokens": 87,
+            "generationRate": 35.1376086814408
+          },
+          "status": "completed",
+          "finishReason": "tool_calls",
+          "durationMs": 9533
+        },
+        {
+          "role": "answer",
+          "retry": false,
+          "offsetMs": 21365,
+          "firstFragmentMs": 3612,
+          "usage": {
+            "input": 3613,
+            "output": 88,
+            "total": 3701
+          },
+          "timing": {
+            "promptMs": 3398.135,
+            "decodeMs": 2462.862,
+            "promptEvaluated": 1781,
+            "decodeTokens": 88,
+            "generationRate": 35.324756320086145
+          },
+          "status": "completed",
+          "finishReason": "tool_calls",
+          "durationMs": 5874
+        },
+        {
+          "role": "answer",
+          "retry": false,
+          "offsetMs": 27281,
+          "firstFragmentMs": 3016,
+          "usage": {
+            "input": 3281,
+            "output": 97,
+            "total": 3378
+          },
+          "timing": {
+            "promptMs": 2769.172,
+            "decodeMs": 2711.187,
+            "promptEvaluated": 1449,
+            "decodeTokens": 97,
+            "generationRate": 35.40884490815277
+          },
+          "status": "completed",
+          "finishReason": "tool_calls",
+          "durationMs": 5492
+        },
+        {
+          "role": "answer",
+          "retry": false,
+          "offsetMs": 36666,
+          "firstFragmentMs": 6560,
+          "usage": {
+            "input": 3448,
+            "output": 65,
+            "total": 3513
+          },
+          "timing": {
+            "promptMs": 6354.978,
+            "decodeMs": 1784.131,
+            "promptEvaluated": 3448,
+            "decodeTokens": 65,
+            "generationRate": 35.87180537751992
+          },
+          "status": "completed",
+          "finishReason": "tool_calls",
+          "durationMs": 8151
+        },
+        {
+          "role": "answer",
+          "retry": false,
+          "offsetMs": 44842,
+          "firstFragmentMs": 6343,
+          "usage": {
+            "input": 3527,
+            "output": 527,
+            "total": 4054
+          },
+          "timing": {
+            "promptMs": 6332.67,
+            "decodeMs": 14935.329,
+            "promptEvaluated": 3527,
+            "decodeTokens": 527,
+            "generationRate": 35.218507740940964
+          },
+          "status": "completed",
+          "finishReason": "stop",
+          "durationMs": 21281
+        },
+        {
+          "role": "verify",
+          "retry": false,
+          "offsetMs": 66192,
+          "firstFragmentMs": 3988,
+          "usage": {
+            "input": 2142,
+            "output": 135,
+            "total": 2277
+          },
+          "timing": {
+            "promptMs": 3979.081,
+            "decodeMs": 3853.345,
+            "promptEvaluated": 2142,
+            "decodeTokens": 135,
+            "generationRate": 34.77498121761742
+          },
+          "status": "completed",
+          "finishReason": "stop",
+          "durationMs": 7842
+        }
+      ],
+      "phases": {
+        "plan": 0,
+        "prepare": 3,
+        "context": 147,
+        "answer": 56904,
+        "search": 3416,
+        "read": 5627,
+        "tool": 9077,
+        "verify": 7854,
+        "finalize": 0
+      },
+      "tools": {
+        "calls": 5,
+        "success": 5,
+        "errors": 0,
+        "retries": 0
+      },
+      "issues": {},
+      "search": {
+        "firstToolMs": 6585,
+        "searchQueries": 5,
+        "firstSearchMs": 6587,
+        "found": 33,
+        "read": 10,
+        "webRequests": 5,
+        "searchCacheHits": 0,
+        "foundRaw": 126,
+        "filtered": 90,
+        "failedReads": 0,
+        "pageCacheHits": 0,
+        "evidence": 17,
+        "verified": 0,
+        "rejected": 4,
+        "repaired": 0,
+        "publishedBlocks": 0,
+        "iterations": 5,
+        "readBatches": 3,
+        "resultBytes": 18720,
+        "termination": "model_answer"
+      },
+      "execution": {
+        "attempted": 5,
+        "executed": 5,
+        "successful": 5,
+        "failed": 0,
+        "blocked": 0,
+        "usefulRepeats": 0,
+        "repeated": 0,
+        "finalCalls": 0,
+        "remaining": 19
+      }
+    },
+    "queries": [
+      "AI model release November 2026 official announcement",
+      "LLM model release November 2026 official blog",
+      "новое релиз ИИ модели ноябрь 2026",
+      "OpenAI official blog November 2026 model release GPT-6.2 Astra Sol changelog",
+      "OpenAI GPT-Image 2.6 Sunburst official release announcement date"
+    ],
+    "faults": [],
+    "window": {
+      "window": 8192,
+      "serverWindow": 8192,
+      "configuredWindow": 8192,
+      "compression": "none",
+      "omitted": 0
+    },
+    "sources": [
+      {
+        "title": "AI Models Released in November 2026 | No Code MBA",
+        "url": "https://www.nocode.mba/ai-release-tracker/2026/11",
+        "readStatus": "read",
+        "readCode": ""
+      },
+      {
+        "title": "New AI Models — November 2026 LLM Releases | LLM Gateway",
+        "url": "https://llmgateway.io/timeline",
+        "readStatus": "read",
+        "readCode": ""
+      },
+      {
+        "title": "ИИ и железо, ноябрь 2026: модели, GPU и память",
+        "url": "https://millionminer.com/ru/news/ai-hardware-update-november-2026",
+        "readStatus": "read",
+        "readCode": ""
+      },
+      {
+        "title": "AI Model Releases: November 2026 Update | Essa Mamdani",
+        "url": "https://essamamdani.com/blog/ai-model-releases-november-2026",
+        "readStatus": "read",
+        "readCode": ""
+      },
+      {
+        "title": "LLM Updates (November 2026) - AI Model Releases & Provider ...",
+        "url": "https://lmmarketcap.com/llm-updates",
+        "readStatus": "read",
+        "readCode": ""
+      },
+      {
+        "title": "Новые нейросети (LLM) — релизы за ноябрь 2026 | DevTrends",
+        "url": "https://devtrends.ru/llm/new",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "AI Model Releases November 2026: Day-by-Day List (Nov 24)",
+        "url": "https://beevr.ai/blog/ai-model-releases-november-2026",
+        "readStatus": "read",
+        "readCode": ""
+      },
+      {
+        "title": "LLM News Today (November 2026) – AI Model Releases - LLM Stats",
+        "url": "https://llm-stats.com/ai-news",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "Новости ИИ за 27 ноября 2026 — AI-дайджест - Пачка",
+        "url": "https://pachca.com/ai-digest/2026-11-27",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "New AI Model Releases News | November, 2026 (STARTUP EDITION)",
+        "url": "https://blog.mean.ceo/new-ai-model-releases-news-november-2026/",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "LLM Release Tracker: New AI Models by Date (2026) - nhimg.org",
+        "url": "https://nhimg.org/llm-release-tracker",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "OpenAI представила GPT-6 Cyber — флагманскую ИИ-модель ...",
+        "url": "https://rozetked.me/news/49301-openai-predstavila-gpt-6-cyber-flagmanskuyu-model-dlya-poiska-i-ustraneniya-uyazvimostey-v-po",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "November 2026 AI model releases: GPT-6 Cyber, ChatGPT Images ...",
+        "url": "https://chatgbot.ai/en/blog/november-2026-ai-model-releases",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "НИУ ВШЭ сделает ИИ частью новой образовательной модели",
+        "url": "https://www.vedomosti.ru/press_releases/2026/11/25/niu-vshe-sdelaet-ii-chastyu-novoi-obrazovatelnoi-modeli",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "AI Model Releases — November 2026 (Live Tracker) | AIFOD",
+        "url": "https://af.net/realtime/ai-model-releases-november-2026/",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "Google представила новую ИИ-модель Gemini 4 Hydrogen",
+        "url": "https://meduza.io/news/2026/11/13/google-predstavila-novuyu-ii-model-gemini-4-hydrogen",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "AI model releases 2026: month-by-month timeline",
+        "url": "https://newaimodelstracker.com/ai-model-releases-2026/",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "AI Model Releases in November 2026: Confirmed Updates | BenchLM",
+        "url": "https://benchlm.ai/model-updates/releases/november-2026",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "Google открыл доступ к Gemini 4 Carbon: модель в 2–6 раз ... - Habr",
+        "url": "https://habr.com/ru/companies/gptunnel/articles/1106822/",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "November 2026 AI Model Updates: Every Launch, Access Change ...",
+        "url": "https://local-ai-zone.github.io/blog/November_2026_AI_Model_Updates.html",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "Anthropic запустила новые ИИ-модели Fable и Mythos с ... - Delo.ua",
+        "url": "https://delo.ua/ru/news/anthropic-zapustila-novye-ii-modeli-fable-i-mythos-s-ponizennoi-cenoi-pered-ipo-476055/",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "OpenAI Launches GPT-6.2 Astra and Sol Models - Emergent",
+        "url": "https://emergent.sh/news/openai-launches-gpt-6-2-astra-sol-models",
+        "readStatus": "read",
+        "readCode": ""
+      },
+      {
+        "title": "GPT Image 2.6 Release Date: What OpenAI Launched ... - PixVerse AI",
+        "url": "https://pixverse.ai/en/blog/gpt-image-2-6-release-date",
+        "readStatus": "read",
+        "readCode": ""
+      },
+      {
+        "title": "Introducing GPT-6.2 Astra and Sol - OpenAI",
+        "url": "https://openai.com/index/introducing-gpt-6-2-astra-sol/",
+        "readStatus": "read",
+        "readCode": ""
+      },
+      {
+        "title": "GPT-Image-2.6 Sunburst Model | OpenAI API",
+        "url": "https://developers.openai.com/api/docs/models/gpt-image-2.6-sunburst",
+        "readStatus": "read",
+        "readCode": ""
+      },
+      {
+        "title": "GPT-6.2 Astra and Sol system card - OpenAI Deployment Safety Hub",
+        "url": "https://deploymentsafety.openai.com/gpt-6-2-astra-sol/gpt-6-2-astra-sol.pdf",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "Image 2.6 release date & API | Lumina by ByteDance - BytePlus AI",
+        "url": "https://ai.byteplus.com/lumina/en/image/images-2-6-release-date",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "Model Release Notes - OpenAI Help Center",
+        "url": "https://help.openai.com/en/articles/9624314-model-release-notes",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "Images 2.6: Release Date, Access & What Changed",
+        "url": "https://www.nocode.mba/ai-release-tracker/releases/images-2-6",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "GPT-6.2 Astra and Sol are now available - Announcements ...",
+        "url": "https://community.openai.com/t/gpt-6-2-astra-and-sol-are-now-available/1417531",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "GPT Image 2.6 Sunburst Release Notes - flonno.com",
+        "url": "https://www.flonno.com/blog/gpt-image-2-6-sunburst-release-95305df6-b59e-4d34-9cd1-4cffe643bf91",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "Introducing GPT-6 Sol and Luna - OpenAI",
+        "url": "https://openai.com/index/introducing-gpt-6-sol-and-luna/",
+        "readStatus": "snippet"
+      },
+      {
+        "title": "GPT-Image-2.6 Flare & Sunburst Launch: 6-Second API Gen",
+        "url": "https://emergent.sh/news/gpt-image-2-6-flare-sunburst-launch-6-second",
+        "readStatus": "snippet"
+      }
+    ]
+  },
+  {
+    "run": "prism8",
+    "scenario": "greet",
+    "prompt": "Привет!",
+    "content": "Привет! Чем могу помочь?",
+    "first": 2443,
+    "firstUseful": null,
+    "tool": null,
+    "ms": 2664,
+    "finish": {
+      "type": "done"
+    },
+    "stats": {
+      "type": "metrics",
+      "version": 1,
+      "requestId": "0342645c-85c0-44b4-9c8f-baa77e64a552",
+      "modelId": "local-a33c0c68-56a2-4986-a1d8-80e25605dc00",
+      "modelName": "Ternary-Bonsai-2.5-27B",
+      "provider": "llama.cpp · Prism ML",
+      "status": "completed",
+      "modelFinishReason": "stop",
+      "totalMs": 2663,
+      "firstProviderMs": 400,
+      "firstAnswerMs": 2442,
+      "firstPublishedMs": 2442,
+      "calls": [
+        {
+          "role": "answer",
+          "retry": false,
+          "offsetMs": 10,
+          "firstFragmentMs": 390,
+          "usage": {
+            "input": 111,
+            "output": 83,
+            "total": 194
+          },
+          "timing": {
+            "promptMs": 379.863,
+            "decodeMs": 2262.374,
+            "promptEvaluated": 111,
+            "decodeTokens": 83,
+            "generationRate": 36.24511243499086
+          },
+          "status": "completed",
+          "finishReason": "stop",
+          "durationMs": 2652
+        }
+      ],
+      "phases": {
+        "plan": 0,
+        "prepare": 6,
+        "context": 4,
+        "answer": 2652
+      },
+      "tools": {
+        "calls": 0,
+        "success": 0,
+        "errors": 0,
+        "retries": 0
+      },
+      "issues": {},
+      "search": {},
+      "execution": {
+        "attempted": 0,
+        "executed": 0,
+        "successful": 0,
+        "failed": 0,
+        "blocked": 0,
+        "usefulRepeats": 0,
+        "repeated": 0,
+        "finalCalls": 0,
+        "remaining": 24
+      }
+    },
+    "queries": [],
+    "faults": [],
+    "window": {
+      "window": 8192,
+      "serverWindow": 8192,
+      "configuredWindow": 8192,
+      "compression": "none",
+      "omitted": 0
+    },
+    "sources": []
+  },
+  {
+    "run": "prism8",
+    "scenario": "html",
+    "prompt": "Напиши пример аккуратной одностраничной HTML-страницы портфолио. Сначала коротко опиши структуру, затем дай цельный самостоятельный HTML с 4 секциями и адаптивным CSS.",
+    "content": "## Структура\n1. **Шапка (Header)** — логотип/имя и навигация\n2. **О себе (About)** — краткое описание и ключевые факты\n3. **Проекты (Projects)** — сетка карточек с 4 примерами работ\n4. **Контакты (Contacts)** — ссылки и контактная информация\n\n---\n\n```html\n<!DOCTYPE html>\n<html lang=\"ru\">\n<head>\n  <meta charset=\"UTF-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n  <title>Мои проекты — Портфолио</title>\n  <style>\n    /* ===== Ресет и базовые стили ===== */\n    *, *::before, *::after {\n      box-sizing: border-box;\n      margin: 0;\n      padding: 0;\n    }\n\n    html {\n      scroll-behavior: smooth;\n    }\n\n    body {\n      font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, sans-serif;\n      color: #1a1a2e;\n      background: #f8f9fa;\n      line-height: 1.6;\n    }\n\n    /* ===== Шапка ===== */\n    header {\n      background: #1a1a2e;\n      color: #fff;\n      position: sticky;\n      top: 0;\n      z-index: 100;\n    }\n\n    .header-inner {\n      max-width: 1100px;\n      margin: 0 auto;\n      padding: 1.2rem 1.5rem;\n      display: flex;\n      align-items: center;\n      justify-content: space-between;\n    }\n\n    .logo {\n      font-size: 1.4rem;\n      font-weight: 700;\n      letter-spacing: 0.03em;\n    }\n\n    nav ul {\n      display: flex;\n      list-style: none;\n      gap: 1.8rem;\n    }\n\n    nav a {\n      color: #cfd8dc;\n      text-decoration: none;\n      font-size: 0.95rem;\n      transition: color 0.2s;\n    }\n\n    nav a:hover {\n      color: #fff;\n    }\n\n    /* ===== Секция «О себе» ===== */\n    .about {\n      max-width: 1100px;\n      margin: 0 auto;\n      padding: 4rem 1.5rem;\n    }\n\n    .about h1 {\n      font-size: 2.4rem;\n      margin-bottom: 1rem;\n    }\n\n    .about p {\n      max-width: 650px;\n      font-size: 1.05rem;\n      color: #444;\n    }\n\n    .about-facts {\n      margin-top: 1.5rem;\n      display: flex;\n      gap: 2rem;\n      flex-wrap: wrap;\n    }\n\n    .fact {\n      font-size: 0.95rem;\n      color: #555;\n    }\n\n    .fact span {\n      font-weight: 700;\n      color: #1a1a2e;\n    }\n\n    /* ===== Секция «Проекты» ===== */\n    .projects {\n      background: #fff;\n      padding: 4rem 1.5rem;\n    }\n\n    .projects-inner {\n      max-width: 1100px;\n      margin: 0 auto;\n    }\n\n    .projects h2 {\n      font-size: 2rem;\n      margin-bottom: 2rem;\n    }\n\n    .projects-grid {\n      display: grid;\n      grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));\n      gap: 1.5rem;\n    }\n\n    .card {\n      background: #f8f9fa;\n      border-radius: 10px;\n      overflow: hidden;\n      transition: transform 0.2s, box-shadow 0.2s;\n    }\n\n    .card:hover {\n      transform: translateY(-4px);\n      box-shadow: 0 8px 20px rgba(0,0,0,0.08);\n    }\n\n    .card-img {\n      width: 100%;\n      height: 160px;\n      background: linear-gradient(135deg, #667eea, #764ba2);\n      display: flex;\n      align-items: center;\n      justify-content: center;\n      color: #fff;\n      font-size: 2.5rem;\n    }\n\n    .card-body {\n      padding: 1rem 1.2rem;\n    }\n\n    .card-body h3 {\n      font-size: 1.05rem;\n      margin-bottom: 0.4rem;\n    }\n\n    .card-body p {\n      font-size: 0.9rem;\n      color: #666;\n      margin-bottom: 0.6rem;\n    }\n\n    .card-tags {\n      display: flex;\n      flex-wrap: wrap;\n      gap: 0.4rem;\n    }\n\n    .tag {\n      background: #e8eaf6;\n      color: #4a4a6a;\n      padding: 0.25rem 0.6rem;\n      border-radius: 12px;\n      font-size: 0.75rem;\n    }\n\n    /* ===== Секция «Контакты» ===== */\n    .contacts {\n      max-width: 1100px;\n      margin: 0 auto;\n      padding: 4rem 1.5rem;\n      text-align:",
+    "first": 3877,
+    "firstUseful": 4189,
+    "tool": null,
+    "ms": 165009,
+    "finish": {
+      "type": "done",
+      "reason": "length",
+      "partial": true
+    },
+    "stats": {
+      "type": "metrics",
+      "version": 1,
+      "requestId": "796a5b55-43c7-4e39-982e-9836e3906c3c",
+      "modelId": "local-a33c0c68-56a2-4986-a1d8-80e25605dc00",
+      "modelName": "Ternary-Bonsai-2.5-27B",
+      "provider": "llama.cpp · Prism ML",
+      "status": "paused",
+      "reason": "length",
+      "modelFinishReason": "length",
+      "totalMs": 165008,
+      "firstProviderMs": 3875,
+      "firstAnswerMs": 3876,
+      "firstPublishedMs": 3876,
+      "calls": [
+        {
+          "role": "answer",
+          "retry": false,
+          "offsetMs": 14,
+          "firstFragmentMs": 3862,
+          "usage": {
+            "input": 2091,
+            "output": 2013,
+            "total": 4104
+          },
+          "timing": {
+            "promptMs": 3851.704,
+            "decodeMs": 56505.209,
+            "promptEvaluated": 2091,
+            "decodeTokens": 2013,
+            "generationRate": 35.60733666165185
+          },
+          "status": "completed",
+          "finishReason": "tool_calls",
+          "durationMs": 60367
+        },
+        {
+          "role": "answer",
+          "retry": false,
+          "offsetMs": 60418,
+          "firstFragmentMs": 5842,
+          "usage": {
+            "input": 3088,
+            "output": 2048,
+            "total": 5136
+          },
+          "timing": {
+            "promptMs": 5601.583,
+            "decodeMs": 58274.11,
+            "promptEvaluated": 3088,
+            "decodeTokens": 2048,
+            "generationRate": 35.127091602085386
+          },
+          "status": "completed",
+          "finishReason": "length",
+          "durationMs": 63887
+        },
+        {
+          "role": "answer",
+          "retry": true,
+          "offsetMs": 124314,
+          "firstFragmentMs": 2529,
+          "usage": {},
+          "timing": {},
+          "status": "failed",
+          "durationMs": 40693
+        }
+      ],
+      "phases": {
+        "plan": 0,
+        "prepare": 2,
+        "context": 49,
+        "answer": 164948,
+        "tool": 6
+      },
+      "tools": {
+        "calls": 1,
+        "success": 1,
+        "errors": 0,
+        "retries": 0
+      },
+      "issues": {},
+      "search": {},
+      "execution": {
+        "attempted": 1,
+        "executed": 1,
+        "successful": 1,
+        "failed": 0,
+        "blocked": 0,
+        "usefulRepeats": 0,
+        "repeated": 0,
+        "finalCalls": 1,
+        "remaining": 23
+      }
+    },
+    "queries": [],
+    "faults": [
+      {
+        "category": "timeout",
+        "text": "Модель не успела завершить ответ. Повторите запрос или выберите другую модель."
+      }
+    ],
+    "window": {
+      "window": 8192,
+      "serverWindow": 8192,
+      "configuredWindow": 8192,
+      "compression": "none",
+      "omitted": 0
+    },
+    "sources": []
+  },
+  {
+    "run": "prism8",
+    "scenario": "tech",
+    "prompt": "Объясни, почему SQLite в режиме WAL допускает одного писателя. Коротко, с простым примером.",
+    "content": "SQLite в режиме WAL (Write-Ahead Logging) использует журнал записи, чтобы отделить чтение и запись.\n\n### Почему один писатель\n\nКогда несколько процессов пытаются писать одновременно, им нужно согласовать, как изменять данные в файле базы и в WAL-файле. Если два писателя начнут менять данные одновременно, данные могут повредиться, так как порядок изменений будет неопределённым.\n\nДля этого SQLite использует блокировку. Только один процесс может владеть блокировкой записи в любой момент времени, что предотвращает конфликты.\n\n### Простой пример\n\n1. **Процесс A** начинает писать:\n   ```sql\n   BEGIN;\n   UPDATE users SET name = 'Alice' WHERE id = 1;\n   ```\n   SQLite закрепляет за ним блокировку записи.\n\n2. **Процесс B** пытается написать:\n   ```sql\n   BEGIN;\n   UPDATE users SET name = 'Bob' WHERE id = 1;\n   ```\n   SQLite возвращает ошибку: \"database is locked\" (база данных заблокирована).\n\n3. **Процесс A** завершает запись:\n   ```sql\n   COMMIT;\n   ```\n   Блокировка освобождается, и процесс B может выполнить свою запись.\n\nТаким образом, WAL позволяет нескольким процессам читать данные одновременно, но только один процесс может писать, что обеспечивает целостность данных.",
+    "first": 9751,
+    "firstUseful": 9983,
+    "tool": null,
+    "ms": 18035,
+    "finish": {
+      "type": "done"
+    },
+    "stats": {
+      "type": "metrics",
+      "version": 1,
+      "requestId": "d34ab4e8-e2b0-47c6-9171-fb240c034944",
+      "modelId": "local-a33c0c68-56a2-4986-a1d8-80e25605dc00",
+      "modelName": "Ternary-Bonsai-2.5-27B",
+      "provider": "llama.cpp · Prism ML",
+      "status": "completed",
+      "modelFinishReason": "stop",
+      "totalMs": 18031,
+      "firstProviderMs": 9748,
+      "firstAnswerMs": 9748,
+      "firstPublishedMs": 9748,
+      "calls": [
+        {
+          "role": "answer",
+          "retry": false,
+          "offsetMs": 6376,
+          "firstFragmentMs": 3372,
+          "usage": {
+            "input": 1771,
+            "output": 298,
+            "total": 2069
+          },
+          "timing": {
+            "promptMs": 3358.81,
+            "decodeMs": 8283.86,
+            "promptEvaluated": 1771,
+            "decodeTokens": 298,
+            "generationRate": 35.85285120704599
+          },
+          "status": "completed",
+          "finishReason": "stop",
+          "durationMs": 11655
+        }
+      ],
+      "phases": {
+        "plan": 0,
+        "prepare": 6358,
+        "context": 15,
+        "answer": 11655
+      },
+      "tools": {
+        "calls": 0,
+        "success": 0,
+        "errors": 0,
+        "retries": 0
+      },
+      "issues": {},
+      "search": {},
+      "execution": {
+        "attempted": 0,
+        "executed": 0,
+        "successful": 0,
+        "failed": 0,
+        "blocked": 0,
+        "usefulRepeats": 0,
+        "repeated": 0,
+        "finalCalls": 0,
+        "remaining": 24
+      }
+    },
+    "queries": [],
+    "faults": [],
+    "window": {
+      "window": 8192,
+      "serverWindow": 8192,
+      "configuredWindow": 8192,
+      "compression": "none",
+      "omitted": 0
+    },
+    "sources": []
+  }
+]

@@ -20,7 +20,7 @@ export function localFolderUI({root,dialog,api,jsonOpts,toast,chatId,ensureChat,
   const $ = name=>root.querySelector('[data-'+name+']');
   const connect = $('connect'), search = $('search');
   const chip = $('access');
-  const sessions = new Map(), muted = new Set();
+  const sessions=new Map();
   let visible = false, viewVersion = 0, fileVersion = 0, searchVersion = 0, consent;
   const session = ()=>sessions.get(chatId());
   const toggle = (node,show)=>node.classList.toggle('hidden',!show);
@@ -34,7 +34,7 @@ export function localFolderUI({root,dialog,api,jsonOpts,toast,chatId,ensureChat,
 
   function updateChip() {
     const enabled = session()?.status==='connected';
-    const active = enabled&&!muted.has(chatId());
+    const active=enabled&&session()?.readAllowed!==false;
     toggle(chip,enabled);
     chip.setAttribute('aria-pressed',String(active));
     chip.textContent = active ? 'Доступ ИИ: вкл' : 'Доступ ИИ: выкл';
@@ -42,12 +42,16 @@ export function localFolderUI({root,dialog,api,jsonOpts,toast,chatId,ensureChat,
       'Нажмите, чтобы дать модели доступ к подключённой папке.';
     onChange();
   }
-  chip.onclick = ()=>{
-    const id = chatId();
-    if (!id||session()?.status!=='connected') return;
-    if (muted.has(id)) muted.delete(id);
-    else muted.add(id);
-    updateChip();
+  chip.onclick = async ()=>{
+    const id=chatId(), resource=session();
+    if(!id||resource?.status!=='connected')return;
+    chip.disabled=true;
+    try {
+      const {result}=await request('access',id,{id:resource.id,allow:resource.readAllowed===false});
+      if(sessions.get(id)?.id===resource.id)sessions.set(id,result);
+      if(id===chatId())updateChip();
+    } catch(error) {toast(error.message);}
+    finally {chip.disabled=false;}
   };
 
   function renderConnection() {
@@ -179,7 +183,6 @@ export function localFolderUI({root,dialog,api,jsonOpts,toast,chatId,ensureChat,
       await saveChat();
       const {result} = await request('attach',id,{path:text});
       sessions.set(id,result);
-      muted.delete(id);
       if (chatId()===id) {
         viewVersion++;
         connect.reset();
@@ -211,7 +214,6 @@ export function localFolderUI({root,dialog,api,jsonOpts,toast,chatId,ensureChat,
     try {
       await request('detach',id,{id:resource.id});
       sessions.delete(id);
-      muted.delete(id);
       if (id===chatId()) {
         viewVersion++;
         if (consent?.chatId===id) closeConsent();
@@ -262,14 +264,15 @@ export function localFolderUI({root,dialog,api,jsonOpts,toast,chatId,ensureChat,
     consentPreview.textContent = '';
     if (dialog.open) dialog.close();
   }
-  async function decide(allow) {
+  async function decide(allow,scope) {
     const pending = consent;
     if (!pending) return;
     closeConsent(pending.id);
-    try { await request('consent',pending.chatId,{id:pending.id,allow}); }
+    try { await request('consent',pending.chatId,{id:pending.id,allow,scope}); }
     catch (error) { toast(error.message); }
   }
   dialog.querySelector('[data-allow]').onclick = ()=>void decide(true);
+  dialog.querySelector('[data-allow-turn]').onclick=()=>void decide(true,'turn');
   dialog.querySelector('[data-deny]').onclick = ()=>void decide(false);
   dialog.addEventListener('cancel',event=>{event.preventDefault();void decide(false);});
 
@@ -287,9 +290,9 @@ export function localFolderUI({root,dialog,api,jsonOpts,toast,chatId,ensureChat,
     pick:chooseFolder,
     summary() {
       const resource=session();
-      return resource?{name:resource.name,connected:resource.status==='connected',allowed:resource.status==='connected'&&!muted.has(chatId())}:null;
+      return resource?{name:resource.name,connected:resource.status==='connected',allowed:resource.status==='connected'&&resource.readAllowed!==false}:null;
     },
-    context() { return session()?.status==='connected'&&!muted.has(chatId()) ? session().id : null; },
+    context() { return session()?.status==='connected'&&session()?.readAllowed!==false ? session().id : null; },
     receive(packet,id) {
       if (packet.type==='folder_consent_closed') {
         closeConsent(packet.id);
@@ -299,6 +302,7 @@ export function localFolderUI({root,dialog,api,jsonOpts,toast,chatId,ensureChat,
       consent = {id:packet.id,chatId:id};
       const {name,origin,model} = packet.recipient;
       dialog.querySelector('[data-recipient]').textContent = [name,model,origin].join(' · ');
+      dialog.querySelector('[data-consent-scope]').textContent='Согласие до конца запроса действует для чтения и передачи данных папки «'+packet.folderName+'» этой модели.';
       consentPreview.textContent = JSON.stringify(packet.preview,null,2);
       if (!dialog.open) dialog.showModal();
       dialog.querySelector('[data-deny]').focus();

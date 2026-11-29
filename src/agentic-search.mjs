@@ -54,7 +54,8 @@ export const bareAgentToolCall = text =>
 const expandMarkers = draft => mapProse(draft,line=>line.replace(groupedMarkers,(_,values)=>
   values.split(/\s*[,;]\s*/u).map(value=>'['+value+']').join(' ')));
 const neutral = (draft,evidence) => mapProse(sanitizeResearchDraft(expandMarkers(draft),evidence),
-  line=>line.replace(/^ {0,3}\[[^\]]+\]:.*$/u,''));
+  line=>line.replace(/^ {0,3}\[[^\]]+\]:.*$/u,'')
+    .replace(/\[[SС](?:[a-f\d]{1,12}|\.{3}|…)(?:\s*[,;]\s*[SС][a-f\d]{1,12})*\]/giu,''));
 
 export function agentAnswerDraft(draft,materials,evidence) {
   const rows=[], references=new Map();
@@ -84,10 +85,11 @@ export function agentAnswerDraft(draft,materials,evidence) {
   return JSON.stringify({blocks:rows});
 }
 
-export function provisionalAgentAnswer(draft,evidence,language='ru') {
+export function provisionalAgentAnswer(draft,evidence,language='ru',technical=false) {
   const text=neutral(draft,evidence).trim();
   if(!text)return '';
-  const note=language==='ru'?'Предварительный ответ. Эти сведения ещё требуют подтверждения по источникам.':
-    'Preliminary answer. These details still need confirmation from sources.';
+  const note=technical?(language==='ru'?'Предварительный ответ. Проверка этих сведений не завершилась.':
+    'Preliminary answer. Verification did not finish.'):(language==='ru'?'Предварительный ответ. Эти сведения ещё требуют подтверждения по источникам.':
+    'Preliminary answer. These details still need confirmation from sources.');
   return '> '+note+'\n\n'+text;
 }

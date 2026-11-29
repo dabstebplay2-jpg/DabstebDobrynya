@@ -5,7 +5,7 @@ import {keepWorkEvent,settleWork,responseDetails,resizePanel} from './src/chat-p
 import {compactWork,hasActivity,keepAgentEvent,noteWork,timelineView} from './src/obsidian-work.mjs';
 import {configureMascot,releaseMascot} from './src/dabi-mascot.mjs';
 import {cleanGenerationStats,clockText,phaseLabels,statsMode,summarizeGeneration} from './src/generation-stats.mjs';
-import { decodeResponseBlock } from './src/response-format.mjs';
+import {decodeResponseBlock,isResponseFileFence,responseFenceClosed} from './src/response-format.mjs';
 import { workspaceUI } from './src/workspace-ui.mjs';
 import { localFolderUI } from './src/local-folder-ui.mjs';
 import {localManagerUI} from './src/local-model-manager-ui.mjs';
@@ -977,9 +977,11 @@ function renderCurrentSettings() {
     const block = decodeResponseBlock(lang,code);
     if (block?.type==='chart') return chartSvg(block.chart);
     if (block?.type==='file') {
-      const {filename,content} = block;
-      return `<div class="generated-file"><div class="generated-file-icon">${icon('file')}</div><div><strong>${esc(filename)}</strong><small>Текстовый файл · ${content.length} символов</small></div><button class="download-text-file" data-name="${esc(filename)}" data-content="${esc(content)}" title="Скачать текстовый файл">${icon('download')} Скачать</button></div>`;
+      const {filename,content,format}=block;
+      const encoded=encodeURIComponent(JSON.stringify(content));
+      return `<div class="generated-file"><div class="generated-file-icon">${icon('file')}</div><div><strong>${esc(filename)}</strong><small>${esc(format)} · ${content.length} символов</small></div><button class="download-text-file" data-name="${esc(filename)}" data-content="${esc(encoded)}" title="Скачать файл">${icon('download')} Скачать</button></div>`;
     }
+    if (isResponseFileFence(lang)) return '<p class="help">Не удалось подготовить файл. Проверьте формат блока.</p>';
     const highlighted=highlightCode(code,lang);
     return `<div class="code-block"><div class="code-head"><span>${esc(lang||'text')}</span><button class="copy-code" title="Копировать код">${icon('copy')} Копировать</button></div><pre><code>${highlighted}</code></pre></div>`;
   };
@@ -1221,6 +1223,8 @@ function renderCurrentSettings() {
       ['До показа текста',formatDuration(stats.firstVisibleMs)],
       ['Опубликованные блоки',stats.search?.publishedBlocks],['Сверенные исправления',stats.search?.repaired],
       ['До текста модельного ответа',formatDuration(stats.firstAnswerMs)],
+      ['До отправки текста сервером',formatDuration(stats.firstPublishedMs)],
+      ['От получения до показа',formatDuration(stats.renderLagMs)],
       ['Входные токены',amount(summary.tokens.input)],['Выходные токены',amount(summary.tokens.output)],
       ['Всего токенов'+(summary.totalCalculated?' · сумма':''),amount(summary.tokens.total)],['Токены рассуждений',summary.tokens.reasoning.value==null?null:amount(summary.tokens.reasoning)],
       ['Скорость генерации'+(summary.generation.value!=null&&!summary.generationNative?' · расчёт':''),amount(summary.generation,' ток/с')],
@@ -1261,13 +1265,17 @@ function renderCurrentSettings() {
     responseDetails(article,message,sourceList,esc);
     if (getChat()?.showReasoning===false) article.querySelector('[data-keep=thought]')?.setAttribute('hidden','');
     const root = article.querySelector('[data-stream-text]');
-    if (root.raw !== message.content || root.sources !== message.sources) {
+    if (root.raw !== message.content || root.sources !== message.sources || root.live!==live) {
       let blocks;
       try {
         // Tokenize the whole message so lists, fences and reference links share context.
         blocks = markedApi.lexer(message.content || '').filter(token => token.type !== 'space')
-          .map(token => message.localFolderAnswer ? markedApi.parser([token],{...markedApi.defaults,renderer:folderRenderer}) :
-            markedApi.parser([token]));
+          .map(token => {
+            if(token.type==='code'&&isResponseFileFence(token.lang)&&!responseFenceClosed(token.raw||''))
+              return '<p class="help">'+(live?'Готовлю файл…':'Формирование файла прервано.')+'</p>';
+            return message.localFolderAnswer ? markedApi.parser([token],{...markedApi.defaults,renderer:folderRenderer}) :
+              markedApi.parser([token]);
+          });
       } catch {
         blocks = [`<p>${esc(message.content)}</p>`];
       }
@@ -1308,10 +1316,14 @@ function renderCurrentSettings() {
       }
       root.raw = message.content;
       root.sources = message.sources;
+      root.live = live;
     }
     const shownAt=responseClocks.get(message);
     if (shownAt!==undefined && message.generationStats?.firstVisibleMs==null && root.textContent?.trim() && !document.hidden) {
-      message.generationStats={...message.generationStats,firstVisibleMs:Math.round(performance.now()-shownAt)};
+      const firstVisibleMs=Math.round(performance.now()-shownAt);
+      const firstReceivedMs=message.generationStats?.firstReceivedMs;
+      message.generationStats={...message.generationStats,firstVisibleMs,
+        ...(Number.isFinite(firstReceivedMs)?{renderLagMs:Math.max(0,firstVisibleMs-firstReceivedMs)}:{})};
       if (!live) void saveNow().catch(()=>{});
     }
     updateGenerationStats(article,message);
@@ -1328,8 +1340,9 @@ function renderCurrentSettings() {
     error.hidden = !message.error;
     article.classList.toggle('has-error',!!message.error);
     const note = article.querySelector('.answer-note');
-    const text = message.provisionalAnswer?(live?'Предварительный ответ · идёт проверка источников':'Предварительный ответ · проверка не завершена'):
-      {stopped:'Ответ остановлен.',limit:'Достигнут лимит модели.',partial:'Ответ составлен по доступным результатам.'}[message.completion] || '';
+    const text = message.provisionalAnswer?(live?'Предварительный ответ · источники ещё проверяются':'Предварительный ответ · проверка не завершена'):
+      {stopped:'Ответ остановлен.',interrupted:'Поток прервался. Сохранена доступная часть.',limit:'Достигнут лимит модели.',
+        unavailable:'Требуемое действие недоступно.',partial:'Ответ составлен по доступным результатам.'}[message.completion] || '';
     if (note.textContent!==text) note.textContent=text;
     note.hidden = !text;
     const technical=article.querySelector('.error-detail');
@@ -1496,7 +1509,12 @@ function renderCurrentSettings() {
       reasoningChoice:chatReasoning()[identity(state.selected)]??null,searchMode:state.searchMode,searchProtocol:4,messages,
       chatId:c.id,workspace:workspace.context(),...(localFolderId?{localFolderId}:{})};
     const controller=state.controller;
+    let savedContent='', checkpoint;
     const timer=setInterval(()=>{
+      if(!checkpoint&&assistant.content&&assistant.content!==savedContent){
+        savedContent=assistant.content;
+        checkpoint=saveNow().catch(()=>{}).finally(()=>{checkpoint=null;});
+      }
       if (generationMode()!=='hidden' && !document.hidden) {
         updateStatsClock($('conversation').querySelector('[data-id="'+assistant.id+'"]'),assistant);
       }
@@ -1510,6 +1528,8 @@ function renderCurrentSettings() {
       if(!response.body)throw Error('Сервер не вернул поток ответа.');
       const reader=response.body.getReader(),decode=new TextDecoder();let buf='', completed=false;
       const receive=line=>{if(!line.trim())return;const packet=JSON.parse(line);
+        if(['delta','draft_answer','validated_output'].includes(packet.type)&&packet.text?.trim()&&assistant.generationStats.firstReceivedMs==null)
+          assistant.generationStats.firstReceivedMs=Math.round(performance.now()-responseClocks.get(assistant));
         switch(packet.type){case 'search_decision':assistant.activity.searchRequested=!!packet.enabled;break;
           case 'search_budget':assistant.activity.queryLimit=packet.limit||0;assistant.activity.queriesUsed=packet.used||0;break;
           case 'media':if(packet.item?.kind==='image' && !assistant.media.some(item=>item.url===packet.item.url))assistant.media=[...assistant.media,packet.item].slice(0,6);break;
@@ -1531,7 +1551,8 @@ function renderCurrentSettings() {
           case 'extension_approval':approvals.set(packet.id,extensionApproval(packet,toast));break;
           case 'extension_approval_closed':approvals.get(packet.id)?.();approvals.delete(packet.id);break;
           case 'metrics': {
-            const stats=cleanGenerationStats({...packet,firstVisibleMs:assistant.generationStats.firstVisibleMs,
+            const {firstReceivedMs,firstVisibleMs,renderLagMs}=assistant.generationStats;
+            const stats=cleanGenerationStats({...packet,firstReceivedMs,firstVisibleMs,renderLagMs,
               search:{...assistant.generationStats.search,...packet.search}});
             if (stats) assistant.generationStats=stats;
             break;
@@ -1539,10 +1560,10 @@ function renderCurrentSettings() {
           case 'research_metrics':
             assistant.generationStats=cleanGenerationStats({...assistant.generationStats,search:{...assistant.generationStats.search,...packet}});
             break;
-          case 'delta':assistant.content+=packet.text||'';assistant.workSignal={answer:true};state.status='Формирую ответ';stage(assistant,'answer');break;
-          case 'reset_output':assistant.content='';break;
+          case 'delta':assistant.content+=packet.text||'';assistant.provisionalAnswer=packet.provisional===true;assistant.workSignal={answer:true};state.status='Формирую ответ';stage(assistant,'answer');break;
+          case 'reset_output':assistant.content='';assistant.provisionalAnswer=false;break;
           case 'draft_answer':assistant.content=packet.text||'';assistant.provisionalAnswer=true;break;
-          case 'validated_output':assistant.content=packet.text||'';assistant.provisionalAnswer=false;if(assistant.content)stage(assistant,'answer');break;
+          case 'validated_output':assistant.content=packet.text||'';assistant.provisionalAnswer=packet.provisional===true;if(assistant.content)stage(assistant,'answer');break;
           case 'reasoning':assistant.reasoning+=packet.text||'';break;
           case 'reasoning_usage':assistant.reasoningTokens=packet.tokens;break;
           case 'search_query':if(packet.query?.trim()){assistant.activity.searchQueries.push(packet.query);assistant.activity.searchRequested=true;stage(assistant,'search').items.push(packet.query);}break;
@@ -1563,7 +1584,8 @@ function renderCurrentSettings() {
           case 'warning':assistant.warning=packet.text;break;
           case 'error':assistant.error=packet.text;assistant.errorDetail=packet.detail;assistant.errorType=packet.category;completed=true;break;
           case 'task':if(packet.task?.state!=='running')completed=true;break;
-          case 'done':assistant.completion=['length','context'].includes(packet.reason)?'limit':packet.partial?'partial':undefined;completed=true;break;
+          case 'done':assistant.completion=packet.reason==='tool_unavailable'?'unavailable':
+            ['length','context'].includes(packet.reason)?'limit':packet.partial?'partial':undefined;completed=true;break;
         }requestRender();};
       while(true){const {value,done}=await reader.read();if(done)break;buf+=decode.decode(value,{stream:true});let at;while((at=buf.indexOf('\n'))>=0){const line=buf.slice(0,at);buf=buf.slice(at+1);receive(line);}}
       buf+=decode.decode();if(buf.trim())receive(buf);
@@ -1571,7 +1593,12 @@ function renderCurrentSettings() {
       void healthUI.emit('FRONTEND_STREAM_READY');
     } catch(e) {
       if(controller.signal.aborted){assistant.completion='stopped';}
-      else {assistant.error=e instanceof TypeError?'Связь с сервером DD прервалась.':e.message||'Сбой генерации.';assistant.errorDetail=e.detail;assistant.errorType=e.category||'interrupted';}
+      else {
+        assistant.error=e instanceof TypeError?'Связь с сервером DD прервалась.':e.message||'Сбой генерации.';
+        assistant.errorDetail=e.detail;
+        assistant.errorType=e.category||'interrupted';
+        if(assistant.content&&assistant.errorType==='interrupted')assistant.completion='interrupted';
+      }
     } finally{
       clearInterval(timer);
       const connection=state.config?.providers.find(provider=>provider.id===payload.providerId);
@@ -1587,7 +1614,8 @@ function renderCurrentSettings() {
       const terminal=stats.status==='running';
       assistant.generationStats=cleanGenerationStats({...stats,clientTotalMs:Math.round(performance.now()-responseClocks.get(assistant)),
         calls:stats.calls.map(call=>call.status==='running'?{...call,status:controller.signal.aborted?'cancelled':'failed'}:call),
-        status:terminal?(controller.signal.aborted?'cancelled':assistant.error?'failed':assistant.completion==='limit'?'paused':'completed'):stats.status,
+        status:terminal?(controller.signal.aborted?'cancelled':assistant.error?(assistant.content?'partial':'failed'):
+          assistant.completion==='limit'?'paused':'completed'):stats.status,
         reason:terminal?(controller.signal.aborted?'stopped':assistant.errorType||undefined):stats.reason});
       localFolder.closeConsent();
       for (const close of approvals.values()) close();
@@ -1695,6 +1723,12 @@ function renderCurrentSettings() {
       const legacySearchMode = localStorage.getItem('aether-search-mode');
       for (const chat of state.chats) {
         if (!chat.searchMode) chat.searchMode=['on','off'].includes(legacySearchMode)?legacySearchMode:'auto';
+        for(const message of chat.messages||[])if(message.role==='assistant'&&message.generationStats?.status==='running'){
+          message.completion='interrupted';
+          message.generationStats=cleanGenerationStats({...message.generationStats,status:message.content?'partial':'failed',
+            reason:'interrupted',calls:(message.generationStats.calls||[]).map(call=>call.status==='running'?{...call,status:'failed'}:call)});
+          settleWork(message);
+        }
       }
       state.chatId=state.chats[0]?.id||null;
       state.selected=getChat()?.selection||null;
@@ -1849,8 +1883,9 @@ function renderCurrentSettings() {
       return;
     }
     const file=e.target.closest('.download-text-file');if(file){
-      const name=file.dataset.name,content=file.dataset.content;
-      const url=URL.createObjectURL(new Blob([content],{type:'text/plain;charset=utf-8'}));
+      const name=file.dataset.name;
+      const content=JSON.parse(decodeURIComponent(file.dataset.content));
+      const url=URL.createObjectURL(new Blob([content],{type:'application/octet-stream'}));
       const a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1200);return;
     }
     const code=e.target.closest('.copy-code');if(code){const text=code.closest('.code-block')?.querySelector('code')?.textContent||'';void copy(text);return;}

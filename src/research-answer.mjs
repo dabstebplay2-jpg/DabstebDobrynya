@@ -140,13 +140,34 @@ export function reviewInputs(blocks, bundle) {
   return {blocks:items,materials:[...offered.values()]};
 }
 
+function completeVerdicts(content) {
+  const prefix=/^\s*(?:```(?:json)?\s*)?\{\s*"checks"\s*:\s*\[/u.exec(content||'');
+  if(!prefix)return [];
+  const rows=[];
+  let start=-1, depth=0, quoted=false, escaped=false;
+  for(let i=prefix[0].length;i<Math.min(content.length,24000)&&rows.length<16;i++){
+    const char=content[i];
+    if(quoted){
+      if(escaped)escaped=false;
+      else if(char==='\\')escaped=true;
+      else if(char==='"')quoted=false;
+    } else if(char==='"')quoted=true;
+    else if(char===']'&&!depth)break;
+    else if(char==='{'){if(!depth)start=i;depth++;}
+    else if(char==='}'&&depth&&!--depth){
+      try{rows.push(JSON.parse(content.slice(start,i+1)));}catch{}
+    }
+  }
+  return rows;
+}
+
 function verdictMap(content, blocks) {
-  const checks=strictPlannerJson(content)?.checks;
+  const checks=strictPlannerJson(content)?.checks??completeVerdicts(content);
   const known=new Set(blocks.map(block=>block.id));
   const byId=new Map();
   if(Array.isArray(checks))for(const row of checks.slice(0,16)){
     if(!known.has(row?.id))continue;
-    if(byId.has(row.id))byId.set(row.id,{status:'unverified',reason:'duplicate_verdict'});
+    if(byId.has(row.id))byId.set(row.id,{status:'unchecked',reason:'duplicate_verdict'});
     else if(verdicts.has(row.status))byId.set(row.id,row);
   }
   return byId;
@@ -156,7 +177,7 @@ export function adjudicateMarkdown(blocks, content, {allowRepair=true} = {}) {
   const checks=verdictMap(content,blocks);
   const accepted=[], repairs=[], issues=[];
   for(const block of blocks){
-    const check=checks.get(block.id)||{status:'unverified',reason:'missing_verdict'};
+    const check=checks.get(block.id)||{status:'unchecked',reason:'verification_incomplete'};
     if(check.status==='supported'&&!block.conditionRisk&&!block.numericRisk) {accepted.push(block);continue;}
     if(check.status==='supported') {issues.push({id:block.id,reason:block.numericRisk?'number':'condition',status:'partial'});continue;}
     const reason=/^[a-z_]{1,40}$/u.test(check.reason||'')?check.reason:'unsupported';

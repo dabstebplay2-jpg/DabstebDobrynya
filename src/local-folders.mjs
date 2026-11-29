@@ -143,11 +143,12 @@ export function localFolders({protectedPaths = [], consentMs = 90000} = {}) {
   async function attach(chatId, raw) {
     if (!validWorkspaceId(chatId)) throw folderError('FOLDER_CHAT_REQUIRED','Сначала откройте диалог.');
     if (resources.has(chatId)) throw folderError('FOLDER_ALREADY_CONNECTED','Сначала отключите текущую папку.',409);
-    const resource = {...await connectFolder(raw,protectedPaths),id:randomUUID(),controller:new AbortController()};
+    const resource={...await connectFolder(raw,protectedPaths),id:randomUUID(),controller:new AbortController(),
+      access:new AbortController()};
     if (resources.has(chatId)) throw folderError('FOLDER_ALREADY_CONNECTED','Сначала отключите текущую папку.',409);
     resource.name = basename(resource.root);
     resources.set(chatId,resource);
-    return {...summary(resource),status:'connected'};
+    return {...summary(resource),status:'connected',readAllowed:true};
   }
   async function status(chatId) {
     const resource = resources.get(chatId);
@@ -155,17 +156,17 @@ export function localFolders({protectedPaths = [], consentMs = 90000} = {}) {
     const signal = signalFor(resource);
     try {
       await withDiskFolder(resource,signal,disk=>disk.status());
-      return {...summary(resource),status:'connected'};
+      return {...summary(resource),status:'connected',readAllowed:!!resource.access};
     } catch {
       return signal.aborted ? null : {...summary(resource),status:'unavailable'};
     }
   }
-  function operate(resource, action, args, signal, withRules = false) {
+  function operate(resource, action, args, signal, withRules = false, cache) {
     return withDiskFolder(resource,signalFor(resource,signal),async (disk, bounded)=>{
       if (action==='list') return disk.list(args.path??'',withRules?60:160);
       if (action==='read') return readFile(disk,args,withRules);
       return findFiles(disk,args,bounded);
-    });
+    },cache);
   }
 
   function requestConsent(chatId, resource, recipient, result, signal, notify) {
@@ -177,19 +178,32 @@ export function localFolders({protectedPaths = [], consentMs = 90000} = {}) {
       function finish(allow,error) {
         approvals.delete(id);
         until.removeEventListener('abort',cancel);
-        notify({type:'folder_consent_closed',id,allowed:allow===true});
+        notify({type:'folder_consent_closed',id,allowed:allow===true||allow==='turn'});
         if (error) reject(error);
         else resolve(allow);
       }
       until.addEventListener('abort',cancel,{once:true});
       approvals.set(id,{chatId,resourceId:resource.id,signal:until,finish});
-      try { notify({type:'folder_consent',id,folderId:resource.id,recipient,preview:result}); }
+      try { notify({type:'folder_consent',id,folderId:resource.id,folderName:resource.name,recipient,preview:result}); }
       catch (error) { finish(false,error); }
     });
   }
 
   return {
     attach,status,detach,require:requireResource,
+    modelAccess(resource) {
+      if(!resource.access)throw revoked();
+      return AbortSignal.any([resource.controller.signal,resource.access.signal]);
+    },
+    setAccess(chatId,id,allow) {
+      const resource=requireResource(chatId,id);
+      if(allow)resource.access??=new AbortController();
+      else if(resource.access){
+        resource.access.abort(revoked());
+        resource.access=null;
+      }
+      return {...summary(resource),status:'connected',readAllowed:!!resource.access};
+    },
     retainChats(chatIds) {
       for (const [chatId,resource] of resources) {
         if (!chatIds.has(chatId)) detach(chatId,resource.id);
@@ -198,22 +212,27 @@ export function localFolders({protectedPaths = [], consentMs = 90000} = {}) {
     browse(chatId,id,action,args,signal) {
       return operate(requireResource(chatId,id),action,args,signal);
     },
-    decide(chatId,id,allow) {
+    decide(chatId,id,allow,scope) {
       const pending = approvals.get(id);
       if (!pending || pending.chatId!==chatId || pending.signal.aborted) {
         throw folderError('FOLDER_CONSENT_EXPIRED','Запрос на передачу данных больше не действует.',409);
       }
       requireResource(chatId,pending.resourceId);
-      pending.finish(allow===true);
+      pending.finish(allow===true?(scope==='turn'?'turn':true):false);
     },
     tools(chatId,resource,{external,recipient,signal,notify}) {
-      const operationSignal = signalFor(resource,signal);
+      const access=resource.access;
+      if(!access)throw revoked();
+      const operationSignal=AbortSignal.any([signalFor(resource,signal),access.signal]);
+      const cache={empty:new Map(),files:new Map()};
+      let approvedForTurn=false;
       let declined = false, exhaustedCharacters = false, operations = 0, characters = 0;
       const budget=()=>({operations:Math.max(0,maxOperations-operations),
         characters:exhaustedCharacters?0:Math.max(0,maxResultCharacters-characters)});
       const availability=()=>{
         const remaining=budget();
-        if(resources.get(chatId)!==resource||resource.controller.signal.aborted)return {code:'FOLDER_PERMISSION_REVOKED',message:'Доступ к папке отозван.',retryable:false};
+        if(resources.get(chatId)!==resource||access.signal.aborted||resource.controller.signal.aborted)
+          return {code:'FOLDER_PERMISSION_REVOKED',message:'Доступ к папке отозван.',retryable:false};
         if(operationSignal.aborted)return {code:'TOOL_CANCELLED',message:'Операция отменена.',retryable:false};
         if(declined)return {code:'FOLDER_PERMISSION_DENIED',message:'Передача данных папки не разрешена.',retryable:false};
         if(!remaining.operations)return {code:'FOLDER_OPERATION_BUDGET',message:'Исчерпан бюджет операций с папкой.',retryable:false,remaining};
@@ -235,7 +254,7 @@ export function localFolders({protectedPaths = [], consentMs = 90000} = {}) {
           if(problem)return {ok:false,error:problem};
           operations++;
           let result;
-          try { result = await operate(resource,action,args,operationSignal,true); }
+          try { result = await operate(resource,action,args,operationSignal,true,cache); }
           catch (error) {
             if (error.toolProblem?.code!=='FOLDER_PATH_BLOCKED') throw error;
             throw toolProblem('FOLDER_PATH_BLOCKED','path','permitted entry in the connected folder',
@@ -246,18 +265,20 @@ export function localFolders({protectedPaths = [], consentMs = 90000} = {}) {
             exhaustedCharacters=true;
             return {ok:false,error:availability()};
           }
-          if (external && !await requestConsent(chatId,resource,recipient,result,operationSignal,notify).catch(error=>{
-            operationSignal.throwIfAborted();
-            if (error.name==='TimeoutError') return false;
-            throw error;
-          })) {
-            declined = true;
-            throw denied();
+          if(external&&!approvedForTurn&&!(action==='list'&&result.entries.length===0)){
+            const approved=await requestConsent(chatId,resource,recipient,result,operationSignal,notify).catch(error=>{
+              operationSignal.throwIfAborted();
+              if(error.name==='TimeoutError')return false;
+              throw error;
+            });
+            if(!approved){declined=true;throw denied();}
+            approvedForTurn=approved==='turn';
           }
           operationSignal.throwIfAborted();
           requireResource(chatId,resource.id);
           characters += size;
-          return result;
+          return action==='list'&&!result.entries.length?{...result,
+            message:'Доступных элементов нет. Повтор того же списка нужен только после изменения папки.'}:result;
         }
       }));
     }

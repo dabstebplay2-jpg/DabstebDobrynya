@@ -10,7 +10,7 @@ const statuses = ['running','completed','partial','failed','cancelled','paused']
 const counts = ['input','output','total','reasoning'];
 const timings = ['loadMs','promptMs','decodeMs','promptEvaluated','decodeTokens','generationRate'];
 const reasons = ['length','steps','context','budget','pricing','timeout','stopped','interrupted','provider',
-  'network','server','internal','storage','reasoning','ollama','gpu','tool','unknown','tool_budget','no_progress','tool_unavailable','folder_revoked','evidence_partial'];
+  'network','protocol','server','internal','storage','reasoning','ollama','gpu','tool','unknown','tool_budget','no_progress','tool_unavailable','folder_revoked','evidence_partial'];
 const issueNames = ['SEARCH_FAILED','SEARCH_PROVIDER_UNAVAILABLE','SEARCH_NETWORK','SEARCH_ACCESS_DENIED','SEARCH_RATE_LIMIT',
   'SEARCH_TIMEOUT','SEARCH_HTTP_ERROR','SEARCH_INVALID_RESPONSE','TOOL_ERROR','INVALID_TOOL_ARGUMENTS','INVALID_TOOL_JSON','TOOL_NOT_AVAILABLE',
   'TOOL_EXECUTION_FAILED','TOOL_RETRY_LIMIT','TOOL_OUTCOME_UNKNOWN','DUPLICATE_TOOL_ARGUMENTS','AGENT_TOOL_BUDGET','AGENT_NO_PROGRESS',
@@ -57,7 +57,7 @@ export function createGenerationStats(start,clock=()=>performance.now()) {
   const calls=[], intervals=new Map(), active=new Map(), issues={};
   const tools={calls:0,success:0,errors:0,retries:0};
   const search={};
-  let firstProviderMs=null, firstAnswerMs=null, modelFinishReason;
+  let firstProviderMs=null, firstAnswerMs=null, firstPublishedMs=null, modelFinishReason;
   const elapsed=()=>Math.max(0,clock()-start);
   function span(phase,from,to=elapsed()) {
     if (!intervals.has(phase)) intervals.set(phase,[]);
@@ -133,11 +133,16 @@ export function createGenerationStats(start,clock=()=>performance.now()) {
     }
   }
   function snapshot(identity,status='running',reason) {
-    return {version:1,...identity,status,reason,modelFinishReason,totalMs:ms(elapsed()),firstProviderMs,firstAnswerMs,calls:[...calls],
+    return {version:1,...identity,status,reason,modelFinishReason,totalMs:ms(elapsed()),firstProviderMs,firstAnswerMs,firstPublishedMs,calls:[...calls],
       phases:Object.fromEntries([...intervals].map(([key,rows])=>[key,unionMs(rows)])),
       tools:{...tools},issues:{...issues},search:{...search}};
   }
-  return {elapsed,span,measure,model,tool,work,note,snapshot,search:counts=>Object.assign(search,counts)};
+  return {elapsed,span,measure,model,tool,work,note,snapshot,
+    published:()=>{
+      if(firstPublishedMs!==null)return false;
+      firstPublishedMs=ms(elapsed());
+      return true;
+    },search:counts=>Object.assign(search,counts)};
 }
 
 export function cleanGenerationStats(raw) {
@@ -151,7 +156,7 @@ export function cleanGenerationStats(raw) {
   }));
   return {version:1,status:raw.status,...(reasons.includes(raw.reason)?{reason:raw.reason}:{}),
     ...(finishCode(raw.modelFinishReason)?{modelFinishReason:raw.modelFinishReason}:{}),
-    ...pick(raw,['totalMs','clientTotalMs','firstProviderMs','firstAnswerMs','firstVisibleMs'],number),
+    ...pick(raw,['totalMs','clientTotalMs','firstProviderMs','firstAnswerMs','firstPublishedMs','firstReceivedMs','firstVisibleMs','renderLagMs'],number),
     requestId:id(raw.requestId),taskId:id(raw.taskId),modelId:label(raw.modelId,180),
     modelName:label(raw.modelName,120),provider:label(raw.provider,120),
     phases:pick(raw.phases,phases,number),calls,tools:pick(raw.tools,['calls','success','errors','retries'],count),

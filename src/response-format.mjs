@@ -1,5 +1,19 @@
 const chartFences = new Set(['dabi-chart','chart','chart-json','json-chart']);
 const fileFences = new Set(['dabi-file','aether-file']);
+const fileLabels = Object.freeze({
+  txt:'Текст',md:'Markdown',csv:'CSV',tsv:'TSV',json:'JSON',html:'HTML',htm:'HTML',
+  css:'CSS',js:'JavaScript',mjs:'JavaScript',ts:'TypeScript',xml:'XML',svg:'SVG',yaml:'YAML',yml:'YAML'
+});
+const windowsDevice = /^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)/iu;
+
+export const isResponseFileFence = info => fileFences.has(String(info||'').trim().split(/\s/u,1)[0].toLowerCase());
+
+export function responseFenceClosed(raw) {
+  const opening=raw.match(/^ {0,3}(`{3,}|~{3,})/u)?.[1];
+  if(!opening)return false;
+  const last=raw.trimEnd().split(/\r?\n/u).at(-1)?.trim();
+  return last?.length>=opening.length&&[...last].every(character=>character===opening[0]);
+}
 
 export function normalizeChart(input) {
   const type = input?.type || input?.chartType;
@@ -29,9 +43,11 @@ export function decodeResponseBlock(language, source) {
     return chart ? {type:'chart',chart} : null;
   }
   if (fileFences.has(language) || item?.type==='file'&&language==='dabi') {
-    const {filename,content} = item || {};
-    if (typeof filename==='string' && /^[\wА-Яа-яЁё ._-]{1,80}\.(txt|md|csv|json)$/i.test(filename) &&
-        typeof content==='string' && content.length<=40000) return {type:'file',filename,content};
+    const {filename,content} = item||{};
+    const extension=typeof filename==='string'&&filename.split('.').at(-1)?.toLowerCase();
+    const format=Object.hasOwn(fileLabels,extension)?fileLabels[extension]:null;
+    if (format&&/^[\p{L}\p{N}_-][\p{L}\p{N} ._-]{0,77}\.[a-z0-9]{1,8}$/iu.test(filename)&&!windowsDevice.test(filename)&&
+        typeof content==='string'&&content.length<=100000) return {type:'file',filename,content,format};
   }
   return null;
 }

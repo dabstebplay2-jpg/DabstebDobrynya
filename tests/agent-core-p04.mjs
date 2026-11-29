@@ -1,0 +1,260 @@
+import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {cp,mkdir,mkdtemp,rm,writeFile} from 'node:fs/promises';
+import {createServer} from 'node:http';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
+import {test} from 'node:test';
+import {storedSources} from '../src/evidence.mjs';
+import {adjudicateMarkdown} from '../src/research-answer.mjs';
+import {decodeResponseBlock,responseFenceClosed} from '../src/response-format.mjs';
+
+const bind = server => new Promise(resolve => server.listen(0,'127.0.0.1',()=>resolve(server.address().port)));
+
+async function fixture(t,model,{results=[],provider={},search={},...config}={}) {
+  const requests=[];
+  const queries=[];
+  const backend=createServer(async (req,res)=>{
+    if(req.url==='/search'||req.url?.startsWith('/search?')){
+      queries.push(new URL(req.url,'http://fixture').searchParams.get('q'));
+      res.setHeader('Content-Type','application/json');
+      res.end(JSON.stringify({results}));
+      return;
+    }
+    let raw='';
+    for await(const chunk of req)raw+=chunk;
+    const input=JSON.parse(raw||'{}');
+    requests.push(input);
+    model(input,res);
+  });
+  const origin='http://127.0.0.1:'+await bind(backend);
+  const root=await mkdtemp(join(tmpdir(),'dd-agent-p04-'));
+  let app;
+  t.after(async()=>{
+    if(app?.exitCode===null&&app.signalCode===null){const exited=once(app,'exit');app.kill();await exited;}
+    backend.closeAllConnections();
+    await new Promise(resolve=>backend.close(resolve));
+    await rm(root,{recursive:true,force:true,maxRetries:5,retryDelay:100});
+  });
+  await Promise.all(['server.mjs','src','prompts'].map(name=>cp(new URL('../'+name,import.meta.url),join(root,name),{recursive:true})));
+  await mkdir(join(root,'data'));
+  await writeFile(join(root,'data','config.json'),JSON.stringify({
+    providers:[{id:'fixture',name:'OpenAI-compatible fixture',adapter:'openai',baseUrl:origin+'/v1',
+      models:['fixture'],timeoutSeconds:8,...provider}],
+    search:{enabled:true,readPages:false,adapter:'searxng',url:origin,maxQueries:3,...search},...config
+  }));
+  const reservation=createServer();
+  const port=await bind(reservation);
+  await new Promise(resolve=>reservation.close(resolve));
+  app=spawn(process.execPath,['server.mjs'],{cwd:root,env:{...process.env,PORT:String(port)},stdio:'ignore'});
+  const base='http://127.0.0.1:'+port;
+  for(let attempt=0;!await fetch(base+'/api/config').then(r=>r.ok,()=>false);attempt++){
+    assert.ok(attempt<90,'DD fixture did not start');
+    await delay(35);
+  }
+  function chat(messages,options={},signal) {
+    return fetch(base+'/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},signal,
+      body:JSON.stringify({kind:'api',model:'fixture',providerId:'fixture',searchProtocol:4,searchMode:'auto',
+        messages:typeof messages==='string'?[{role:'user',content:messages}]:messages,...options})});
+  }
+  return {base,requests,queries,chat};
+}
+
+const packet=(res,delta,finish_reason=null)=>res.write('data: '+JSON.stringify({choices:[{index:0,delta,finish_reason}]})+'\n\n');
+const start=res=>res.writeHead(200,{'Content-Type':'text/event-stream'});
+const end=res=>{packet(res,{},'stop');res.end('data: [DONE]\n\n');};
+const plain=(res,content)=>{start(res);packet(res,{content});end(res);};
+const toolCall=(res,id,name,args,thinking='')=>{
+  start(res);
+  if(thinking)packet(res,{reasoning_content:thinking});
+  const middle=Math.ceil(args.length/2);
+  packet(res,{tool_calls:[{index:0,id,type:'function',function:{name,arguments:args.slice(0,middle)}}]});
+  packet(res,{tool_calls:[{index:0,function:{arguments:args.slice(middle)}}]});
+  packet(res,{},'tool_calls');
+  res.end('data: [DONE]\n\n');
+};
+const collect=async response=>Array.fromAsync(packets(await response));
+async function* packets(response) {
+  assert.equal(response.status,200,response.ok?'':await response.text());
+  let buffer='';
+  for await(const text of response.body.pipeThrough(new TextDecoderStream())){
+    buffer+=text;
+    const lines=buffer.split('\n');
+    buffer=lines.pop();
+    for(const line of lines.filter(Boolean))yield JSON.parse(line);
+  }
+  if(buffer.trim())yield JSON.parse(buffer);
+}
+
+test('P04 shows an ordinary answer while the upstream response is still open with native tools available',{timeout:10000},async t=>{
+  let finish;
+  const dd=await fixture(t,(_request,res)=>{
+    start(res);
+    packet(res,{reasoning_content:'separate reasoning'});
+    packet(res,{content:'The useful HTML overview starts here.\n\n'});
+    finish=()=>{packet(res,{content:'Second paragraph.'});end(res);};
+  });
+  const controller=new AbortController();
+  t.after(()=>controller.abort());
+  const delivered=[];
+  const read=(async()=>{
+    for await(const event of packets(await dd.chat('Explain how an HTML document is structured.',{},controller.signal))){
+      delivered.push(event);
+      if(event.type==='delta'&&event.text.includes('HTML overview'))finish();
+    }
+  })();
+  try {
+    assert.equal(await Promise.race([read.then(()=>true),delay(900,false)]),true,'no visible text arrived while provider was open');
+  } finally {
+    controller.abort();
+    await read.catch(()=>{});
+  }
+  assert.equal(dd.requests.length,1);
+  assert.ok(dd.requests[0].tools?.length,'ordinary turns may choose among offered tools');
+  assert.equal(delivered.filter(event=>event.type==='delta').map(event=>event.text).join(''),
+    'The useful HTML overview starts here.\n\nSecond paragraph.');
+  assert.ok(delivered.some(event=>event.type==='reasoning'&&event.text==='separate reasoning'));
+});
+
+test('P04 greeting, no-search and streamed HTML keep tool markup and tagged reasoning out of the answer',async t=>{
+  const dd=await fixture(t,(request,res)=>{
+    const question=request.messages.findLast(row=>row.role==='user').content;
+    if(question==='Привет!'){plain(res,'Привет! Чем помочь?');return;}
+    start(res);
+    for(const content of ['<th','ink>opaque reasoning</think>','Готовый HTML:\n\n','~~~html\n<!doctype html>\n',
+      '<main>Hello</main>\n~~~\n','<tool_ca','ll>{"arguments":{"private":true}}</tool_call>'])packet(res,{content});
+    end(res);
+  });
+  const greeting=await collect(dd.chat('Привет!'));
+  assert.equal(dd.requests.length,1);
+  assert.equal(dd.requests[0].tools,undefined);
+  assert.ok(greeting.some(row=>row.type==='delta'&&row.text.includes('Чем помочь?')));
+  const html=await collect(dd.chat('Покажи в сообщении пример большого HTML-документа.',{chatId:'format-only',searchMode:'off'}));
+  const visible=html.filter(row=>row.type==='delta').map(row=>row.text).join('');
+  assert.match(visible,/<main>Hello<\/main>/u);
+  assert.doesNotMatch(visible,/opaque reasoning|private|tool_call/u);
+  assert.equal(dd.requests[1].tools,undefined);
+  assert.ok(html.some(event=>event.type==='done'&&!event.partial));
+  assert.deepEqual(dd.queries,[]);
+});
+
+test('P04 handles malformed arguments and recovers from a fifth-call gateway failure in one toolless request',async t=>{
+  let rounds=0;
+  const reasoning='<tool_call>opaque provider state</tool_call> exact reasoning bytes';
+  const passage='The developer announced a public route schedule for Honkai Star Rail.';
+  const dd=await fixture(t,(_request,res)=>{
+    const round=++rounds;
+    if(round<5){
+      const args=round===2?'{"queries":':JSON.stringify({queries:['Honkai Star Rail route schedule update '+round]});
+      toolCall(res,'hsr_'+round,'web_search',args,round===1?reasoning:'');
+    } else if(round===5)res.writeHead(503,{'Content-Type':'application/json'}).end('{"error":{"message":"Fixture gateway temporarily unavailable"}}');
+    else plain(res,'The release schedule was announced. The precise launch date is still uncertain.');
+  },{provider:{adapter:'polza',apiKey:'fixture-key'},results:[
+    {title:'Honkai Star Rail route schedule update',url:'https://fixture.example/hsr',content:passage}
+  ],search:{maxQueries:5}});
+  const events=await collect(dd.chat('Find Honkai Star Rail route schedule updates.'));
+  assert.equal(dd.requests.length,6);
+  for(const request of dd.requests.slice(1,5)){
+    for(const [index,message] of request.messages.entries()){
+      if(!message.tool_calls)continue;
+      assert.equal(request.messages[index+1].tool_call_id,message.tool_calls[0].id);
+    }
+    assert.equal(request.messages.find(row=>row.tool_calls?.[0].id==='hsr_1').reasoning_content,reasoning);
+  }
+  assert.match(JSON.stringify(dd.requests[2].messages),/INVALID_TOOL_JSON/u);
+  assert.equal(dd.requests[5].tools,undefined);
+  assert.ok(dd.requests[5].messages.every(row=>row.role!=='tool'&&!row.tool_calls));
+  assert.match(JSON.stringify(dd.requests[5].messages),/fixture\.example\/hsr/u);
+  assert.equal(events.findLast(row=>row.type==='metrics').execution.finalCalls,1);
+  assert.match(events.findLast(row=>row.type==='validated_output').text,/release schedule was announced/u);
+  assert.doesNotMatch(events.filter(row=>row.type==='delta').map(row=>row.text).join(''),/opaque provider state/u);
+  assert.ok(events.some(row=>row.type==='done'&&row.partial));
+});
+
+const priorSource=storedSources([{url:'https://fixture.example/archive',title:'An earlier release note',readStatus:'read',
+  excerpt:'The Atlas package introduced the Archive Mode for managed projects. The archive retains project notes for later review.'}])[0];
+const history=[
+  {role:'user',content:'What is new in recent Atlas AI releases?'},
+  {role:'assistant',content:'The release note is available from the author.',sources:[priorSource]}
+];
+
+test('P04 separates old evidence from a new topic and honors a request to reuse existing sources after the verifier fails',async t=>{
+  const dd=await fixture(t,(request,res)=>{
+    if(String(request.messages[0].content).includes('сверяешь готовые смысловые блоки')){
+      res.writeHead(502,{'Content-Type':'application/json'}).end('{"error":{"message":"Verifier unavailable"}}');
+      return;
+    }
+    const latest=request.messages.findLast(message=>message.role==='user').content;
+    if(latest.startsWith('Answer using')){
+      plain(res,'The Atlas package introduced Archive Mode for managed projects. ['+priorSource.reference+']');
+    } else plain(res,'Honkai Star Rail announced an in-game event.');
+  });
+  const isolated=await collect(dd.chat([...history,{role:'user',content:'What has Honkai Star Rail announced?'}]));
+  assert.doesNotMatch(JSON.stringify(dd.requests[0].messages),/The archive retains project notes/u);
+  assert.doesNotMatch(JSON.stringify(isolated.filter(row=>['sources','delta','validated_output'].includes(row.type))),/fixture\.example\/archive/u);
+  const saved=await collect(dd.chat([...history,{role:'user',content:'Answer using the existing sources. What mode was introduced?'}],{searchMode:'on'}));
+  assert.equal(dd.requests[1].tools,undefined);
+  assert.deepEqual(dd.queries,[]);
+  assert.match(JSON.stringify(dd.requests[1].messages),/The archive retains project notes/u);
+  assert.ok(saved.some(row=>row.type==='sources'&&row.items.some(source=>source.url===priorSource.url&&source.fromContext)));
+  assert.ok(saved.some(row=>row.type==='delta'&&row.provisional===true&&row.text.includes('Archive Mode')));
+  assert.match(saved.findLast(row=>row.type==='validated_output').text,/Verification did not finish[\s\S]*Archive Mode/u);
+  assert.doesNotMatch(saved.findLast(row=>row.type==='validated_output').text,/\[S[a-f\d]{8}\]/u);
+  assert.equal(saved.findLast(row=>row.type==='research_metrics').verification,'failed');
+  await collect(dd.chat([...history,{role:'user',content:'Change topic to Honkai Star Rail.'},
+    {role:'assistant',content:'I did not collect any game sources.'},
+    {role:'user',content:'Answer using the existing sources.'}],{searchMode:'on'}));
+  assert.doesNotMatch(JSON.stringify(dd.requests.at(-1).messages),/The archive retains project notes/u);
+});
+
+test('P04 does not retry rate limits and exposes sources without publishing excerpts as a substitute answer',async t=>{
+  let rounds=0;
+  const dd=await fixture(t,(_request,res)=>{
+    if(++rounds===1)toolCall(res,'release','web_search','{"queries":["Atlas package release"]}');
+    else res.writeHead(429,{'Retry-After':'60','Content-Type':'application/json'}).end('{"error":{"message":"rate limit"}}');
+  },{results:[{title:'Atlas package release',url:'https://fixture.example/atlas',
+    content:'This raw excerpt is evidence and is not a user-facing response.'}]});
+  const events=await collect(dd.chat('Look up the Atlas package release.'));
+  assert.equal(dd.requests.length,2);
+  assert.equal(events.findLast(row=>row.type==='metrics').execution.finalCalls,0);
+  assert.ok(events.some(row=>row.type==='error'&&row.status===429&&row.partial===true));
+  assert.match(events.findLast(row=>row.type==='validated_output').text,/fixture\.example\/atlas/u);
+  assert.doesNotMatch(events.findLast(row=>row.type==='validated_output').text,/This raw excerpt/u);
+});
+
+test('P04 keeps the configured expanded context on a compatible hosted provider',async t=>{
+  const dd=await fixture(t,(_request,res)=>plain(res,'The complete exchange was received.'),{
+    provider:{modelOverrides:{fixture:{contextWindow:100000}}}
+  });
+  const anchor='Unabridged expanded-window marker.';
+  const text=Array.from({length:3600},(_,index)=>'Test reference note '+index+' provides expanded context for the decision.').join('\n');
+  const events=await collect(dd.chat([{role:'user',content:anchor+'\n'+text.slice(0,121000)},
+    {role:'assistant',content:'Reference notes received.'},{role:'user',content:'Acknowledge the notes in one sentence.'}],{searchMode:'off'}));
+  assert.equal(dd.requests.length,1);
+  assert.match(JSON.stringify(dd.requests[0].messages),new RegExp(anchor,'u'));
+  assert.ok(events.some(row=>row.type==='context_window'&&row.context.window===100000));
+});
+
+test('P04 retains complete verdicts from truncated verification and distinguishes missing and contradicted blocks',()=>{
+  const blocks=[1,2,3].map(id=>({id,markdown:'Block '+id,refs:[]}));
+  const result=adjudicateMarkdown(blocks,'{"checks":[{"id":1,"status":"supported","reason":"grounded"},'+
+    '{"id":2,"status":"contradicted","reason":"source"},{"id":3');
+  assert.deepEqual(result.accepted.map(row=>row.id),[1]);
+  assert.deepEqual(result.issues.map(row=>row.status),['contradicted','unchecked']);
+});
+
+test('P04 file blocks recognize HTML, CSS and JavaScript without normalizing payload contents or accepting paths',()=>{
+  const files=[['index.html','<!doctype html>\r\n<p title="a & b">Привет</p>'],['style.css','p { color: red; }\n'],['main.js','const x = "a \\ b";\r\n']];
+  const fence='```dabi-file';
+  for(const [filename,content] of files){
+    const data=JSON.stringify({filename,content});
+    assert.equal(decodeResponseBlock('dabi-file',data).content,content);
+    assert.ok(responseFenceClosed(fence+'\n'+data+'\n```\n'));
+    assert.ok(!responseFenceClosed(fence+'\n'+data+'\n'));
+  }
+  for(const filename of ['../index.html','C:\\temp\\index.html','CON.html','site.html.exe','folder/index.html']){
+    assert.equal(decodeResponseBlock('dabi-file',JSON.stringify({filename,content:'data'})),null);
+  }
+});

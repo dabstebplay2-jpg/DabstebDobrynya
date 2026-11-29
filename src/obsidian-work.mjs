@@ -78,7 +78,7 @@ function result(message) {
   if (agent && agent.state!=='completed') return agent.state;
   if (message.error) return 'failed';
   if (agent) return agent.state;
-  if (message.completion==='partial'||message.provisionalAnswer) return 'partial';
+  if (['partial','interrupted','unavailable'].includes(message.completion)||message.provisionalAnswer) return 'partial';
   if (message.completion==='limit') return 'limited';
   const status=message.generationStats?.status;
   if (status==='running'||status==='cancelled') return 'cancelled';

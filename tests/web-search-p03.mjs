@@ -370,8 +370,17 @@ test('HTTP search respects budgets and off, publishes verified Markdown and canc
     const directRequest=body.messages.find(row=>row.role==='user'&&row.content.startsWith('Read this exact page'));
     if(body.messages[0]?.content.includes('Ты сам решаешь')&&directRequest) {
       const response=body.messages.find(row=>row.role==='tool');
-      if(!response)return apiJson(res,{message:{tool_calls:[{function:{name:'read_sources',arguments:{
-        references:['https://docs.orionfixture.org/guide','http://127.0.0.1/private']}}}]},done:true});
+      if(!response){
+        if(!body.tools?.length){
+          const saved=body.messages.find(row=>row.content?.startsWith('Результаты текущей задачи'));
+          const material=JSON.parse(saved.content.slice(saved.content.indexOf('\n')+1));
+          const source=material.sources.find(item=>item.excerpt?.includes('64 concurrent'));
+          assert.ok(source);
+          return apiJson(res,{message:{role:'assistant',content:'Orion Relay supports 64 concurrent connectors. ['+source.reference+']'},done:true});
+        }
+        return apiJson(res,{message:{tool_calls:[{function:{name:'read_sources',arguments:{
+          references:['https://docs.orionfixture.org/guide','http://127.0.0.1/private']}}}]},done:true});
+      }
       const result=JSON.parse(response.content);
       const source=result.sources.find(item=>item.excerpt?.includes('64 concurrent'));
       assert.ok(source);
@@ -555,7 +564,7 @@ test('HTTP search respects budgets and off, publishes verified Markdown and canc
   assert.match(agentic.findLast(row=>row.type==='validated_output').text,/\| Default \| 64 \|/u);
   assert.equal(agentic.find(row=>row.type==='research_metrics').iterations,2);
   const nativePlain=await packets(await turn('Explain shadows simply.','auto',undefined,{searchProtocol:4}));
-  assert.ok(nativePlain.some(row=>row.type==='validated_output'&&row.text==='Обычный ответ.'));
+  assert.equal(nativePlain.filter(row=>row.type==='delta').map(row=>row.text).join(''),'Обычный ответ.');
   const nativeOff=await packets(await turn('Find the supported capacity of the transport shipped with Orion Relay.','off',undefined,{searchProtocol:4}));
   assert.ok(nativeOff.some(row=>row.type==='delta'));
   assert.ok(!nativeOff.some(row=>row.type==='web_action'));
@@ -572,10 +581,13 @@ test('HTTP search respects budgets and off, publishes verified Markdown and canc
   assert.ok(!historyCheck.some(row=>row.type==='error'||row.type==='web_action'));
   assert.match(historyCheck.findLast(row=>row.type==='validated_output').text,/Обычный ответ/u);
   assert.equal(historyCheck.find(row=>row.type==='research_metrics').route,'model-driven');
+  const beforeRecovery=modelBodies.length;
   const recoveredMarkup=await packets(await turn('Read this exact page and summarize it.','auto',undefined,{searchProtocol:4}));
   assert.equal(recoveredMarkup.filter(row=>row.type==='web_action').length,1);
   const finalText=recoveredMarkup.findLast(row=>row.type==='validated_output').text;
-  assert.match(finalText,/64 concurrent connectors/u);
+  assert.match(finalText,/64 concurrent connectors/u,JSON.stringify(modelBodies.slice(beforeRecovery).map(body=>({
+    tools:body.tools?.map(tool=>tool.function.name),roles:body.messages.map(row=>row.role)
+  }))));
   assert.doesNotMatch(finalText,/unfinished|arguments/u);
   assert.equal(searches.length-searchBeforeAgent,3);
 
