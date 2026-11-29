@@ -12,7 +12,7 @@ const reasons={tool_budget:'Бюджет инструментов исчерпа
   tool_unavailable:'Инструмент недоступен',provider:'Сбой модели',context:'Предел контекста',
   length:'Лимит вывода',steps:'Лимит модельных вызовов',timeout:'Время выполнения истекло',
   budget:'Бюджет расходов исчерпан',folder_revoked:'Доступ к папке отозван',tool:'Ошибки инструментов',
-  stopped:'Остановлено пользователем',interrupted:'Поток прерван',pricing:'Требуются тарифы'};
+  evidence_partial:'Подтверждена часть сведений',stopped:'Остановлено пользователем',interrupted:'Поток прерван',pricing:'Требуются тарифы'};
 const workStates={waiting:'Ожидание разрешения',running:'Выполняется',completed:'Завершено',
   partial:'Частично',error:'Ошибка',cancelled:'Отменено'};
 const outcomes=new Set(['completed','partial','cancelled','limited','failed']);

@@ -1226,6 +1226,11 @@ function renderCurrentSettings() {
       ['Модельные вызовы',stats.calls.length],['Вызовы инструментов',stats.tools?.calls],['Успешные вызовы',stats.tools?.success],
       ['Ошибки инструментов',stats.tools?.errors],['Повторы модели',summary.modelRetries],['Повторы инструментов',stats.tools?.retries],
       ['Поисковые запросы',stats.search?.searchQueries],['Повторы поиска',stats.search?.retries],
+      ['Запросы к провайдеру',stats.search?.webRequests],['Результаты до отбора',stats.search?.foundRaw],
+      ['Отсеяно',stats.search?.filtered],['Неудачные чтения',stats.search?.failedReads],
+      ['Кеш выдачи',stats.search?.searchCacheHits],['Кеш страниц',stats.search?.pageCacheHits],
+      ['Фрагменты доказательств',stats.search?.evidence],['Подтверждённые утверждения',stats.search?.verified],
+      ['Исключённые утверждения',stats.search?.rejected],
       ['Найдено источников',stats.search?.found],['Прочитано источников',stats.search?.read]
     ];
     const list=items=>`<dl class="stats-grid">${items.filter(([,value])=>value!=null&&value!=='').map(([key,value])=>
@@ -1483,7 +1488,7 @@ function renderCurrentSettings() {
     c.messages.push(assistant);
     state.busy=true;state.streamingId=assistant.id;state.status='Ожидание ответа…';state.controller=new AbortController();contextWindow.schedule();updateSendButton();renderChats();renderConversation();
     const payload={...state.selected,reasoningMode:modelProfile(state.selected).active.reasoningMode||'auto',
-      reasoningChoice:chatReasoning()[identity(state.selected)]??null,searchMode:state.searchMode,messages,
+      reasoningChoice:chatReasoning()[identity(state.selected)]??null,searchMode:state.searchMode,searchProtocol:2,messages,
       chatId:c.id,workspace:workspace.context(),...(localFolderId?{localFolderId}:{})};
     const controller=state.controller;
     const timer=setInterval(()=>{

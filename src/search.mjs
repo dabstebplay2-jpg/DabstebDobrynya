@@ -113,6 +113,34 @@ function sanitizeResults(items, limit, query, options) {
   return rankResults(candidates, query, options).slice(0, limit)
     .map((source, index) => ({ ...source, number: index + 1, readStatus: 'snippet', excerpt: '' }));
 }
+function normalizedProviderRows(rows, provider) {
+  return rows.slice(0,100).flatMap((raw,index)=>{
+    const url=publicResultUrl(raw?.url);
+    if(!url)return [];
+    const published=String(raw.published||'').slice(0,10);
+    return [{url,canonicalUrl:url,title:sanitize(raw.title||new URL(url).hostname).slice(0,200),
+      snippet:sanitize(raw.snippet).slice(0,620),domain:new URL(url).hostname,provider,
+      engines:(Array.isArray(raw.engines)?raw.engines:[]).filter(engine=>typeof engine==='string'&&/^[-.\w ()]{1,48}$/u.test(engine)).slice(0,12),
+      published:/^\d{4}-\d\d-\d\d$/u.test(published)&&Number.isFinite(Date.parse(published))?published:'',
+      position:index+1,readStatus:'snippet',excerpt:''}];
+  });
+}
+
+function cacheableRows(rows) {
+  return rows.slice(0,100).map(row=>({title:String(row.title||'').slice(0,240),
+    url:typeof row.url==='string'&&row.url.length<=3500?row.url:'',snippet:String(row.snippet||'').slice(0,650),
+    published:String(row.published||'').slice(0,40),engines:Array.isArray(row.engines)?
+      row.engines.filter(item=>typeof item==='string'&&item.length<=48).slice(0,12):[]}));
+}
+
+function providerFailure(code, engines=[]) {
+  const mapping={SEARCH_RATE_LIMIT:'RATE_LIMIT',SEARCH_ACCESS_DENIED:'ACCESS_DENIED',SEARCH_TIMEOUT:'TIMEOUT'};
+  if(mapping[code])return mapping[code];
+  for(const [engine,outcome] of [['CAPTCHA_REQUIRED','CAPTCHA'],['RATE_LIMIT','RATE_LIMIT'],['TIMEOUT','TIMEOUT'],['ACCESS_DENIED','ACCESS_DENIED']])
+    if(engines.some(row=>row.code===engine))return outcome;
+  return 'PROVIDER_UNAVAILABLE';
+}
+
 const searchMessages={SEARCH_PROVIDER_UNAVAILABLE:'Поисковые движки временно недоступны.',SEARCH_RATE_LIMIT:'Поисковый сервис ограничил частоту запросов.',
   SEARCH_ACCESS_DENIED:'Поисковый сервис отклонил доступ к JSON API.',SEARCH_TIMEOUT:'Поисковый сервис не ответил вовремя.',
   SEARCH_INVALID_RESPONSE:'Поисковый сервис вернул ответ неподдерживаемого формата.',SEARCH_NETWORK:'Нет связи с поисковым сервисом.',
@@ -161,7 +189,7 @@ function engineIssues(raw,now) {
 export const SEARCH_ADAPTERS = {
   searxng: async(settings,query,signal,options)=>{
     const url=new URL(settings.url.replace(/\/$/,'')+'/search');
-    url.searchParams.set('q',query);url.searchParams.set('format','json');url.searchParams.set('language',settings.language||'all');
+    url.searchParams.set('q',query);url.searchParams.set('format','json');url.searchParams.set('language',options.language||settings.language||'all');
     if (options.freshnessDays > 0) url.searchParams.set('time_range',
       options.freshnessDays <= 1 ? 'day' : options.freshnessDays <= 7 ? 'week' : options.freshnessDays <= 31 ? 'month' : 'year');
     if(options.engines?.length)url.searchParams.set('engines',options.engines.join(','));
@@ -170,7 +198,7 @@ export const SEARCH_ADAPTERS = {
     const providers=engineIssues(d.unresponsive_engines,options.now);
     const healthy=[...new Set(d.results.flatMap(row=>row?.engines||row?.engine||[]))]
       .filter(name=>typeof name==='string'&&/^[-.\w ()]{1,48}$/u.test(name)).slice(0,12);
-    return {providers,healthy,rows:d.results.filter(Boolean).slice(0,160).map(x=>({title:x.title,url:x.url,snippet:x.content,published:x.publishedDate||x.pubdate}))};
+    return {providers,healthy,rows:d.results.filter(Boolean).slice(0,160).map(x=>({title:x.title,url:x.url,snippet:x.content,published:x.publishedDate||x.pubdate,engines:x.engines||[x.engine]}))};
   },
   generic: async(settings,query,signal,options)=>{
     const url=new URL(settings.url);url.searchParams.set(settings.queryParam||'q',query);
@@ -207,6 +235,7 @@ export function createSearchService({fetcher=fetch,clock=Date.now,pause=delay}={
     state.last=clock();
     const engines=state.engines.size?[...state.healthy].filter(([name,at])=>!state.engines.has(name)&&at>now-600000).map(([name])=>name):[];
     for(let attempt=0;;attempt++){
+      options.onRequest?.();
       try {
         const timeout=AbortSignal.timeout(4200);
         const raw=await adapter(settings,query.slice(0,350),signal?AbortSignal.any([signal,timeout]):timeout,{...options,fetcher,now:clock(),engines});
@@ -214,7 +243,7 @@ export function createSearchService({fetcher=fetch,clock=Date.now,pause=delay}={
       } catch(error){
         signal?.throwIfAborted();
         const failure=error.problem||issue(error.name==='TimeoutError'?'SEARCH_TIMEOUT':'SEARCH_NETWORK',{retryable:true});
-        if(attempt||!failure.retryable||failure.retryAt||failure.code==='SEARCH_RATE_LIMIT')throw upstreamError(failure);
+        if(options.managed||attempt||!failure.retryable||failure.retryAt||failure.code==='SEARCH_RATE_LIMIT')throw upstreamError(failure);
         await pause(300,null,{signal});
       }
     }
@@ -230,17 +259,19 @@ export function createSearchService({fetcher=fetch,clock=Date.now,pause=delay}={
       const run=state.pending.catch(()=>{}).then(async()=>{
         signal?.throwIfAborted();
         const now=clock();
-        const signature=JSON.stringify([query.normalize('NFKC').trim().toLowerCase().replace(/\s+/gu,' '),settings.language,options.freshnessDays,
+        const signature=JSON.stringify([query.normalize('NFKC').trim().toLowerCase().replace(/\s+/gu,' '),options.language||settings.language||'all',options.freshnessDays||0,
           settings.queryParam,settings.resultsPath,settings.titleField,settings.urlField,settings.snippetField,settings.publishedField]);
         const blocked=state.health?.status==='failed'&&state.health.retryAt>now;
         const cache=state.cache.get(signature);
         if(blocked&&!cache?.raw.rows.length)return {...state.health,items:[],blocked:true};
         for(const [name,problem] of state.engines)if(problem.retryAt<=now)state.engines.delete(name);
-        let raw=cache?.until>now?cache.raw:null;
+        let raw=!options.refresh&&cache?.until>now?cache.raw:null;
+        if(raw){state.cache.delete(signature);state.cache.set(signature,cache);}
         const cached=!!raw;
         if(!raw&&blocked)return {...state.health,items:[],blocked:true};
         try {
           raw||=await request(state,adapter,settings,query,signal,options);
+          if(!cached)raw={...raw,rows:cacheableRows(raw.rows),rawCount:raw.rows.length};
           const {rows,providers,healthy}=raw;
           if(!cached){
             for(const provider of providers)state.engines.set(provider.name,provider);
@@ -248,28 +279,31 @@ export function createSearchService({fetcher=fetch,clock=Date.now,pause=delay}={
             while(state.engines.size>32)state.engines.delete(state.engines.keys().next().value);
             while(state.healthy.size>32)state.healthy.delete(state.healthy.keys().next().value);
             if(rows.length||!providers.length){
-              state.cache.set(signature,{raw,until:clock()+120000});
-              while(state.cache.size>80)state.cache.delete(state.cache.keys().next().value);
+              state.cache.delete(signature);
+              state.cache.set(signature,{raw,until:clock()+(options.freshnessDays?45_000:120_000)});
+              while(state.cache.size>32)state.cache.delete(state.cache.keys().next().value);
             }
           }
           const policy={...options,domains:sourceDomains(query,options.domains||[])};
-          const items=sanitizeResults(rows,Math.min(10,Math.max(1,Number(settings.maxResults)||5)),query,policy);
+          const items=options.managed?normalizedProviderRows(rows,settings.adapter||'searxng'):sanitizeResults(rows,Math.min(10,Math.max(1,Number(settings.maxResults)||5)),query,policy);
           if(!rows.length&&providers.length){
             const retryAt=Math.min(...providers.map(p=>p.retryAt));
-            const alternatives=[...state.healthy].some(([name,at])=>!state.engines.has(name)&&at>now-600000);
+            const alternatives=options.managed||[...state.healthy].some(([name,at])=>!state.engines.has(name)&&at>now-600000);
             const problem=issue('SEARCH_PROVIDER_UNAVAILABLE',{providers,retryAt,retryable:true});
-            const result={status:'failed',error:problem,providers,retryAt,items,canContinue:alternatives};
+            const result={status:'failed',outcome:providerFailure(undefined,providers),error:problem,providers,retryAt,items,canContinue:alternatives,rawCount:rows.length};
             state.health={...result,items:undefined,status:alternatives?'partial':'failed'};
             return result;
           }
           const unavailable=cached?providers:[...state.engines.values()];
           if(!cached)state.health={status:unavailable.length?'partial':'ok',providers:unavailable};
-          return {status:unavailable.length||blocked?'partial':items.length?'ok':'empty',items,providers:unavailable,cached};
+          return {status:unavailable.length||blocked?'partial':items.length?'ok':'empty',
+            outcome:items.length?(unavailable.length||blocked?'PARTIAL':'SUCCESS'):'EMPTY',
+            items,providers:unavailable,cached,rawCount:raw.rawCount??rows.length};
         } catch(error){
           signal?.throwIfAborted();
           const failure=error.problem||issue('SEARCH_NETWORK',{retryable:true});
           const retryAt=failure.retryAt??clock()+(['SEARCH_RATE_LIMIT','SEARCH_ACCESS_DENIED'].includes(failure.code)?180000:30000);
-          const result={status:'failed',error:{...failure,retryAt},retryAt,providers:[]};
+          const result={status:'failed',outcome:providerFailure(failure.code),error:{...failure,retryAt},retryAt,providers:[]};
           state.health=result;
           return {...result,items:[]};
         }

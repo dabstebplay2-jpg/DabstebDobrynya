@@ -3,7 +3,7 @@ import { matchesTerm, searchTerms } from './search.mjs';
 const transliteration = Object.fromEntries([...('абвгдеёжзийклмнопрстуфхцчшщъыьэюя')]
   .map((letter,index)=>[letter,'a b v g d e e zh z i i k l m n o p r s t u f kh ts ch sh shch _ y _ e yu ya'.split(' ')[index]]));
 const romanize = word => [...word].map(letter=>transliteration[letter]??letter).join('').replaceAll('_','');
-const equivalent = (left,right) => {
+export const equivalentSearchTerm = (left,right) => {
   const a = romanize(left), b = romanize(right);
   if (matchesTerm(left,[right]) || matchesTerm(a,[b])) return true;
   const width = Math.min(a.length,b.length);
@@ -11,7 +11,7 @@ const equivalent = (left,right) => {
   return [...a.slice(0,width)].filter((letter,index)=>letter!==b[index]).length<=1;
 };
 const anchorsMatch = (groups, candidates) => groups.some(group=>group.every(term=>
-  /^\d/.test(term)?matchesTerm(term,candidates):candidates.some(word=>equivalent(term,word))));
+  /^\d/.test(term)?matchesTerm(term,candidates):candidates.some(word=>equivalentSearchTerm(term,word))));
 
 export function searchIntent(request) {
   const question = request.trim().replace(/\s+/g,' ');
