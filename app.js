@@ -1,7 +1,7 @@
 import {cleanReasoningChoice,currentReasoning,validReasoningChoice} from './src/model-control.mjs';
 import {renderReasoningChoices,reasoningLabel,capabilityEditor} from './src/model-control-ui.mjs';
 import {createExtensionsUI,extensionApi,extensionApproval} from './src/extensions-ui.mjs';
-import {keepWorkEvent,settleWork,responseDetails,resizePanel,verificationLabel} from './src/chat-presentation.mjs';
+import {keepWorkEvent,settleWork,responseDetails,resizePanel,verificationLabel,compactViewport} from './src/chat-presentation.mjs';
 import {compactWork,hasActivity,keepAgentEvent,noteWork,timelineView} from './src/obsidian-work.mjs';
 import {configureMascot,releaseMascot} from './src/dabi-mascot.mjs';
 import {cleanGenerationStats,clockText,phaseLabels,statsMode,summarizeGeneration} from './src/generation-stats.mjs';
@@ -67,6 +67,24 @@ import {agentSkillsUI} from './src/agent-skills-ui.mjs';
   const osTheme=matchMedia('(prefers-color-scheme: dark)');
   const reducedMotion=matchMedia('(prefers-reduced-motion: reduce)');
   const compactLayout=matchMedia('(max-width: 850px)');
+  let mobileViewportFrame=0,mobileViewportHeight,mobileAdjustedHeight;
+  function scheduleMobileViewport(){
+    if(mobileViewportFrame)return;
+    mobileViewportFrame=requestAnimationFrame(()=>{
+      mobileViewportFrame=0;
+      const visual=window.visualViewport;
+      const adjusted=compactLayout.matches?compactViewport(innerHeight,visual):null;
+      const usable=compactLayout.matches?(adjusted??innerHeight):null;
+      if(usable===mobileViewportHeight&&adjusted===mobileAdjustedHeight)return;
+      mobileViewportHeight=usable;
+      mobileAdjustedHeight=adjusted;
+      if(adjusted!==null)document.documentElement.style.setProperty('--dd-visual-height',adjusted+'px');
+      else document.documentElement.style.removeProperty('--dd-visual-height');
+      document.documentElement.classList.toggle('keyboard-reflow',adjusted!==null);
+      document.documentElement.classList.toggle('short-chat-viewport',usable!==null&&usable<490);
+      resizeInput();
+    });
+  }
   let mascotPreferences={visible:true,motion:true,size:'normal',quotes:false};
   try { mascotPreferences={...mascotPreferences,...JSON.parse(localStorage.getItem('dd-mascot')||'{}')}; } catch {}
   let accent=localStorage.getItem('dd-accent')==='blue'?'blue':'lavender';
@@ -1531,7 +1549,8 @@ function renderCurrentSettings() {
     const previous=motion?el.getBoundingClientRect().height:0;
     inputMotion?.cancel();
     el.style.height='auto';
-    const target=Math.min(205,Math.max(45,el.scrollHeight));
+    const limit=mobileViewportHeight?Math.max(64,Math.min(205,Math.floor(mobileViewportHeight*.28))):205;
+    const target=Math.min(limit,Math.max(45,el.scrollHeight));
     el.style.height=target+'px';
     if (motion && Math.abs(previous-target)>1) {
       inputMotion=el.animate([{height:previous+'px'},{height:target+'px'}],{duration:155,easing:'ease-out'});
@@ -1948,6 +1967,9 @@ function renderCurrentSettings() {
   $('hideSidebar').onclick=()=>{localStorage.setItem('dd-sidebar-hidden','true');updateSidebar();$('openMobile').focus();};
   $('openMobile').onclick=openMobile;$('closeMobile').onclick=closeMobile;$('mobileShade').onclick=closeMobile;
   compactLayout.addEventListener('change',()=>{closeMobile();updateSidebar();});
+  window.addEventListener('resize',scheduleMobileViewport);
+  window.visualViewport?.addEventListener('resize',scheduleMobileViewport);
+  scheduleMobileViewport();
   $('newChat').onclick=()=>createChat();$('newTemporaryChat').onclick=()=>createChat(true);$('focusSearch').onclick=showChatSearch;
   $('renameChatForm').onsubmit=event=>{
     event.preventDefault();

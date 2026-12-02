@@ -432,6 +432,14 @@ dialog::backdrop { background:#090b1075; }
 }
 @media (max-width:850px) {
   :root { --gutter:16px; }
+  .app { height:min(100dvh,var(--dd-visual-height,100dvh)); overflow:clip; }
+  .keyboard-reflow dialog[open] { inset-block:12px auto; margin-block:0; max-height:calc(var(--dd-visual-height) - 24px); }
+  .keyboard-reflow .settings-content { max-height:calc(var(--dd-visual-height) - 96px); }
+  .short-chat-viewport :is(.welcome-mark,.suggestions) { display:none; }
+  .short-chat-viewport .welcome { padding-block:8px; }
+  .short-chat-viewport .welcome h1 { font-size:clamp(22px,6vw,32px); }
+  .short-chat-viewport .composer-caption { display:none; }
+  #messageInput,.settings-content :is(input:not([type=checkbox]),textarea,select) { font-size:16px; }
   .sidebar {
     position:fixed; inset:0 auto 0 0; z-index:30;
     width:min(290px,86vw)!important; transform:translateX(-105%);
@@ -441,15 +449,15 @@ dialog::backdrop { background:#090b1075; }
   .sidebar.mobile-open { visibility:visible; transform:translateX(0); }
   .sidebar .sidebar-resize,.side-top .toggle-side,.side-top .hide-side { display:none; }
   .side-top .mobile-close,.topbar .mobile-open { display:grid; }
-  .side-top .mobile-close { width:40px; height:40px; flex-basis:40px; }
+  .side-top .mobile-close { width:44px; height:44px; flex-basis:44px; }
   .mobile-shade.visible { display:block; position:fixed; inset:0; background:#090b107d; z-index:25; }
   .header-mark { display:block; }
-  .topbar .icon-button { width:40px; height:40px; flex-basis:40px; }
+  .topbar .icon-button { width:44px; height:44px; flex-basis:44px; }
   .context-panel:not(.hidden) { animation:obsidian-drawer var(--panel-time) var(--ease) both; }
   .context-panel.context-collapsed,#contextCollapse { display:none; }
   .context-panel { width:min(400px,100% - 28px); }
-  .context-header .icon-button { width:42px; height:42px; flex-basis:42px; }
-  .context-tabs button,.context-subtabs button { min-height:40px; }
+  .context-header .icon-button { width:44px; height:44px; flex-basis:44px; }
+  .context-tabs button,.context-subtabs button { min-height:44px; }
 }
 @keyframes obsidian-drawer { from { transform:translateX(105%); } to { transform:translateX(0); } }
 @media (max-width:720px) {
@@ -457,9 +465,9 @@ dialog::backdrop { background:#090b1075; }
   .welcome { padding-block:26px 19px; }
   .welcome-mark { width:70px; border-radius:19px; margin-block-end:23px; }
   .welcome h1 { font-size:clamp(31px,7vw,43px); }
-  .composer-controls .tool-circle,.composer-controls .send-button { min-height:40px; }
+  .composer-controls .tool-circle,.composer-controls .send-button { min-width:44px; min-height:44px; }
   .composer-controls .web-switch { padding-inline:7px; }
-  .composer-controls .model-control-trigger,.composer-controls .web-switch { min-height:39px; }
+  .composer-controls .model-control-trigger,.composer-controls .web-switch { min-height:44px; }
   .settings-tabs { width:52px; flex-basis:52px; padding-inline:5px; }
   .settings-tab { justify-content:center; }
   .sidebar:not(.collapsed) #diagnosticLabel { display:inline; }

@@ -6,6 +6,12 @@ export const verificationLabel={
   failed:'Проверка прервана',not_run:'Проверка не выполнена'
 };
 
+export function compactViewport(layoutHeight,visualViewport) {
+  const {height,scale}=visualViewport||{};
+  if(!Number.isFinite(layoutHeight)||!Number.isFinite(height)||height<=0||Math.abs(scale-1)>.02)return null;
+  return layoutHeight-height>=80?Math.floor(height):null;
+}
+
 export function keepWorkEvent(message, incoming) {
   const event=cleanWorkEvent(incoming);
   if (!event) return;

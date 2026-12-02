@@ -7,7 +7,15 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {test} from 'node:test';
+import {compactViewport} from '../src/chat-presentation.mjs';
 import {cleanAgentEvent,workJournal} from '../src/work-events.mjs';
+
+test('mobile viewport reflows only for a substantial, unzoomed visual occlusion',()=>{
+  assert.equal(compactViewport(844,{height:437.8,scale:1}),437);
+  assert.equal(compactViewport(844,{height:805,scale:1}),null);
+  assert.equal(compactViewport(844,{height:412,scale:2}),null);
+  assert.equal(compactViewport(844,undefined),null);
+});
 
 test('work records measured duration and retains only the typed Agent Harness fields', async () => {
   const records=[];
