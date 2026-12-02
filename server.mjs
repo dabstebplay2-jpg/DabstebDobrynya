@@ -172,9 +172,18 @@ async function atomicWrite(path, obj) {
 }
 let configWrite = Promise.resolve();
 function saveConfig() {
-  const snapshot = structuredClone(config);
-  configWrite = configWrite.catch(() => {}).then(() => atomicWrite(CONFIG_FILE, snapshot));
+  configWrite = configWrite.catch(() => {}).then(() => atomicWrite(CONFIG_FILE,structuredClone(config)));
   return configWrite;
+}
+function saveConfigSection(key,update) {
+  const operation=configWrite.catch(()=>{}).then(async()=>{
+    const value=await update(config[key]);
+    await atomicWrite(CONFIG_FILE,{...structuredClone(config),[key]:value});
+    config[key]=value;
+    return value;
+  });
+  configWrite=operation;
+  return operation;
 }
 function normalizeChat(c) {
   if(c.temporary===true)throw err('Временный чат хранится только во вкладке.');
@@ -2651,6 +2660,7 @@ async function chatStream(req, res) {
             }
           }
           if(useful()) {partialResult('tool',answer.content);break;}
+          if(modelDriven&&!task&&startFinal('tool_unavailable',round))continue;
           if(modelDriven){completionReason='tool_unavailable';hasPartial=true;}
           publishOutput(workspaceMessage());
           break;
@@ -2973,8 +2983,7 @@ async function route(req, res) {
     if(req.method==='GET')return httpJson(res,200,await skillRuntime.list(true));
     if(req.method==='POST'){
       const input=await requestJson(req,8000);
-      config.skills=await skillRuntime.settings(input,config.skills);
-      await saveConfig();
+      await saveConfigSection('skills',previous=>skillRuntime.settings(input,previous));
       return httpJson(res,200,await skillRuntime.list(true));
     }
   }
@@ -2982,9 +2991,8 @@ async function route(req, res) {
     if(req.method==='GET')return httpJson(res,200,publicImageSettings(config.images));
     if(req.method==='PUT'){
       const input=await requestJson(req,320_000);
-      config.images=imageSettings(input,config.images);
-      await saveConfig();
-      return httpJson(res,200,publicImageSettings(config.images));
+      const settings=await saveConfigSection('images',previous=>imageSettings(input,previous));
+      return httpJson(res,200,publicImageSettings(settings));
     }
   }
   if(req.method==='GET'&&path==='/api/images/catalog'){

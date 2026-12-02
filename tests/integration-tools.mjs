@@ -12,6 +12,11 @@ import {storedSources} from '../src/evidence.mjs';
 const SRC=dirname(dirname(fileURLToPath(import.meta.url)));
 const listen=server=>new Promise((resolve,reject)=>server.listen(0,'127.0.0.1',e=>e?reject(e):resolve(server.address().port)));
 const close=server=>new Promise(resolve=>server.close(resolve));
+async function availablePort() {
+  const probe=createServer();
+  try{return await listen(probe);}
+  finally{await close(probe);}
+}
 const parseBody=async req=>{let b='';for await(const ch of req)b+=ch;return b?JSON.parse(b):{};};
 const writeJson=(res,v)=>{res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify(v));};
 const ndjson=(res,objects)=>{res.writeHead(200,{'Content-Type':'application/x-ndjson'});for(const x of objects)res.write(JSON.stringify(x)+'\n');res.end();};
@@ -93,7 +98,7 @@ test('Ollama model chooses search with full conversation, 0/1/10 query budgets a
    await mkdir(join(dir,'data'));
    const cfg={ollamaUrl:`http://127.0.0.1:${ollamaPort}`,providers:[],search:{enabled:true,readPages:false,adapter:'searxng',url:`http://127.0.0.1:${searchPort}`,language:'all',maxResults:5,maxQueries:10},systemPrompt:''};
    await writeFile(join(dir,'data','config.json'),JSON.stringify(cfg));
-   const port=35000+Math.floor(Math.random()*20000);
+   const port=await availablePort();
    child=spawn(process.execPath,['server.mjs'],{cwd:dir,env:{...process.env,PORT:String(port)},stdio:['ignore','pipe','pipe']});
    let stderr='';child.stderr.on('data',d=>stderr+=d);
    const base=`http://127.0.0.1:${port}`;
@@ -300,13 +305,15 @@ test('OpenAI-compatible SSE function call and unsupported-tools model fallback',
    await cp(join(SRC,'prompts'),join(dir,'prompts'),{recursive:true});
    await mkdir(join(dir,'data'));
    await writeFile(join(dir,'data','config.json'),JSON.stringify({ollamaUrl:'http://127.0.0.1:11434',search:{enabled:true,readPages:false,adapter:'searxng',url:`http://127.0.0.1:${searchPort}`,maxQueries:2,maxResults:5},providers:[{id:'mock',name:'Mock API',baseUrl:`http://127.0.0.1:${apiPort}/v1`,apiKey:'test',modeParam:'reasoning',timeoutSeconds:1}]}));
-   const port=40000+Math.floor(Math.random()*16000);
-   child=spawn(process.execPath,['server.mjs'],{cwd:dir,env:{...process.env,PORT:String(port)},stdio:['ignore','pipe','ignore']});
+   const port=await availablePort();
+   child=spawn(process.execPath,['server.mjs'],{cwd:dir,env:{...process.env,PORT:String(port)},stdio:['ignore','pipe','pipe']});
+   let stderr='';
+   child.stderr.setEncoding('utf8').on('data',chunk=>{stderr+=chunk;});
    child.stdout.setEncoding('utf8').on('data',chunk=>{toolLogs+=chunk;});
    const base=`http://127.0.0.1:${port}`;
    let ready=false;
    for(let i=0;i<90;i++){try{const r=await fetch(base+'/api/config');if(r.ok){ready=true;break;}}catch{}await delay(80);}
-   assert.ok(ready,'API integration server starts');
+   assert.ok(ready,'API integration server starts: '+stderr);
    const ask=async(extra={})=>getPackets(await fetch(base+'/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({kind:'api',providerId:'mock',model:'mock-reasoning',searchMode:'auto',reasoningMode:'auto',messages:[{role:'user',content:'Найди Aha build'}],...extra})}));
    const native=await ask();
    assert.ok(native.some(e=>e.type==='validated_output'&&e.text.includes('отключено чтение')));
@@ -439,7 +446,7 @@ test('native Anthropic and Gemini endpoints keep reasoning, instructions and fin
       modelOverrides:{example:{reasoning:{control:'gemini_level',modes:['high']}}}}
    ]};
    await writeFile(join(dir,'data','config.json'),JSON.stringify(config));
-   const port=42000+Math.floor(Math.random()*10000);
+   const port=await availablePort();
    child=spawn(process.execPath,['server.mjs'],{cwd:dir,env:{...process.env,PORT:String(port)},stdio:'ignore'});
    const base='http://127.0.0.1:'+port;
    let ready=false;

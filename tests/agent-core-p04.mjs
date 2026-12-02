@@ -281,6 +281,36 @@ test('Agent Harness offers relevant metadata and then fetches skill instructions
   assert.match(JSON.stringify(dd.requests.at(-1)),/Distinct instruction content/);
 });
 
+test('concurrent skill configuration keeps both independently granted skills',async t=>{
+  const dd=await fixture(t,(_request,res)=>plain(res,'Answer.'));
+  for(const name of ['read-reports','review-charts']){
+    const dir=join(dd.root,'data','skills',name);
+    await mkdir(dir,{recursive:true});
+    await writeFile(join(dir,'SKILL.md'),'---\nname: '+name+'\ndescription: Check important documentation.\n---\nInstructions.');
+  }
+  const grant=name=>fetch(dd.base+'/api/skills',{method:'POST',body:JSON.stringify({action:'grant',name,enabled:true})});
+  const results=await Promise.all([grant('read-reports'),grant('review-charts')]);
+  assert.ok(results.every(response=>response.status===200));
+  const config=JSON.parse(await readFile(join(dd.root,'data','config.json'),'utf8'));
+  assert.equal(config.skills.grants['read-reports'].enabled,true);
+  assert.equal(config.skills.grants['review-charts'].enabled,true);
+});
+
+test('an unfinished Workspace request still receives a text answer without retrying a mutation',async t=>{
+  const dd=await fixture(t,(request,res)=>{
+    if(request.messages[0]?.content?.includes('Инструменты больше не вызываются')){
+      assert.equal(request.tools,undefined);
+      plain(res,'Draft: three sections on preparing the report.');
+    }else plain(res,'I could not save the requested document.');
+  });
+  const events=await collect(dd.chat('Создай PDF с кратким докладом.',{chatId:'example',searchMode:'off',workspace:{enabled:true}}));
+  const last=events.findLast(event=>event.type==='validated_output');
+  assert.match(last.text,/Операция в Workspace не завершена/);
+  assert.match(last.text,/Draft: three sections/);
+  assert.equal(events.at(-1).partial,true);
+  assert.equal((await fetch(dd.base+'/api/workspace?chatId=example').then(r=>r.json())).projects.length,0);
+});
+
 test('P04 shows an ordinary answer while the upstream response is still open with native tools available',{timeout:10000},async t=>{
   let finish;
   const dd=await fixture(t,(_request,res)=>{
