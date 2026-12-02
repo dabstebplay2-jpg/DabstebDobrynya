@@ -274,6 +274,11 @@
 :is(.model-thought,.response-sources,.generation-stats)>summary { width:fit-content; padding-inline:9px; border:1px solid var(--line); }
 .response-sources .source-list { display:grid; gap:6px; }
 .response-sources li { overflow-wrap:anywhere; }
+.generated-image { display:grid; grid-template-columns:minmax(0,1fr); width:min(100%,520px); }
+.generated-image button.media-open { width:100%; aspect-ratio:auto; }
+.generated-image img { display:block; height:auto; max-height:min(480px,56svh); }
+.generated-image .horizontal-actions { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+.generated-image .horizontal-actions :is(a,button) { width:auto; min-height:38px; aspect-ratio:auto; cursor:pointer; padding:6px 10px; white-space:nowrap; }
 .answer-note,.error-text { width:fit-content; max-width:100%; border-radius:8px; }
 .compact-work {
   display:flex;

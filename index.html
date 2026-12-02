@@ -76,6 +76,7 @@
                 <button class="tool-circle" id="composerTrigger" title="Вложения и инструменты" aria-label="Вложения и инструменты" aria-controls="composerPopup" aria-expanded="false"><span data-icon="plus"></span></button>
                 <div class="popover composer-popover hidden" id="composerPopup">
                   <button class="model-choice" id="attachButton"><span data-icon="file"></span>Прикрепить файлы</button>
+                  <button class="model-choice" id="composerImage" type="button"><span data-icon="image"></span>Создать изображение</button>
                   <button class="model-choice" id="connectFolderButton" type="button"><span data-icon="folder"></span>Подключить папку</button>
                   <button class="model-choice" id="composerWorkspace" type="button"><span data-icon="layers"></span>Открыть Workspace</button>
                   <button class="model-choice" id="composerTools" type="button"><span data-icon="code"></span>Управление инструментами</button>
@@ -333,6 +334,7 @@
         <button class="settings-tab" data-tab="local-models" title="Локальные модели"><span data-icon="layers"></span> Локальные модели</button>
         <button class="settings-tab" data-tab="search" title="Поиск"><span data-icon="globe"></span> Поиск</button>
         <button class="settings-tab" data-tab="memory" title="Память"><span data-icon="brain"></span> Память</button>
+        <button class="settings-tab" data-tab="images" title="Изображения"><span data-icon="image"></span> Изображения</button>
         <button class="settings-tab" data-tab="extensions" title="Инструменты"><span data-icon="code"></span> Инструменты</button>
         <button class="settings-tab" data-tab="workspace" title="Workspace и доступ"><span data-icon="folder"></span> Workspace и доступ</button>
         <button class="settings-tab" data-tab="diagnostics" title="Диагностика"><span data-icon="activity"></span> Диагностика</button>
@@ -382,6 +384,29 @@
           </form>
           <p class="help" id="memoryStatus" role="status"></p>
           <div id="memoryEntries"></div>
+        </section>
+        <section class="settings-pane hidden" data-pane="images" id="imageSettingsPane">
+          <h3>Изображения</h3>
+          <form>
+            <label class="field-label">Провайдер<select name="provider"><option value="off">Выключен</option><option value="comfyui">ComfyUI</option><option value="openai">OpenAI Images</option></select></label>
+            <label class="field-label">Соотношение сторон<select name="ratio"><option value="1:1">1:1</option><option value="3:2">3:2</option><option value="2:3">2:3</option></select></label>
+            <div data-image-provider="comfyui" hidden>
+              <label class="field-label">Адрес ComfyUI<input name="url" type="url" placeholder="http://127.0.0.1:8188"></label>
+              <label class="field-label">Checkpoint для $DD_MODEL<input name="checkpoint" list="imageCheckpoints"><datalist id="imageCheckpoints"></datalist></label>
+              <label class="field-label">Workflow генерации в формате API<textarea name="generateWorkflow" rows="4" spellcheck="false"></textarea></label>
+              <label class="field-label">Workflow правки в формате API<textarea name="editWorkflow" rows="4" spellcheck="false"></textarea></label>
+              <p class="help">Укажите $DD_PROMPT в текстовом поле узла. Для правки нужен $DD_IMAGE. При необходимости добавьте $DD_WIDTH, $DD_HEIGHT, $DD_SEED и $DD_MODEL.</p>
+            </div>
+            <div data-image-provider="openai" hidden>
+              <label class="field-label">Модель<input name="model" placeholder="gpt-image-1"></label>
+              <label class="field-label">Качество<select name="quality"><option value="auto">Авто</option><option value="low">Низкое</option><option value="medium">Среднее</option><option value="high">Высокое</option></select></label>
+              <label class="field-label">API-ключ<input name="apiKey" type="password" autocomplete="off"></label>
+              <label class="check-row"><input name="clearKey" type="checkbox"><span>Удалить сохранённый ключ</span></label>
+            </div>
+            <div class="horizontal-actions"><button type="submit" class="button primary">Сохранить</button>
+              <button type="button" class="button secondary" id="imageCatalog" hidden>Обнаружить модели и workflows</button></div>
+          </form>
+          <p class="help" role="status"></p><p class="help" id="imageWorkflowNames"></p>
         </section>
         <section class="settings-pane" data-pane="general">
           <h3>Основные параметры</h3><p class="help">Информация и переписки остаются на этом компьютере.</p>

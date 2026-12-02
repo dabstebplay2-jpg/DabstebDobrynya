@@ -16,10 +16,11 @@ import {rememberCommand} from '../src/personal-memory-ui.mjs';
 
 const bind = server => new Promise(resolve => server.listen(0,'127.0.0.1',()=>resolve(server.address().port)));
 
-async function fixture(t,model,{results=[],provider={},search={},stores={},...config}={}) {
+async function fixture(t,model,{results=[],provider={},search={},stores={},intercept,...config}={}) {
   const requests=[];
   const queries=[];
   const backend=createServer(async (req,res)=>{
+    if(await intercept?.(req,res))return;
     if(req.url==='/api/show'){
       res.setHeader('Content-Type','application/json');
       return res.end(JSON.stringify({capabilities:['completion']}));
@@ -68,7 +69,7 @@ async function fixture(t,model,{results=[],provider={},search={},stores={},...co
       body:JSON.stringify({kind:'api',model:'fixture',providerId:'fixture',searchProtocol:4,searchMode:'auto',
         messages:typeof messages==='string'?[{role:'user',content:messages}]:messages,...options})});
   }
-  return {base,requests,queries,chat,root};
+  return {base,requests,queries,chat,root,origin};
 }
 
 const packet=(res,delta,finish_reason=null)=>res.write('data: '+JSON.stringify({choices:[{index:0,delta,finish_reason}]})+'\n\n');
@@ -228,6 +229,39 @@ test('saved memory reaches the chosen local model selectively and never enters a
   ]})});
   assert.equal(response.status,400);
   assert.equal((await fetch(dd.base+'/api/chats').then(r=>r.json())).chats.length,0);
+});
+
+test('configured ComfyUI returns a downloadable image directly and through a text model tool',async t=>{
+  const promptId='74c053a1-6427-4a14-85f4-ba64ddfe847a';
+  const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR42mNgAAAAAgAB4iG8MwAAAABJRU5ErkJggg==','base64');
+  const names=[];
+  const dd=await fixture(t,(request,res)=>{
+    const tool=request.tools?.find(tool=>tool.function.name==='image_generate');
+    if(tool){names.push(tool.function.name);toolCall(res,'image-1','image_generate','{"prompt":"A quiet lighthouse"}');}
+    else plain(res,'Image ready.');
+  },{intercept(req,res){
+    if(req.url==='/prompt')res.end(JSON.stringify({prompt_id:promptId}));
+    else if(req.url==='/history/'+promptId)res.end(JSON.stringify({[promptId]:{outputs:{1:{images:[
+      {filename:'image.png',subfolder:'',type:'output'}
+    ]}}}}));
+    else if(req.url?.startsWith('/view?'))res.end(png);
+    else return false;
+    return true;
+  }});
+  const direct={chatId:'example',imageAction:{kind:'generate',prompt:'A quiet lighthouse'}};
+  const missing=await collect(dd.chat('Generate an image.',direct));
+  assert.equal(missing.some(event=>event.type==='media'),false);
+  assert.match(missing.find(event=>event.type==='error').text,/Настройте провайдера/);
+  const settings=await fetch(dd.base+'/api/images/settings',{method:'PUT',body:JSON.stringify({provider:'comfyui',url:dd.origin,
+    generateWorkflow:{1:{class_type:'CLIPTextEncode',inputs:{text:'$DD_PROMPT'}}}})});
+  assert.equal(settings.status,200);
+  const events=await collect(dd.chat('Generate an image.',direct));
+  const media=events.find(event=>event.type==='media')?.item;
+  assert.equal(media.generated,true);
+  assert.deepEqual(Buffer.from(await fetch(dd.base+media.url).then(response=>response.arrayBuffer())),png);
+  const toolEvents=await collect(dd.chat('Generate an image of a lighthouse.',{chatId:'example',searchMode:'off'}));
+  assert.deepEqual(names,['image_generate']);
+  assert.equal(toolEvents.some(event=>event.type==='media'&&event.item.generated),true);
 });
 
 test('P04 shows an ordinary answer while the upstream response is still open with native tools available',{timeout:10000},async t=>{
