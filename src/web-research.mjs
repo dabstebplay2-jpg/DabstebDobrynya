@@ -350,7 +350,7 @@ function passageRows(source, intent) {
     const score = (source.quality?.score||0) + aspects.length*2 + overlap(intent.question,fragment)*2 + Number(version)*3 + Number(i<2) + anchors*3;
     rows.push({sourceId:source.reference, evidenceId:'E'+digest(source.url+'\n'+fragment), url:source.url,
       title:source.title, domain:source.domain, quality:source.quality?.kind, published:source.datePublished || source.published || '',
-      retrieved:source.retrieved || '', entities:intent.entities.filter(name=>hasAnchor(sourceText(source),name)),
+      retrieved:source.retrieved || '', events:source.events, entities:intent.entities.filter(name=>hasAnchor(sourceText(source),name)),
       aspects:aspects.map(aspect=>aspect.id), fragment,
       context:lines[i-1]&&!instructionLike.test(lines[i-1])?lines[i-1].slice(-170):'', type:read?'page':'snippet',
       status:source.readStatus, relevance:score, version:!!version,

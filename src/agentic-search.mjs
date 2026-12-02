@@ -57,7 +57,7 @@ const neutral = (draft,evidence) => mapProse(sanitizeResearchDraft(expandMarkers
   line=>line.replace(/^ {0,3}\[[^\]]+\]:.*$/u,'')
     .replace(/\[[SС](?:[a-f\d]{1,12}|\.{3}|…)(?:\s*[,;]\s*[SС][a-f\d]{1,12})*\]/giu,''));
 
-export function agentAnswerDraft(draft,materials,evidence) {
+export function agentAnswerDraft(draft,materials,evidence,{events=false}={}) {
   const rows=[], references=new Map();
   for(const record of materials){
     const id=record.row.sourceId;
@@ -65,7 +65,9 @@ export function agentAnswerDraft(draft,materials,evidence) {
     references.get(id).push(record);
   }
   let heading='';
-  for(const chunk of draft.trim().split(/\n\s*\n/u)){
+  const chunks=draft.trim().split(/\n\s*\n/u).flatMap(chunk=>events?
+    chunk.split(/\n(?=[-*+]\s|\d+[.)]\s)/u):[chunk]);
+  for(const chunk of chunks){
     const parsed=chunk.match(/^(#{1,6} [^\n]+)(?:\n|$)/u);
     if(parsed)heading=parsed[1];
     const text=(parsed?chunk.slice(parsed[0].length):chunk).trim();
@@ -80,7 +82,7 @@ export function agentAnswerDraft(draft,materials,evidence) {
     const selected=scored.filter(item=>explicit.length||item.score>=2).slice(0,explicit.length?5:2);
     rows.push({markdown:[heading,markdown].filter(Boolean).join('\n\n'),refs:selected.map(({record})=>record.ref)});
     heading='';
-    if(rows.length===8)break;
+    if(rows.length===(events?14:8))break;
   }
   return JSON.stringify({blocks:rows});
 }

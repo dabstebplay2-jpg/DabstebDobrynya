@@ -1,6 +1,10 @@
 import {cleanWorkEvent} from './work-events.mjs';
 
 const active = event=>event.state==='running'||event.state==='waiting';
+export const verificationLabel={
+  verified:'Проверено',partial:'Проверка частичная',unverified:'Не подтверждено',
+  failed:'Проверка прервана',not_run:'Проверка не выполнена'
+};
 
 export function keepWorkEvent(message, incoming) {
   const event=cleanWorkEvent(incoming);
@@ -29,16 +33,20 @@ export function responseDetails(article,message,sourceList) {
     }
   }
   const sources=message.sources||[];
+  const verification=message.generationStats?.search?.verification;
   const sourcePanel=article.querySelector('.response-sources');
-  sourcePanel.hidden=!sources.length;
-  if (sourcePanel.records!==sources) {
+  sourcePanel.hidden=!sources.length&&!verification;
+  if (sourcePanel.records!==sources||sourcePanel.verification!==verification) {
     sourcePanel.records=sources;
-    const read=sources.filter(source=>source.readStatus==='read');
+    sourcePanel.verification=verification;
+    const used=sources.filter(source=>source.used===true&&source.readStatus==='read');
+    const read=sources.filter(source=>!source.used&&source.readStatus==='read');
     const found=sources.filter(source=>source.readStatus!=='read');
-    sourcePanel.querySelector('summary span').textContent='Источники · '+sources.length;
+    sourcePanel.querySelector('summary span').textContent=['Источники · '+sources.length,verificationLabel[verification]].filter(Boolean).join(' · ');
     sourcePanel.querySelector('[data-source-groups]').innerHTML=
-      (read.length?'<p>Прочитано</p><ul class="source-list">'+sourceList(read)+'</ul>':'')+
-      (found.length?'<p>Найдено или недоступно</p><ul class="source-list">'+sourceList(found)+'</ul>':'');
+      (used.length?'<p>Использовано в ответе · '+used.length+'</p><ul class="source-list">'+sourceList(used)+'</ul>':'')+
+      (read.length?'<p>Прочитано · '+read.length+'</p><ul class="source-list">'+sourceList(read)+'</ul>':'')+
+      (found.length?'<p>Без прочитанного текста · '+found.length+'</p><ul class="source-list">'+sourceList(found)+'</ul>':'');
   }
 }
 

@@ -1,7 +1,7 @@
 import {cleanReasoningChoice,currentReasoning,validReasoningChoice} from './src/model-control.mjs';
 import {renderReasoningChoices,reasoningLabel,capabilityEditor} from './src/model-control-ui.mjs';
 import {createExtensionsUI,extensionApi,extensionApproval} from './src/extensions-ui.mjs';
-import {keepWorkEvent,settleWork,responseDetails,resizePanel} from './src/chat-presentation.mjs';
+import {keepWorkEvent,settleWork,responseDetails,resizePanel,verificationLabel} from './src/chat-presentation.mjs';
 import {compactWork,hasActivity,keepAgentEvent,noteWork,timelineView} from './src/obsidian-work.mjs';
 import {configureMascot,releaseMascot} from './src/dabi-mascot.mjs';
 import {cleanGenerationStats,clockText,phaseLabels,statsMode,summarizeGeneration} from './src/generation-stats.mjs';
@@ -1211,7 +1211,8 @@ function renderCurrentSettings() {
   const statsNumber = new Intl.NumberFormat('ru', {maximumFractionDigits:1});
   const statsSeconds = new Intl.NumberFormat('ru',{maximumFractionDigits:2});
   const formatDuration = value => value==null?'Нет данных':value<1000?statsNumber.format(value)+' мс':statsSeconds.format(value/1000)+' с';
-  const generationStatusLabel = stats => stats.reason==='evidence_partial'&&stats.status==='paused' ?
+  const generationStatusLabel = stats => stats.reason==='evidence_partial'&&stats.search?.answerStatus==='completed' ?
+    'Ответ готов' : stats.reason==='evidence_partial'&&stats.status==='paused' ?
     statsStatus.partial : statsStatus[stats.status]||'';
   const statsStatus = {running:'Выполняется',completed:'Готово',partial:'Частичный результат',failed:'Ошибка',paused:'Приостановлено',cancelled:'Остановлено'};
   const statsReasons={length:'Лимит вывода',steps:'Лимит раундов',context:'Лимит контекста',timeout:'Тайм-аут',
@@ -1248,6 +1249,7 @@ function renderCurrentSettings() {
       ['На сервере',stats.totalMs==null?null:clockText(stats.totalMs)],
       ['Первый фрагмент провайдера',formatDuration(stats.firstProviderMs)],
       ['До первого поиска',formatDuration(stats.search?.firstSearchMs)],
+      ['До первого веб-инструмента',formatDuration(stats.search?.firstToolMs)],
       ['До показа текста',formatDuration(stats.firstVisibleMs)],
       ['Опубликованные блоки',stats.search?.publishedBlocks],['Сверенные исправления',stats.search?.repaired],
       ['До текста модельного ответа',formatDuration(stats.firstAnswerMs)],
@@ -1259,7 +1261,7 @@ function renderCurrentSettings() {
       ['Скорость входного контекста · расчёт',summary.prompt.value==null?null:amount(summary.prompt,' ток/с')],
       ['Генерация по данным провайдера',summary.generation.ms==null?null:formatDuration(summary.generation.ms)+(summary.generation.partial?' · частично':'')],
       ['Загрузка модели',summary.loadMs==null?null:formatDuration(summary.loadMs)+(summary.loadPartial?' · частично':'')],
-      ['Модельные вызовы',stats.calls.length],['Вызовы инструментов',stats.tools?.calls],['Успешные вызовы',stats.tools?.success],
+      ['Модельные вызовы',stats.calls?.length],['Вызовы инструментов',stats.tools?.calls],['Успешные вызовы',stats.tools?.success],
       ['Ошибки инструментов',stats.tools?.errors],['Повторы модели',summary.modelRetries],['Повторы инструментов',stats.tools?.retries],
       ['Поисковые запросы',stats.search?.searchQueries],['Повторы поиска',stats.search?.retries],
       ['Запросы к провайдеру',stats.search?.webRequests],['Результаты до отбора',stats.search?.foundRaw],
@@ -1267,14 +1269,16 @@ function renderCurrentSettings() {
       ['Кеш выдачи',stats.search?.searchCacheHits],['Кеш страниц',stats.search?.pageCacheHits],
       ['Фрагменты доказательств',stats.search?.evidence],['Подтверждённые утверждения',stats.search?.verified],
       ['Исключённые утверждения',stats.search?.rejected],
-      ['Найдено источников',stats.search?.found],['Прочитано источников',stats.search?.read]
+      ['Найдено источников',stats.search?.found],['Прочитано источников',stats.search?.read],
+      ['Использовано источников',stats.search?.used],['Из предыдущего хода',stats.search?.reused||null],
+      ['Проверка сведений',verificationLabel[stats.search?.verification]]
     ];
     const list=items=>`<dl class="stats-grid">${items.filter(([,value])=>value!=null&&value!=='').map(([key,value])=>
       `<div><dt>${esc(key)}</dt><dd>${esc(value)}</dd></div>`).join('')}</dl>`;
     const phases=Object.entries(phaseLabels).filter(([key])=>stats.phases?.[key]!==undefined)
       .map(([key,title])=>[title,formatDuration(stats.phases[key])]);
     const issues=Object.entries(stats.issues||{});
-    const calls=stats.calls.map((call,index)=>[`${index+1}. ${phaseLabels[call.role]}`,[
+    const calls=(stats.calls||[]).map((call,index)=>[`${index+1}. ${phaseLabels[call.role]}`,[
       call.status==='running'?'выполняется':formatDuration(call.durationMs),
       call.status==='failed'?'ошибка':null,
       call.status==='cancelled'?'остановлен':null,
@@ -1323,7 +1327,6 @@ function renderCurrentSettings() {
           trigger.type='button';
           trigger.className='media-open inline-image-open';
           trigger.setAttribute('aria-label','Увеличить изображение');
-      ['До первого веб-инструмента',formatDuration(stats.search?.firstToolMs)],
           trigger.dataset.mediaSrc=url;
           trigger.dataset.mediaSource=onlyLink(message.media?.find(item=>item.url===url)?.sourceUrl);
           image.replaceWith(trigger);
@@ -1369,9 +1372,10 @@ function renderCurrentSettings() {
     error.hidden = !message.error;
     article.classList.toggle('has-error',!!message.error);
     const note = article.querySelector('.answer-note');
-    const text = message.provisionalAnswer?(live?'Предварительный ответ · источники ещё проверяются':'Предварительный ответ · проверка не завершена'):
+    const text = message.warning || (message.provisionalAnswer?(live?'Предварительный ответ · источники ещё проверяются':'Предварительный ответ · проверка не завершена'):
       {stopped:'Ответ остановлен.',interrupted:'Поток прервался. Сохранена доступная часть.',limit:'Достигнут лимит модели.',
-        unavailable:'Требуемое действие недоступно.',partial:'Ответ составлен по доступным результатам.'}[message.completion] || '';
+        unavailable:'Требуемое действие недоступно.',partial:message.generationStats?.search?.answerStatus==='completed'?
+          '':'Ответ составлен по доступным результатам.'}[message.completion] || '');
     if (note.textContent!==text) note.textContent=text;
     note.hidden = !text;
     const technical=article.querySelector('.error-detail');
@@ -1539,6 +1543,7 @@ function renderCurrentSettings() {
     state.busy=true;state.streamingId=assistant.id;state.status='Ожидание ответа…';state.controller=new AbortController();contextWindow.schedule();updateSendButton();renderChats();renderConversation();
     const payload={...state.selected,reasoningMode:modelProfile(state.selected).active.reasoningMode||'auto',
       reasoningChoice:chatReasoning()[identity(state.selected)]??null,searchMode:state.searchMode,searchProtocol:4,messages,
+      timeZone:Intl.DateTimeFormat().resolvedOptions().timeZone,
       chatId:c.id,workspace:workspace.context(),...(localFolderId?{localFolderId}:{})};
     const controller=state.controller;
     let savedContent='', checkpoint;
@@ -1613,7 +1618,9 @@ function renderCurrentSettings() {
           }
           case 'verified_claims':stage(assistant,'verify').items.push(...packet.items.map(item=>item.text));break;
           case 'status':state.status=packet.text;if(stageNames[packet.stage]&&packet.stage!=='answer')stage(assistant,packet.stage);break;
-          case 'warning':assistant.warning=packet.text;break;
+          case 'warning':
+            if(packet.text)assistant.warning=[...new Set([...(assistant.warning?.split('\n')||[]),packet.text])].join('\n').slice(0,500);
+            break;
           case 'error':assistant.error=packet.text;assistant.errorDetail=packet.detail;assistant.errorType=packet.category;completed=true;break;
           case 'task':if(packet.task?.state!=='running')completed=true;break;
           case 'done':assistant.completion=packet.reason==='tool_unavailable'?'unavailable':

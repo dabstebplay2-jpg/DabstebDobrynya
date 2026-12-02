@@ -74,6 +74,16 @@ export function publicResultUrl(raw) {
   }
 }
 
+// Keep citation URLs stable while grouping tracking variants and query order.
+export function resultUrlKey(url) {
+  const parsed=new URL(url);
+  for(const key of [...parsed.searchParams.keys()]){
+    if(/^(?:yclid|msclkid|mc_cid|mc_eid|_ga|_gl)$/iu.test(key))parsed.searchParams.delete(key);
+  }
+  parsed.searchParams.sort();
+  return parsed.href;
+}
+
 export function rankResults(items, query, options = {}) {
   if (options.topicFilter) items = items.filter(options.topicFilter);
   const terms = searchTerms(query.replace(/\b(?:site|filetype|after|before|intitle|inurl):\S+/gi, ' '));
@@ -95,18 +105,27 @@ export function rankResults(items, query, options = {}) {
   });
   const best = candidates.reduce((max, candidate) => Math.max(max, candidate.matched), 0);
   const minimum = !terms.length ? 0 : best <= 1 ? 1 : Math.max(2, Math.ceil(best * 0.6));
+  const seen=new Set();
   return candidates.filter(candidate => options.topicFilter || candidate.matched >= minimum ||
       candidate.matched >= Math.min(1, minimum) && requestedSource(candidate.item.url, options))
     .sort((a, b) => b.score - a.score)
-    .map(candidate => candidate.item);
+    .map(candidate => candidate.item)
+    .filter(item=>{
+      const key=resultUrlKey(item.url);
+      if(seen.has(key))return false;
+      seen.add(key);
+      return true;
+    });
 }
 
 function sanitizeResults(items, limit, query, options) {
   const seen=new Set(), candidates=[];
   for (const raw of Array.isArray(items)?items:[]) {
     const url = publicResultUrl(raw?.url || raw?.link);
-    if (!url || seen.has(url)) continue;
-    seen.add(url);
+    if (!url) continue;
+    const key=resultUrlKey(url);
+    if(seen.has(key))continue;
+    seen.add(key);
     candidates.push({ title:sanitize(raw.title||new URL(url).hostname).slice(0,200), url,
       snippet:sanitize(raw.snippet||raw.content||raw.description||'').slice(0,550),
       published: /^\d{4}-\d\d-\d\d/.test(String(raw.published||'')) ? String(raw.published).slice(0,10) : '' });

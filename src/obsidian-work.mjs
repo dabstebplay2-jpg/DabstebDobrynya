@@ -1,5 +1,6 @@
 import {cleanAgentEvent,workLabel} from './work-events.mjs';
 import {showMascot} from './dabi-mascot.mjs';
+import {verificationLabel} from './chat-presentation.mjs';
 
 const stageLabels={
   prepare:'Подготавливаю запрос',analyze:'Анализирую запрос',plan:'Планирую действия',
@@ -75,6 +76,7 @@ function liveAction(message) {
 function result(message) {
   const agent=message.agentTrace?.findLast(event=>outcomes.has(event.state));
   if (message.completion==='stopped') return 'cancelled';
+  if (message.generationStats?.reason==='evidence_partial'&&message.generationStats.search?.answerStatus==='completed') return 'completed';
   if (agent && agent.state!=='completed') return agent.state;
   if (message.error) return 'failed';
   if (agent) return agent.state;
@@ -88,6 +90,11 @@ function result(message) {
   if (message.activity?.searchError || message.warning || workEntries(message).some(event=>event.state==='partial'||
     event.kind==='verify'&&['error','cancelled'].includes(event.state))) return 'partial';
   return 'completed';
+}
+
+function workResult(message,status) {
+  const search=message.generationStats?.search;
+  return status==='completed'&&search?.answerStatus==='completed'?'Ответ готов':stageLabels[status];
 }
 
 function workBudget(message) {
@@ -109,12 +116,13 @@ export function compactWork(button,message,live,{celebrate=false,quotes=false}={
   button.hidden=!live&&!hasActivity(message);
   if (button.hidden) return;
   const status=live?'running':result(message);
-  const stage=live?liveAction(message):{label:stageLabels[status],sprite:status==='completed'?'success':status==='failed'?'error':'idle'};
+  const stage=live?liveAction(message):{label:workResult(message,status),sprite:status==='completed'?'success':status==='failed'?'error':'idle'};
   button.dataset.state=status;
   setText(button.querySelector('[data-work-status]'),stage.label);
   const secondary=button.querySelector('[data-work-progress]');
   const detail=live?workBudget(message):[
-    reasons[message.agentTrace?.at(-1)?.reason || message.generationStats?.reason],
+    verificationLabel[message.generationStats?.search?.verification]||
+      reasons[message.agentTrace?.at(-1)?.reason || message.generationStats?.reason],
     quotes&&status==='failed'?'«У меня же лапки»':null
   ].filter(Boolean).join(' · ');
   secondary.hidden=!detail;
@@ -125,7 +133,7 @@ export function compactWork(button,message,live,{celebrate=false,quotes=false}={
 
 export function timelineView(root,message,live,esc) {
   const outcome=live?'running':result(message);
-  setText(root.querySelector('[data-work-result]'),live?liveAction(message).label:stageLabels[outcome]);
+  setText(root.querySelector('[data-work-result]'),live?liveAction(message).label:workResult(message,outcome));
   const time=message.generationStats?.totalMs??message.metrics?.totalMs;
   setText(root.querySelector('[data-work-time]'),Number.isFinite(time)?duration(time):'');
   const budget=root.querySelector('[data-work-budget]'), budgetText=workBudget(message);

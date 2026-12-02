@@ -10,6 +10,7 @@ import {test} from 'node:test';
 import {storedSources} from '../src/evidence.mjs';
 import {adjudicateMarkdown} from '../src/research-answer.mjs';
 import {decodeResponseBlock,responseFenceClosed} from '../src/response-format.mjs';
+import {eventEvidence,eventRequest,researchClock,structuredEvents} from '../src/event-research.mjs';
 
 const bind = server => new Promise(resolve => server.listen(0,'127.0.0.1',()=>resolve(server.address().port)));
 
@@ -137,6 +138,45 @@ test('minimal mode preserves the Ollama model request and streams native NDJSON'
   assert.equal(dd.requests[0].tools,undefined);
   assert.equal(events.filter(event=>event.type==='delta').map(event=>event.text).join(''),'Local answer');
   assert.equal(events.at(-1).partial,true);
+});
+
+test('a follow-up keeps the event topic and treats search snippets as unread',async t=>{
+  const dd=await fixture(t,(request,res)=>{
+    if(!request.messages.some(message=>message.role==='tool')){
+      toolCall(res,'events','web_search','{"queries":["Moscow Developer Meetup"]}');
+    }else plain(res,'Moscow Developer Meetup is a candidate. Check availability.');
+  },{results:[
+    {title:'Moscow Developer Meetup',url:'https://example.org/event?year=2026&id=12',content:'Registration opens soon.'},
+    {title:'Moscow Developer Meetup',url:'https://example.org/event?id=12&year=2026&yclid=42',content:'Registration opens soon.'}
+  ]});
+  const events=await collect(dd.chat([
+    {role:'user',content:'Какие IT-ивенты проходят в Москве сейчас?'},
+    {role:'assistant',content:'Есть несколько конференций.'},
+    {role:'user',content:'А что есть интересного?'}
+  ],{timeZone:'Europe/Moscow'}));
+  assert.match(dd.requests[0].messages[0].content,/Europe\/Moscow/);
+  assert.match(dd.requests[0].messages[0].content,/Сохрани город и ограничения/);
+  assert.equal(dd.queries.length,1);
+  const summary=events.findLast(event=>event.type==='metrics').search;
+  assert.deepEqual({found:summary.found,read:summary.read,used:summary.used,verification:summary.verification,answerStatus:summary.answerStatus},
+    {found:1,read:0,used:0,verification:'unverified',answerStatus:'completed'});
+  assert.equal(events.at(-1).type,'done');
+});
+
+test('event verification respects the supplied time zone and checks matching structured dates and statuses',()=>{
+  assert.deepEqual(researchClock('Europe/Moscow',new Date('2026-12-01T22:30:00Z')),
+    {date:'2026-12-02',time:'01:30',timeZone:'Europe/Moscow'});
+  assert.equal(eventRequest('А что есть интересного?','Какие мероприятия в Москве?').continuing,true);
+  assert.equal(eventRequest('Какие митапы прошли в прошлом году?','').upcoming,false);
+  const parse=html=>structuredEvents('<script type="application/ld+json">'+JSON.stringify(html)+'</script>');
+  const cancelled=parse({'@graph':[{'@type':'Event',name:'Moscow Developer Meetup',startDate:'2026-12-03T19:00:00+03:00',
+    eventStatus:'https://schema.org/EventCancelled'}]});
+  const moving=parse({'@type':'https://schema.org/Event',name:'Moscow Developer Meetup',startDate:'2026-12-08',
+    eventStatus:'https://schema.org/EventRescheduled'});
+  assert.equal(eventEvidence('Moscow Developer Meetup starts December 3.',[{view:{events:cancelled}}],'2026-12-02'),'contradicted');
+  assert.equal(eventEvidence('Moscow Developer Meetup starts December 3.',[{view:{events:[...cancelled,...moving]}}],'2026-12-02'),'conflicting');
+  assert.equal(eventEvidence('Moscow Developer Meetup was cancelled.',[{view:{events:cancelled}}],'2026-12-02'),'');
+  assert.equal(eventEvidence('Another event is open.',[{view:{events:cancelled}}],'2026-12-02'),'');
 });
 
 test('P04 shows an ordinary answer while the upstream response is still open with native tools available',{timeout:10000},async t=>{

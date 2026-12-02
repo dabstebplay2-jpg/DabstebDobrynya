@@ -2,6 +2,7 @@
 import {fetchPublicPage} from './public-page.mjs';
 import {cleanExtractedResearchText,cleanResearchHtml} from './research-text.mjs';
 import {matchesTerm, searchTerms} from './search.mjs';
+import {structuredEvents} from './event-research.mjs';
 
 const pageCache = new Map();
 const PAGE_CACHE_LIMIT = 40;
@@ -170,7 +171,10 @@ export async function readSearchPagesFast(sources,signal,count=4,options={}) {
       const inspected=inspectPage(page);
       const {text:extracted,...quality}=inspected;
       const readable=!!extracted;
-      const dates = page.type?.includes('html') ? pageDates(page.body.slice(0,350_000)) : {};
+      const html=page.type?.includes('html')?page.body.slice(0,350_000):'';
+      const dates=html?pageDates(html):{};
+      const events=readable&&html?structuredEvents(html):[];
+      if(events.length)dates.events=events;
       const retrieved = new Date().toISOString();
       if(!options.fetcher) storePage(s.url,{...dates,retrieved,finalUrl:page.finalUrl,
         ...quality,text:extracted.slice(0,180000)},

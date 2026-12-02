@@ -22,6 +22,7 @@ export function storedSources(values) {
       ...(source.datePublished ? { datePublished: String(source.datePublished).slice(0, 10) } : {}),
       ...(source.dateModified ? { dateModified: String(source.dateModified).slice(0, 10) } : {}),
       ...(source.preferred ? { preferred: true } : {}),
+      ...(source.used===true&&excerpt?{used:true}:{}),
       ...(normalizedQuote(quote).length >= 12 && normalizedQuote(excerpt).includes(normalizedQuote(quote)) ? { cited: true, quote } : {}),
       ...(source.fromContext === true ? { fromContext: true } : {})
     }];
@@ -38,7 +39,7 @@ export function recentSources(messages) {
     }
   }
   return [...byUrl.values()].sort((a, b) =>
-    Number(!!b.cited) - Number(!!a.cited) || Number(!!b.excerpt) - Number(!!a.excerpt) ||
+    Number(!!(b.used||b.cited)) - Number(!!(a.used||a.cited)) || Number(!!b.excerpt) - Number(!!a.excerpt) ||
     Number(!!b.preferred) - Number(!!a.preferred)).slice(0, 10);
 }
 

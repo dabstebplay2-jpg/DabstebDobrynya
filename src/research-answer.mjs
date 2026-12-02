@@ -45,7 +45,8 @@ export function answerMaterials(bundle, window) {
   for(const row of bundle.evidence){
     if(row.type!=='page'||!row.recent)continue;
     const record={ref:selected.length+1,row,view:{ref:selected.length+1,title:row.title,sourceKind:row.quality,
-      date:row.published||undefined,relevantVersion:row.version||undefined,aspect:row.aspects,
+      date:row.published||undefined,events:bundle.intent.events?row.events?.slice(0,5):undefined,
+      relevantVersion:row.version||undefined,aspect:row.aspects,
       passage:[row.context,row.fragment].filter(Boolean).join('\n')}};
     const bytes=Buffer.byteLength(JSON.stringify(record.view),'utf8');
     if(size+bytes>cap)continue;
@@ -82,9 +83,9 @@ function unknownNumber(markdown, refs) {
   return [...numbers(markdown)].some(number=>!allowed.has(number));
 }
 
-export function parseMarkdownAnswer(content, materials) {
+export function parseMarkdownAnswer(content, materials, maximumBlocks=8) {
   const rows=strictPlannerJson(content)?.blocks;
-  if(!Array.isArray(rows)||rows.length>8)return {blocks:[],issues:[{id:0,reason:'format'}]};
+  if(!Array.isArray(rows)||rows.length>maximumBlocks)return {blocks:[],issues:[{id:0,reason:'format'}]};
   const byRef=new Map(materials.map(record=>[record.ref,record]));
   const blocks=[], issues=[], seen=new Set();
   rows.forEach((row,index)=>{
@@ -177,6 +178,7 @@ export function adjudicateMarkdown(blocks, content, {allowRepair=true} = {}) {
   const checks=verdictMap(content,blocks);
   const accepted=[], repairs=[], issues=[];
   for(const block of blocks){
+    if(block.eventConflict){issues.push({id:block.id,reason:'date',status:block.eventConflict});continue;}
     const check=checks.get(block.id)||{status:'unchecked',reason:'verification_incomplete'};
     if(check.status==='supported'&&!block.conditionRisk&&!block.numericRisk) {accepted.push(block);continue;}
     if(check.status==='supported') {issues.push({id:block.id,reason:block.numericRisk?'number':'condition',status:'partial'});continue;}
@@ -232,7 +234,7 @@ export function answerSections(blocks, bundle, issues) {
     sections.push({text:(ru?'Уточните, какой объект вы имеете в виду.':'Which one did you mean?')+
       (candidates?' '+candidates+'.':''),references:[]});
   } else if(!sections.length){
-    const fallback=attributedExcerpt(bundle);
+    const fallback=bundle.intent.events?null:attributedExcerpt(bundle);
     sections.push(fallback||{text:ru?'В доступных источниках не удалось подтвердить ответ на этот вопрос.':
       'I could not verify an answer from the available sources.',references:[]});
   } else if(unresolved||gaps.length||issues.length){

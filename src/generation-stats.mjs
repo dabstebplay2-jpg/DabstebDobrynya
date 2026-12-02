@@ -22,6 +22,7 @@ const count = value => Number.isSafeInteger(value)&&value>=0?value:null;
 const ms = value => Math.round(Math.max(0,value));
 const label = (value,length) => typeof value==='string'?value.replace(/[\x00-\x1f\x7f]/g,'').slice(0,length):'';
 const id = value => typeof value==='string'&&/^[\w-]{1,80}$/u.test(value)?value:'';
+const verificationStates=['verified','partial','unverified','failed','not_run'];
 const finishCode = value => typeof value==='string'&&/^[\w-]{1,64}$/u.test(value)?value:undefined;
 const pick = (object,keys,parse) => Object.fromEntries(keys.flatMap(key=>{
   const value=parse(object?.[key]);
@@ -161,9 +162,13 @@ export function cleanGenerationStats(raw) {
     modelName:label(raw.modelName,120),provider:label(raw.provider,120),
     phases:pick(raw.phases,phases,number),calls,tools:pick(raw.tools,['calls','success','errors','retries'],count),
     ...(raw.execution?{execution:pick(raw.execution,['attempted','executed','successful','failed','blocked','usefulRepeats','repeated','finalCalls','remaining'],count)}:{}),
-    issues:pick(raw.issues,issueNames,count),search:pick(raw.search,['searchQueries','found','read','retries','webRequests','foundRaw','filtered',
-      'failedReads','searchCacheHits','pageCacheHits','evidence','verified','rejected','firstSearchMs','firstToolMs',
-      'iterations','resultBytes','publishedBlocks','repaired'],count)};
+    issues:pick(raw.issues,issueNames,count),search:{
+      ...pick(raw.search,['searchQueries','found','read','used','reused','retries','webRequests','foundRaw','filtered',
+        'failedReads','searchCacheHits','pageCacheHits','evidence','verified','rejected','firstSearchMs','firstToolMs',
+        'iterations','resultBytes','publishedBlocks','repaired'],count),
+      ...(verificationStates.includes(raw.search?.verification)?{verification:raw.search.verification}:{}),
+      ...(['completed','partial','failed'].includes(raw.search?.answerStatus)?{answerStatus:raw.search.answerStatus}:{})
+    }};
 }
 
 export function summarizeGeneration(stats) {
