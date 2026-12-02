@@ -336,6 +336,7 @@
         <button class="settings-tab" data-tab="memory" title="Память"><span data-icon="brain"></span> Память</button>
         <button class="settings-tab" data-tab="images" title="Изображения"><span data-icon="image"></span> Изображения</button>
         <button class="settings-tab" data-tab="extensions" title="Инструменты"><span data-icon="code"></span> Инструменты</button>
+        <button class="settings-tab" data-tab="skills" title="Навыки"><span data-icon="layers"></span> Навыки</button>
         <button class="settings-tab" data-tab="workspace" title="Workspace и доступ"><span data-icon="folder"></span> Workspace и доступ</button>
         <button class="settings-tab" data-tab="diagnostics" title="Диагностика"><span data-icon="activity"></span> Диагностика</button>
       </nav>
@@ -370,6 +371,16 @@
           <div class="diagnostic-list" id="diagnosticHistory"></div>
         </section>
         <section class="settings-pane hidden" data-pane="extensions" id="extensionsPane"></section>
+        <section class="settings-pane hidden" data-pane="skills" id="skillsPane">
+          <h3>Навыки</h3>
+          <form>
+            <label class="field-label">Каталог навыков<input name="path" type="text"></label>
+            <p class="help">Каждый навык находится в собственной папке с SKILL.md.</p>
+            <div class="horizontal-actions"><button type="submit" class="button primary">Подключить каталог</button>
+              <button type="button" class="button secondary" id="refreshSkills">Обновить список</button></div>
+          </form>
+          <p class="help" role="status"></p><div id="skillsEntries"></div>
+        </section>
         <section class="settings-pane hidden" data-pane="memory" id="memoryPane">
           <h3>Память</h3>
           <form id="memorySettings">

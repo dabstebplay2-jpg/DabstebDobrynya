@@ -384,8 +384,8 @@ dialog::backdrop { background:#090b1075; }
 .settings-pane h3 { font-size:20px; margin-bottom:15px; letter-spacing:-.03em; }
 .settings-pane .field-label { max-width:680px; }
 #memoryForm,#memoryEntries { margin-top:14px; }
-#memoryEntries { display:grid; gap:8px; }
-#memoryEntries p { white-space:pre-wrap; overflow-wrap:anywhere; }
+:is(#memoryEntries,#skillsEntries) { display:grid; gap:8px; }
+:is(#memoryEntries,#skillsEntries) p { white-space:pre-wrap; overflow-wrap:anywhere; }
 .check-row input { accent-color:var(--accent); }
 .button { border-radius:8px; }
 .button.primary { color:var(--on-accent); background:var(--accent); }

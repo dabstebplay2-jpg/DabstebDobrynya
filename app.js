@@ -14,6 +14,7 @@ import {diagnosticsUI} from './src/diagnostics-ui.mjs';
 import {createChatSaving} from './src/chat-saving.mjs';
 import {personalMemoryUI,rememberCommand} from './src/personal-memory-ui.mjs';
 import {imageSettingsUI} from './src/image-settings-ui.mjs';
+import {agentSkillsUI} from './src/agent-skills-ui.mjs';
 
 (() => {
   'use strict';
@@ -1804,11 +1805,13 @@ function renderCurrentSettings() {
   const imageSetup=imageSettingsUI($('imageSettingsPane'),{api,jsonOpts,onSaved:data=>{
     if(state.config)state.config.images={provider:data.provider,ratio:data.ratio};
   }});
+  const skillsSetup=agentSkillsUI($('skillsPane'),{api,jsonOpts});
   function openSettings(tab='general'){closePopups();const d=$('settingsModal');if(!d.open)d.showModal();chooseTab(tab);fillSettings();}
   function chooseTab(tab){if(tab!=='extensions'&&$('extensionsPane').classList.contains('hidden')===false&&!extensionSettings.canLeave())return;
     if(tab==='extensions')void extensionSettings.refresh();
     if(tab==='memory')void personalMemory.refresh();
     if(tab==='images')void imageSetup.refresh();
+    if(tab==='skills')void skillsSetup.refresh();
     document.querySelectorAll('[data-tab]').forEach(el=>el.classList.toggle('active',el.dataset.tab===tab));document.querySelectorAll('[data-pane]').forEach(el=>el.classList.toggle('hidden',el.dataset.pane!==tab));if(tab==='presets')renderPresetCatalog();}
   function fillSettings(){const cfg=state.config;if(!cfg)return; $('answerDepth').value=cfg.answerDepth||'balanced';
     $('generationStatsMode').value=generationMode();

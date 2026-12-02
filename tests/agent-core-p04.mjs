@@ -264,6 +264,23 @@ test('configured ComfyUI returns a downloadable image directly and through a tex
   assert.equal(toolEvents.some(event=>event.type==='media'&&event.item.generated),true);
 });
 
+test('Agent Harness offers relevant metadata and then fetches skill instructions on demand',async t=>{
+  const dd=await fixture(t,(request,res)=>{
+    if(request.messages.some(message=>message.role==='tool'))plain(res,'Chart review done.');
+    else toolCall(res,'skill-1','skill_read','{"skill":"review-charts"}');
+  });
+  const skill=join(dd.root,'data','skills','review-charts');
+  await mkdir(skill,{recursive:true});
+  await writeFile(join(skill,'SKILL.md'),'---\nname: review-charts\ndescription: Review chart data.\n---\nDistinct instruction content.');
+  const result=await fetch(dd.base+'/api/skills',{method:'POST',body:JSON.stringify({action:'grant',name:'review-charts',enabled:true})});
+  assert.equal(result.status,200);
+  const events=await collect(dd.chat('Review the chart data.',{chatId:'example',searchMode:'off'}));
+  assert.equal(events.at(-1).type,'done');
+  assert.match(JSON.stringify(dd.requests[0]),/review-charts/);
+  assert.doesNotMatch(JSON.stringify(dd.requests[0]),/Distinct instruction content/);
+  assert.match(JSON.stringify(dd.requests.at(-1)),/Distinct instruction content/);
+});
+
 test('P04 shows an ordinary answer while the upstream response is still open with native tools available',{timeout:10000},async t=>{
   let finish;
   const dd=await fixture(t,(_request,res)=>{
