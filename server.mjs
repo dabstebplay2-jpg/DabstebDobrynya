@@ -2764,6 +2764,9 @@ async function route(req, res) {
     if(req.headers['x-dabi-local-manager']!=='1')throw err('Менеджер доступен из локального интерфейса DD.',403);
     if(req.method==='GET') {
       const view=url.searchParams.get('view');
+      if(view==='discovery')return httpJson(res,200,{scan:localManager.discovery()});
+      if(view==='drives')return httpJson(res,200,{drives:await localManager.drives()});
+      if(view==='library')return httpJson(res,200,{locations:await localManager.librarySpace()});
       return httpJson(res,200,view==='jobs'?{jobs:localManager.jobs()}:view==='resources'?await localManager.resources():await localManager.snapshot());
     }
     if(req.method==='POST') {
@@ -3081,6 +3084,8 @@ for(const name of unavailableStores.keys())diagnostics.report({
 });
 try {
   localManager=await localModelManager({directory:DATA_DIR,write:atomicWrite,
+    onDiagnostic:(operation,code,detail)=>diagnostics.report({component:'engine',operation,code,severity:'error',
+      message:safeDiagnostic(detail,config.providers.map(provider=>provider.apiKey).filter(Boolean))}),
     onGuardEvent:event=>{
       diagnostics.report({component:'resources',operation:'policy',code:'RESOURCE_GUARD_ACTION',
         severity:event.severity==='warning'?'warning':'ok',message:event.text});

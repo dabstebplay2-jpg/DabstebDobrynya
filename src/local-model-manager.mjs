@@ -1,37 +1,27 @@
-import {execFile} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {createReadStream,createWriteStream} from 'node:fs';
 import {mkdir,mkdtemp,readFile,rename,rmdir,statfs,unlink} from 'node:fs/promises';
 import {basename,dirname,join} from 'node:path';
 import {Transform} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
-import {fileURLToPath} from 'node:url';
 import {totalmem} from 'node:os';
-import {promisify} from 'node:util';
 import {adapterFor,endpoint,headersFor} from './providers.mjs';
-import {cleanLaunchProfile,createEngineRuntime,detectEnginePaths,engineNetwork,llamaLaunchCommand,
+import {cleanLaunchProfile,createEngineRuntime,detectEnginePaths,engineNetwork,llamaLaunchCommand,supportedProfile,
   localEngines,ollamaApi,probeEngine,validateEnginePath} from './local-engines.mjs';
 import {downloadJobs,engineDownload,ensureDirectory,hfDownload,hfSelection,huggingFaceFiles,releaseAssets,reserveSpace} from './local-downloads.mjs';
 import {resourceSampler} from './local-resources.mjs';
 import {adaptiveProfile,createResourceGuard,forecastModel,guardSettings} from './resource-guard.mjs';
-import {checkedPath,ggufMetadata,insidePath,localError,ollamaFiles,ollamaModelsRoot,samePath,
+import {checkedPath,ggufMetadata,insidePath,localError,ollamaFiles,samePath,
   scanGguf,sha256File,siblingsFor} from './local-weights.mjs';
 
-const exec=promisify(execFile), managedId=/^local-[a-f0-9-]{36}$/u;
-const unsupported=/unsupported tensor|unknown model architecture|unsupported GGUF|unsupported model architecture/iu;
+import {createModelDiscovery,createOllamaStorageResolver,localModelDrives,nativeModelPicker,quickModelRoots,inspectDiscoveredFile} from './local-discovery.mjs';
+import {formatFailure as unsupported,modelCompatibility,prismQuant as privateQuant} from './local-compatibility.mjs';
+
+const managedId=/^local-[a-f0-9-]{36}$/u;
 const modelTag=tag=>typeof tag==='string'&&tag.length<=255&&/^[\w./:-]+$/u.test(tag)&&!tag.split('/').includes('..');
-const privateQuant=quant=>['PQ2_0','PQ1_0','PTQ1_0'].includes(quant);
-const initials=()=>({directories:[],primary:null,engines:{},models:{},ollamaFailures:{},keepAlive:null,autoOllama:false});
+const initials=()=>({directories:[],primary:null,recentDirectories:[],ollamaDirectory:null,engines:{},models:{},ollamaFailures:{},keepAlive:null,autoOllama:false});
 const componentOf=id=>'dabi-'+id;
 const label=value=>typeof value==='string'?value.replace(/[\u0000-\u001f\u007f]/g,' ').trim().slice(0,150):null;
-
-async function nativePicker(kind) {
-  if(process.platform!=='win32'||!['engine','weights','folder'].includes(kind)) throw localError('Введите путь вручную.');
-  const powershell=join(process.env.SystemRoot||'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe');
-  const {stdout}=await exec(powershell,['-NoProfile','-STA','-File',fileURLToPath(new URL('./local-model-picker.ps1',import.meta.url)),
-    '-Kind',kind],{windowsHide:true,shell:false,timeout:180000,maxBuffer:65536});
-  return JSON.parse(stdout.trim());
-}
 
 function engineKey(id) {
   if(!Object.hasOwn(localEngines,id)) throw localError('Неизвестный движок.');
@@ -45,7 +35,8 @@ function ollamaBaseFrom(raw) {
   return '';
 }
 
-export async function localModelManager({directory,write,app,fetcher=fetch,onGuardEvent}) {
+export async function localModelManager({directory,write,app,fetcher=fetch,onGuardEvent,onDiagnostic=()=>{},
+  resolveOllama=createOllamaStorageResolver(),listDrives=localModelDrives,picker=nativeModelPicker}) {
   const file=join(directory,'local-models.json');
   let data=initials(), writes=Promise.resolve(), storageChanges=Promise.resolve();
   try {
@@ -75,6 +66,11 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
   const guard=createResourceGuard({settings,sample:sampleOwned,report:onGuardEvent,reclaim});
   const forecastKey=(model,engine)=>JSON.stringify([model.id,engine?.hash,model.profile]);
   const runtime=createEngineRuntime({settings:key=>data.engines[key],app,fetcher,prepareLaunch,
+    ollamaDirectory:async()=>{
+      const storage=await ollamaLocation();
+      if(!storage.available&&storage.source!=='Стандартный каталог Ollama')throw localError('Настроенный каталог Ollama недоступен.');
+      return storage.path;
+    },
     slotDirectory:join(directory,'llama-slots'),
     onReady(key,model,entry,prepared){
       if(!model||!prepared)return;
@@ -92,7 +88,7 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
     if(owned().length||activeRequests.size||guard.view().level!=='normal')void guard.tick().catch(()=>{});
   },4500).unref();
   const releases=new Map(), infoCache=new Map();
-  let snapshotCache, snapshotPending, discovering, detected, weightSuggestions;
+  let snapshotCache, snapshotPending, discovering, detected, discoveredEngines={};
   const invalidate=()=>{snapshotCache=null;};
   function launchForecast(model,key,sample) {
     const engine=data.engines[key];
@@ -109,10 +105,15 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
     return result;
   }
   async function prepareLaunch(key,model,current) {
-    if(!settings().enabled)return null;
+    if(!settings().enabled) {
+      if(model?.profileMode==='auto')throw localError('Включите защиту памяти для автоматического профиля.');
+      return null;
+    }
     return admit(async()=>{
-      const before=await sampleOwned(true), prepared=launchForecast(model,key,before);
+      const before=await sampleOwned(true);
+      if(model?.profileMode==='auto'&&(!settings().enabled||!model.bytes))throw localError('Для автоматического запуска нужна включённая защита памяти и доступные веса.');
       const proc=before.processes.find(row=>row.pid===current?.child?.pid);
+      const prepared=model?.profileMode==='auto'?automaticProfile(model,key,before,{released:proc}):launchForecast(model,key,before);
       guard.preflight(before,reservedForecast(prepared.forecast),{released:proc});
       if(prepared.forecast)launchReservations.set(key,prepared.forecast);
       return {...prepared,verify:async()=>guard.preflight(await sampleOwned(true),reservedForecast(prepared.forecast,key)),
@@ -172,7 +173,7 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
       if(pending)throw localError('Модель уже загружается. Дождитесь окончания операции.',409);
       const [loaded,catalog]=await Promise.all(['/api/ps','/api/tags'].map(path=>
         ollamaApi(base,path,{fetcher,signal:AbortSignal.timeout(1800)}).then(response=>response.json()).catch(()=>null)));
-      const row=loaded?.models?.find(item=>[item.name,item.model].includes(model));
+      const row=loaded?.models?.find(item=>[item.name,item.model].some(tag=>modelTag(tag)&&ollamaTag(tag)===ollamaTag(model)));
       if(row&&(!context||!row.context_length||context<=row.context_length))return ()=>{};
       const item=catalog?.models?.find(record=>[record.name,record.model].includes(model));
       const sample=await sampleOwned(true);
@@ -208,11 +209,31 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
   const localOllama=()=>ollamaBaseFrom(ollamaBase());
   const knownOllama=()=>!!localOllama()&&(!!runtime.active('ollama')?.child||
     !!data.engines.ollama?.hash&&localOllama()===ollamaBaseFrom(runtime.endpoint('ollama')));
-  const ollamaStorage=()=>checkedPath(ollamaModelsRoot(),true).then(info=>info.path,()=>ollamaModelsRoot());
-  const ollamaIdentity=(base,model)=>base+'\n'+model;
+  const ollamaLocation=(refresh=false)=>resolveOllama({override:data.ollamaDirectory,refresh});
+  const ollamaStorage=async()=> (await ollamaLocation()).path;
+  const ollamaDisk=async(storage,signal)=>{
+    const location=storage||await ollamaLocation();
+    return location.available?ollamaFiles(location.path,signal):[];
+  };
+  function resolvedModel(model,disk,storage) {
+    if(model.ownership!=='ollama')return model;
+    const row=disk.find(item=>item.path&&(model.hash?item.hash===model.hash:item.id===model.ollamaId));
+    if(row)return {...model,files:[row.path]};
+    if(!model.hash&&!model.ollamaId&&storage?.available&&insidePath(storage.path,model.files[0]))return model;
+    return {...model,files:[]};
+  }
+  async function launchModel(model) {
+    if(model.ownership!=='ollama')return model;
+    const storage=await ollamaLocation();
+    const latest=resolvedModel(model,await ollamaDisk(storage),storage);
+    if(!latest.files.length)throw localError('Файл этой модели не найден в текущем хранилище Ollama.',404);
+    return latest;
+  }
+  const ollamaTag=model=>model.split('/').at(-1).includes(':')?model:model+':latest';
+  const ollamaIdentity=(base,model)=>base+'\n'+ollamaTag(model);
   function claimOllama(base,model,state) {
     const key=ollamaIdentity(base,model);
-    if(ollamaChanges.has(key)||runtime.ollamaBusy(base,model))throw localError('Модель используется. Дождитесь окончания операции.',409);
+    if(ollamaChanges.has(key)||runtime.ollamaBusy(base,ollamaTag(model)))throw localError('Модель используется. Дождитесь окончания операции.',409);
     ollamaChanges.set(key,state);
     invalidate();
     return ()=>{ollamaChanges.delete(key);invalidate();};
@@ -220,7 +241,7 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
   const ownsPaths=model=>model.ownership==='managed'&&model.storageRoot&&
     [...model.files,...(model.projector?[model.projector]:[])].every(path=>samePath(dirname(path),join(model.storageRoot,componentOf(model.id))));
   const modelPaths=model=>[...model.files,...(model.projector?[model.projector]:[])];
-  const chooseEngine=meta=>privateQuant(meta.quantization)||data.engines.prism?.hash&&!data.engines.llama?.hash?'prism':'llama';
+  const chooseEngine=meta=>privateQuant(meta.quantization)||(meta.architecture!=='inkling2_loop'&&data.engines.prism?.hash&&!data.engines.llama?.hash)?'prism':'llama';
   const engineFiles=async model=>Promise.all(modelPaths(model).map(path=>checkedPath(path).catch(()=>null)));
   const protect=model=>{
     if(mutating.has(model.id))throw localError('С файлами модели выполняется операция.',409);
@@ -232,6 +253,109 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
       const count=users.get(model.id);if(count>1)users.set(model.id,count-1);else users.delete(model.id);
     };
   };
+
+  function rememberDirectory(next,path) {
+    next.recentDirectories=[path,...next.recentDirectories.filter(item=>!samePath(item,path))].slice(0,12);
+  }
+
+  function discoveryRow(row,seen=[]) {
+    if(row.status==='invalid')return row;
+    const existing=Object.values(data.models).find(model=>model.files.some(file=>samePath(file,row.path))||
+      row.hash&&model.hash===row.hash);
+    const comparable=[...Object.values(data.models),...seen];
+    const similar=comparable.some(item=>item.bytes===row.bytes&&item.meta?.architecture&&
+      item.meta.architecture===row.meta.architecture&&item.meta.name&&item.meta.name===row.meta.name);
+    const compatibility=modelCompatibility(row.meta,{...discoveredEngines,...data.engines},existing?.observed,existing?.loadFailures,
+      !!row.ollamaId&&Object.hasOwn(data.ollamaFailures,row.ollamaId));
+    const suggested=chooseEngine(row.meta);
+    const ready=compatibility.find(engine=>engine.id===suggested);
+    const status=existing?'added':similar?'duplicate':!ready.installed?'engine':ready.compatible===true||ready.recommended?
+      'ready':'unknown';
+    const estimate=forecastModel({bytes:row.bytes,meta:row.meta,engine:suggested},null,{gpus:[{free:1}]});
+    return {...row,status,existingId:existing?.id,compatibility,suggested,estimate};
+  }
+  const discovery=createModelDiscovery({decorate:discoveryRow});
+
+  function automaticProfile(model,key,sample,{released}={}) {
+    const engine=data.engines[key];
+    if(!settings().enabled)throw localError('Включите защиту памяти для автоматического профиля.');
+    if(!engine?.hash||engine.pending)throw localError('Сначала подтвердите подходящую сборку движка.');
+    if(!model.bytes||!Number.isFinite(sample.ram?.available))throw localError('Недостаточно данных для безопасного профиля.');
+    const compatibility=modelCompatibility(model.meta,data.engines,model.observed,model.loadFailures).find(item=>item.id===key);
+    if(compatibility?.compatible===false)throw localError(compatibility.reason);
+    const fields=supportedProfile(engine);
+    const context=Math.max(512,Math.min(model.profile?.context||4096,model.meta.context||4096));
+    const base={...(fields.context.supported?{context}:{}),...(fields.parallel.supported?{parallel:1}:{}),
+      ...(model.profile?.idle!==undefined?{idle:model.profile.idle}:{})};
+    if(!privateQuant(model.meta.quantization)) {
+      for(const field of ['cacheK','cacheV'])if(fields[field].choices?.includes('f16'))base[field]='f16';
+    }
+    const gpu=sample.gpus.some(item=>Number.isFinite(item.free));
+    if(!fields.gpuLayers.supported)throw localError('Сборка не сообщает параметры GPU offload.');
+    let lastFailure;
+    for(const gpuLayers of gpu?[999,0]:[0]) {
+      const prepared=launchForecast({...model,profile:{...base,gpuLayers}},key,sample);
+      try {
+        guard.preflight(sample,reservedForecast(prepared.forecast),{recordEvent:false,released});
+        return prepared;
+      } catch(error) {lastFailure=error;}
+    }
+    throw lastFailure;
+  }
+
+  function friendlyLaunchFailure(error) {
+    if(unsupported.test(error.message))return localError('Эта сборка движка не поддерживает формат модели. Проверьте раздел совместимости.',409);
+    if(error.status&&error.status<500)return error;
+    return localError('Движок не смог запуститься. Подробности в журнале движка.',502);
+  }
+  async function noteLaunchFailure(key,model,error) {
+    runtime.logsError(key,error);
+    if(error.status===502||unsupported.test(error.message))onDiagnostic(key,'LOCAL_MODEL_START',error.message);
+    const hash=data.engines[key]?.hash;
+    if(hash&&model&&unsupported.test(error.message)&&model.loadFailures?.[key]!==hash) {
+      await change(next=>{if(next.models[model.id])next.models[model.id].loadFailures={...model.loadFailures,[key]:hash};}).catch(()=>{});
+    }
+  }
+  async function launchWithFeedback(action,key,model) {
+    try{return await runtime[action](key,model);}
+    catch(error){await noteLaunchFailure(key,model,error);throw friendlyLaunchFailure(error);}
+  }
+
+  async function startDiscovery(body) {
+    if(discovery.active())throw localError('Поиск уже выполняется.',409);
+    if(body.mode==='quick') {
+      return discovery.start(quickModelRoots(directory,data.directories,data.recentDirectories),async signal=>{
+        const storage=await ollamaLocation(true);
+        return (await ollamaDisk(storage,signal)).map(row=>({...row,root:storage.path,ollamaId:row.id,source:'Ollama'}));
+      });
+    }
+    if(body.mode==='folder') {
+      const folder=await checkedPath(body.path,true);
+      await change(next=>rememberDirectory(next,folder.path));
+      return discovery.start([{path:folder.path,source:'Выбранная папка'}]);
+    }
+    if(body.mode!=='disks'||body.confirm!==true||!Array.isArray(body.drives)||!body.drives.length||body.drives.length>26||
+      body.drives.some(path=>typeof path!=='string'))throw localError('Выберите диски и подтвердите полный поиск.');
+    const drives=await listDrives();
+    const roots=[...new Set(body.drives)].map(path=>drives.find(drive=>drive.available&&samePath(drive.path,path)));
+    if(roots.some(root=>!root))throw localError('Выбранный накопитель недоступен.');
+    return discovery.start(roots.map(root=>({path:root.path,source:'Полный поиск'})));
+  }
+
+  async function importDiscovered(body) {
+    if(!Array.isArray(body.items)||!body.items.length||body.items.length>100)throw localError('Выберите до 100 моделей.');
+    const imported=[];
+    for(const item of body.items) {
+      const row=discovery.candidate(body.id,item?.key);
+      if(!row||row.status==='invalid')throw localError('Обновите результаты поиска перед импортом.',409);
+      if(item.projector&&!row.projectorPaths.some(path=>path===item.projector))throw localError('Выберите проектор из результатов.');
+      try {
+        const raw=await artifacts(row.path,{ollamaId:row.ollamaId,projector:item.projector,cacheAlias:row.alias});
+        imported.push({key:row.key,...await register(raw,{mode:'reference',engine:row.suggested})});
+      } catch(error) {imported.push({key:row.key,error:error.status?error.message:'Файл модели недоступен.'});}
+    }
+    return {imported};
+  }
   function modelChoices() {
     return Object.values(data.models).map(model=>({id:model.id,name:model.name,
       provider:localEngines[model.engine].name,auto:model.auto,unavailable:model.unavailable||false}));
@@ -257,7 +381,8 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
       if(typeof record.capabilities?.[key]==='boolean')observed[key]=record.capabilities[key];
     }
     if(record.reasoning?.control)observed.control=record.reasoning;
-    if(!observed.tested)observed.tested=model.engine;
+    observed.tested=model.engine;
+    observed.engineHash=data.engines[model.engine]?.hash;
     if(record.runtimeContext)observed.runtimeContext=record.runtimeContext;
     if(JSON.stringify(observed)===JSON.stringify(model.observed))return;
     await change(next=>{if(next.models[modelId])next.models[modelId].observed=observed;});
@@ -265,7 +390,71 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
 
   async function recordOllamaFailure(model,message) {
     if (!modelTag(model)||!unsupported.test(message)||Object.hasOwn(Object.prototype,model)||data.ollamaFailures[model]===message) return;
+    onDiagnostic('ollama','OLLAMA_FORMAT_REJECTED',message);
     await change(next=>{next.ollamaFailures[model]=String(message).slice(0,400);});
+  }
+
+  async function ollamaRunning(base,model) {
+    const {models}=await (await ollamaApi(base,'/api/ps',{fetcher,signal:AbortSignal.timeout(1600)})).json();
+    if(!Array.isArray(models))throw localError('Ollama не сообщила состояние моделей.',502);
+    return models.some(item=>[item.name,item.model].some(tag=>modelTag(tag)&&ollamaTag(tag)===ollamaTag(model)));
+  }
+
+  async function clearOllamaFailure(model) {
+    if(Object.hasOwn(data.ollamaFailures,model))await change(next=>{delete next.ollamaFailures[model];});
+  }
+
+  async function setOllamaMemory(base,model,load,signal) {
+    const release=claimOllama(base,model,load?'loading':'unloading');
+    let releaseLoad;
+    try {
+      if(await ollamaRunning(base,model).catch(()=>null)===load) {
+        if(load)await clearOllamaFailure(model);
+        return;
+      }
+      if(load)releaseLoad=await admitOllama(base,model);
+      const reply=await (await ollamaApi(base,'/api/generate',{body:{model,stream:false,
+        keep_alive:load?(data.keepAlive||300):0},signal,fetcher})).json();
+      if(reply.error)throw localError(String(reply.error),502);
+      if(load)await clearOllamaFailure(model);
+    } catch(error) {await recordOllamaFailure(model,error.message);throw error;}
+    finally {releaseLoad?.();release();}
+  }
+
+  async function modelMemory(body,changeMemory) {
+    const load=body.load;
+    if(changeMemory&&typeof load!=='boolean')throw localError('Укажите действие для модели.');
+    if(body.kind==='api'&&body.providerId===body.model&&managedId.test(body.model||'')) {
+      const model=modelFor(body.model), key=model.engine;
+      if(changeMemory) {
+        const release=protect(model);
+        try {if(load)await launchWithFeedback('start',key,await launchModel(model));else await runtime.stopModel(key,model.id);}
+        finally {release();invalidate();}
+      }
+      const entry=runtime.active(key);
+      if(entry?.child) {
+        if(['loading','unloading'].includes(entry.state))return {state:entry.state};
+        if(runtime.busy(key))return {state:'busy'};
+        return {state:entry.modelId===model.id?'loaded':'unloaded'};
+      }
+      const base=runtime.endpoint(key,model);
+      const external=await runtime.probe(key,base);
+      if(external.ok||external.loading)return {state:'external',message:'Этим llama-server управляет другая программа.'};
+      return {state:'unloaded'};
+    }
+    const model=body.model,base=localOllama();
+    if(body.kind!=='ollama'||!modelTag(model)||!base)throw localError('Выберите модель из локального каталога.');
+    const canStart=data.autoOllama&&data.engines.ollama?.hash;
+    if(changeMemory) {
+      if(load&&canStart&&!(await runtime.probe('ollama',base)).ok)await runtime.start('ollama');
+      if(load&&!(await listOllama()).some(item=>ollamaTag(item.id)===ollamaTag(model)))throw localError('Модель отсутствует в локальном каталоге.',404);
+      await setOllamaMemory(base,model,load,AbortSignal.timeout(150000));
+    }
+    const pending=ollamaChanges.get(ollamaIdentity(base,model));
+    if(pending)return {state:pending==='unloading'?'unloading':pending==='loading'?'loading':'busy'};
+    if(runtime.ollamaBusy(base,ollamaTag(model)))return {state:'busy'};
+    try {return {state:await ollamaRunning(base,model)?'loaded':'unloaded'};}
+    catch {return canStart?{state:'unloaded'}:{state:'offline',message:'Нет связи с локальной Ollama.'};}
   }
 
   async function leaseChat(input) {
@@ -282,35 +471,32 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
           const state=guard.view();
           if(state.level==='critical')guard.preflight(await sampleOwned(),null);
         }
-        const lease=await runtime.retain(model.engine,model);
+        const latest=await launchModel(model);
+        let lease;
+        try {lease=await runtime.retain(model.engine,latest);}
+        catch(error){await noteLaunchFailure(model.engine,latest,error);throw friendlyLaunchFailure(error);}
         invalidate();
         return {provider:providerFor(model.id),...guardedLease(model.engine,()=>{lease.release();release();})};
       } catch(error) { release();invalidate();throw error; }
     }
-    if(input.kind!=='ollama')return null;
-    if(Object.hasOwn(data.ollamaFailures,input.model))throw localError('Ollama не загрузила эту модель: '+data.ollamaFailures[input.model],409);
-    if(ollamaChanges.has(ollamaIdentity(localOllama(),input.model)))throw localError('С моделью выполняется операция в Ollama.',409);
-    if(data.autoOllama&&data.engines.ollama?.hash&&ollamaBaseFrom(app().ollama)) {
-      const base=localOllama();
-      const available=await runtime.probe('ollama',base);
-      if(!available.ok) {
-        const lease=await runtime.retain('ollama');
-        try {
-          const releaseLoad=await admitOllama(localOllama(),input.model,input.context);
-          const releaseModel=runtime.retainOllama(localOllama(),input.model);
-          invalidate();
-          return guardedLease('ollama',()=>{releaseModel();releaseLoad();lease.release();});
-        } catch(error){lease.release();throw error;}
+    if(input.kind!=='ollama'||!modelTag(input.model))return null;
+    const base=localOllama()||ollamaBase();
+    if(ollamaChanges.has(ollamaIdentity(base,input.model)))throw localError('С моделью выполняется операция в Ollama.',409);
+    const releaseModel=runtime.retainOllama(base,ollamaTag(input.model));
+    let lease;
+    try {
+      if(data.autoOllama&&data.engines.ollama?.hash&&ollamaBaseFrom(app().ollama)) {
+        const available=await runtime.probe('ollama',base);
+        if(!available.ok)lease=await runtime.retain('ollama');
       }
-    }
-    const releaseLoad=knownOllama()?await admitOllama(localOllama(),input.model,input.context):()=>{};
-    const releaseModel=runtime.retainOllama(localOllama()||ollamaBase(),input.model);
-    return guardedLease('ollama',()=>{releaseModel();releaseLoad();},!!runtime.active('ollama')?.child);
+      const releaseLoad=knownOllama()?await admitOllama(localOllama(),input.model,input.context):()=>{};
+      return guardedLease('ollama',()=>{releaseModel();releaseLoad();lease?.release();},!!runtime.active('ollama')?.child);
+    } catch(error){releaseModel();lease?.release();throw error;}
   }
-  async function listOllama() {
+  async function listOllama(storage) {
     const base=localOllama();
     const [disk,tags,ps]=await Promise.all([
-      ollamaFiles(),
+      ollamaDisk(storage),
       base?ollamaApi(base,'/api/tags',{fetcher}).then(response=>response.json()).catch(()=>null):null,
       base?ollamaApi(base,'/api/ps',{fetcher}).then(response=>response.json()).catch(()=>null):null
     ]);
@@ -318,16 +504,20 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
     for(const item of tags?.models||[]) {
       const id=item.name||item.model;
       if(!modelTag(id))continue;
-      records.set(id,{...records.get(id),id,tag:item});
+      const diskId=[...records.keys()].find(key=>ollamaTag(key)===ollamaTag(id));
+      const row=records.get(diskId);
+      if(diskId&&diskId!==id)records.delete(diskId);
+      records.set(id,{...row,id,tag:item});
     }
     const loaded=new Set((ps?.models||[]).map(item=>item.name||item.model));
     return [...records.values()].map(item=>{
       const failure=Object.hasOwn(data.ollamaFailures,item.id)?data.ollamaFailures[item.id]:null;
       const changing=base&&ollamaChanges.get(ollamaIdentity(base,item.id));
-      const status=changing|| (failure?'incompatible':base&&runtime.ollamaBusy(base,item.id)?'generating':
-        loaded.has(item.id)?'ready':item.tag?'installed':item.path?'installed':'unavailable');
+      const status=changing|| (base&&runtime.ollamaBusy(base,ollamaTag(item.id))?'generating':
+        loaded.has(item.id)?'ready':item.tag||item.path?'installed':'unavailable');
       return {...item,tag:undefined,ownership:'ollama',name:item.id,engine:'ollama',status,source:'Ollama',
-        bytes:item.bytes??item.tag?.size??null,error:failure,
+        bytes:item.bytes??item.tag?.size??null,error:failure&&!loaded.has(item.id)?'Ollama отклонила формат при последней попытке. Доступность других движков проверяется отдельно.':null,
+        compatibleEngines:modelCompatibility({},data.engines,{}, {},!!failure&&!loaded.has(item.id)),
         meta:{format:item.tag?.details?.format||null,parameterLabel:item.tag?.details?.parameter_size||null,
           family:item.tag?.details?.family||null,quantization:item.tag?.details?.quantization_level||null},
         ...(item.path?{importable:true}:{}),busy:!!changing};
@@ -339,48 +529,37 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
     const [meta,shown]=await Promise.all([row.path?ggufMetadata(row.path).catch(()=>null):null,
       localOllama()?ollamaApi(localOllama(),'/api/show',{body:{model},fetcher}).then(r=>r.json()).catch(()=>null):null]);
     const capabilities=Array.isArray(shown?.capabilities)?shown.capabilities:null;
-    return {...row,meta:{...row.meta,...meta,...(capabilities?{images:capabilities.includes('vision'),
+    return {...row,compatibleEngines:modelCompatibility(meta||row.meta,data.engines,{}, {},!!row.error),meta:{...row.meta,...meta,...(capabilities?{images:capabilities.includes('vision'),
       tools:capabilities.includes('tools'),reasoning:capabilities.includes('thinking')}:{}),
       ...(shown?.model_info?.['general.parameter_count']?{parameters:shown.model_info['general.parameter_count']}:{})}};
   }
-  async function findWeights() {
-    const roots=[...new Set([join(directory,'local-gguf'),...data.directories])].slice(0,12);
-    const files=Object.values(data.models).flatMap(model=>model.files);
-    const key=JSON.stringify([roots,files]);
-    if(weightSuggestions?.key===key&&Date.now()-weightSuggestions.at<25000)return weightSuggestions.value;
-    const paths=(await Promise.all(roots.map(path=>scanGguf(path,{limit:12,depth:2}).catch(()=>[])))).flat();
-    const options=[...new Set(paths)].filter(path=>!files.some(file=>samePath(file,path))&&
-      !/(?:mmproj|-(?!00001)\d{5}-of-\d{5})[^\\/]*\.gguf$/iu.test(basename(path))).slice(0,12);
-    const value=(await Promise.all(options.map(async path=>{
-      const meta=await ggufMetadata(path).catch(()=>null);
-      return meta?.architecture?{path,name:meta.name||basename(path),engine:chooseEngine(meta)}:null;
-    }))).filter(Boolean);
-    weightSuggestions={key,at:Date.now(),value};return value;
-  }
-  async function snapshot() {
-    if(snapshotCache&&Date.now()-snapshotCache.at<3200)return snapshotCache.value;
+  async function snapshot({refresh=false}={}) {
+    const storage=await ollamaLocation(refresh);
+    const storageKey=JSON.stringify(storage);
+    if(!refresh&&snapshotCache?.storageKey===storageKey&&Date.now()-snapshotCache.at<3200)return snapshotCache.value;
     if(snapshotPending)return snapshotPending;
     snapshotPending=(async()=>{
       if(!detected||Date.now()-detected.at>25000)detected={at:Date.now(),value:detectEnginePaths().catch(()=>({}))};
-      const [ollama,engines,found,suggestions]=await Promise.all([listOllama(),Promise.all(Object.keys(localEngines).map(key=>runtime.status(key))),
-        detected.value,findWeights()]);
+      const [ollama,engines,found]=await Promise.all([listOllama(storage),Promise.all(Object.keys(localEngines).map(key=>runtime.status(key))),
+        detected.value]);
       for(const engine of engines)if(!engine.path&&found[engine.id]){engine.path=found[engine.id];engine.pending=true;}
-      const models=await Promise.all(Object.values(data.models).map(async model=>{
+      const configured=Object.fromEntries(engines.map(item=>[item.id,{...item,...data.engines[item.id]}]));
+      discoveredEngines=configured;
+      const models=await Promise.all(Object.values(data.models).map(async saved=>{
+        const model=resolvedModel(saved,ollama,storage);
         const stats=await engineFiles(model), current=runtime.active(model.engine);
-        const status=stats.some(item=>!item)?'unavailable':current?.modelId===model.id?
+        const status=!model.files.length||stats.some(item=>!item)?'unavailable':current?.modelId===model.id?
           current?.leases?'generating':current.state:'installed';
         const duplicateOf=Object.values(data.models).find(item=>item.id!==model.id&&
-          (model.hash&&item.hash===model.hash||samePath(model.files[0],item.files[0])))?.id||
-          ollama.find(item=>item.hash&&item.hash===model.hash||item.path&&samePath(item.path,model.files[0]))?.id||null;
-        return {...model,status,bytes:stats.every(Boolean)?stats.reduce((n,item)=>n+item.size,0):model.bytes,
-          duplicateOf,compatibleEngines:Object.keys(localEngines).filter(key=>key!=='ollama').map(key=>({
-            id:key,compatible:model.observed?.tested===key?true:key==='llama'&&privateQuant(model.meta.quantization)?false:null
-          })),
-          error:status==='error'?current?.error:status==='unavailable'?'Файл отсутствует или недоступен.':null};
+          (model.hash&&item.hash===model.hash||model.files[0]&&samePath(model.files[0],item.files[0])))?.id||
+          ollama.find(item=>item.hash&&item.hash===model.hash||item.path&&model.files[0]&&samePath(item.path,model.files[0]))?.id||null;
+        return {...model,status,bytes:stats.length&&stats.every(Boolean)?stats.reduce((n,item)=>n+item.size,0):model.bytes,
+          duplicateOf,compatibleEngines:modelCompatibility(model.meta,configured,model.observed,model.loadFailures),
+          error:status==='error'?'Движок не смог запустить модель. Подробности в журнале движка.':status==='unavailable'?'Файл отсутствует или недоступен. Проверьте расположение.':null};
       }));
-      const value={models,ollama,engines,suggestions,selection:modelChoices(),directories:data.directories,primary:data.primary||join(directory,'local-gguf'),
-        keepAlive:data.keepAlive,autoOllama:data.autoOllama,windows:process.platform==='win32'};
-      snapshotCache={at:Date.now(),value};return value;
+      const value={models,ollama,engines,selection:modelChoices(),directories:data.directories,primary:data.primary||join(directory,'local-gguf'),
+        keepAlive:data.keepAlive,autoOllama:data.autoOllama,storage,storageOverride:data.ollamaDirectory,windows:process.platform==='win32'};
+      snapshotCache={at:Date.now(),value,storageKey};return value;
     })().finally(()=>{snapshotPending=null;});
     return snapshotPending;
   }
@@ -397,12 +576,12 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
     if(raw&&!data.directories.some(dir=>samePath(dir,root)))throw localError('Сначала добавьте каталог хранилища.');
     return root;
   }
-  async function artifacts(raw,{ollamaId,projector}={}) {
-    const origin=ollamaId?(await ollamaFiles()).find(item=>item.id===ollamaId):null;
+  async function artifacts(raw,{ollamaId,projector,cacheAlias}={}) {
+    const origin=ollamaId?(await ollamaDisk()).find(item=>ollamaTag(item.id)===ollamaTag(ollamaId)):null;
     if(ollamaId&&!origin?.path)throw localError('Файл весов не найден в локальном хранилище Ollama.',404);
     const main=await checkedPath(origin?.path||raw);
-    if (!origin&&!/\.gguf$/iu.test(main.path))throw localError('Выберите GGUF-файл.');
-    const files=await Promise.all((origin?[main.path]:siblingsFor(main.path)).map(async path=>(await checkedPath(path)).path));
+    if (!origin&&!cacheAlias&&!/\.gguf$/iu.test(main.path))throw localError('Выберите GGUF-файл.');
+    const files=await Promise.all((origin||cacheAlias?[main.path]:siblingsFor(main.path)).map(async path=>(await checkedPath(path)).path));
     const meta=await ggufMetadata(files[0]);
     if(meta.shards>1&&files.length!==meta.shards)throw localError('В заголовке GGUF указаны отсутствующие части.');
     let vision=null;
@@ -414,7 +593,9 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
       vision=info.path;
     }
     const linkedOllama=origin||insidePath(await ollamaStorage(),main.path);
-    return {files,projector:vision,meta,ownership:linkedOllama?'ollama':'reference',source:origin?.id||'Импорт GGUF',hash:origin?.hash||null};
+    return {files,projector:vision,meta,ownership:linkedOllama?'ollama':'reference',
+      source:origin?.id||(cacheAlias?'Кеш Hugging Face':'Импорт GGUF'),hash:origin?.hash||null,
+      ...(origin?{ollamaId:origin.id}:{})};
   }
   async function sizeOf(paths) {
     return (await Promise.all(paths.map(path=>checkedPath(path)))).reduce((sum,item)=>sum+item.size,0);
@@ -447,17 +628,21 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
   async function register(raw, {root,mode='reference',name,engine,identity,signal,progress}={}) {
     signal?.throwIfAborted();
     const existing=Object.values(data.models).find(item=>samePath(item.files[0],raw.files[0])||
+      raw.hash&&item.ownership==='ollama'&&item.hash===raw.hash||
       identity&&item.downloadIdentity===identity);
     if(existing&&(mode!=='copy'||existing.ownership==='managed'))return {id:existing.id,reused:true};
     const id='local-'+randomUUID(), selected=engine??chooseEngine(raw.meta);
     if(!['llama','prism'].includes(selected))throw localError('Для GGUF выберите сборку llama.cpp.');
     const display=label(name)||raw.meta.name||(raw.ownership==='ollama'?raw.source:basename(raw.files[0]));
-    let model={...raw,id,name:display,engine:selected,auto:true,profile:{},network:null,downloadIdentity:identity,
+    let model={...raw,id,name:display,engine:selected,auto:false,profileMode:'auto',profile:{},network:null,downloadIdentity:identity,
       bytes:await sizeOf([...raw.files,...(raw.projector?[raw.projector]:[])])};
     if(mode==='copy')model=await makeOwned(model,await managedRoot(root),{signal,progress});
     try {
       signal?.throwIfAborted();
-      await change(next=>{next.models[id]=model;});
+      await change(next=>{
+        next.models[id]=model;
+        if(raw.ownership==='reference'&&!identity)rememberDirectory(next,dirname(raw.files[0]));
+      });
     }
     catch(error) {
       if(mode==='copy')await removeOwned(model).catch(()=>{});
@@ -542,15 +727,21 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
       return {removed:true};
     } finally {mutating.delete(id);}
   }
-  async function viewResources() {
-    const status=await snapshot();
-    const sample=await resources([directory,...data.directories,...status.models.map(model=>model.files[0])],
-      status.engines.filter(engine=>engine.owner==='app'&&engine.pid).map(engine=>engine.pid));
-    guard.observe(rememberHardware(sample));
-    const locations=await Promise.all(data.directories.map(async path=>{
-      const info=await statfs(path).catch(()=>null);
+  async function librarySpace() {
+    const primary=data.primary||join(directory,'local-gguf');
+    return Promise.all([...new Set([primary,...data.directories])].map(async path=>{
+      const available=await checkedPath(path,true).catch(()=>null);
+      const info=available?await statfs(available.path).catch(()=>null):
+        path===primary&&!data.primary?await statfs(directory).catch(()=>null):null;
       return {path,free:info?info.bavail*info.bsize:null};
     }));
+  }
+  async function viewResources() {
+    const status=await snapshot();
+    const sample=await resources([directory,...data.directories,...status.models.flatMap(model=>model.files.slice(0,1))],
+      status.engines.filter(engine=>engine.owner==='app'&&engine.pid).map(engine=>engine.pid));
+    guard.observe(rememberHardware(sample));
+    const locations=await librarySpace();
     const allocations=new Map();
     for(const item of status.ollama)if(item.bytes)allocations.set(item.path||item.id,item.bytes);
     for(const item of status.models)if(item.bytes&&item.status!=='unavailable') {
@@ -575,6 +766,7 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
   }
   async function invoke(body) {
     const action=body?.action;
+    if(action==='model-memory-state'||action==='model-memory')return modelMemory(body,action==='model-memory');
     if(action==='guard-settings') {
       await change(next=>{next.guard=guardSettings(body.settings,totalmem(),vramTotal);});
       void guard.tick().catch(()=>{});
@@ -586,7 +778,40 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
       return result;
     }
     if(action==='detect')return discover();
-    if(action==='pick')return {path:await nativePicker(body.kind)};
+    if(action==='catalog-refresh')return snapshot({refresh:true});
+    if(action==='scan-start')return startDiscovery(body);
+    if(action==='scan-stop'){discovery.stop(body.id);return {stopped:true};}
+    if(action==='scan-import')return serialize(()=>importDiscovered(body));
+    if(action==='ollama-storage') {
+      const value=body.path?(await checkedPath(body.path,true)).path:null;
+      if(value&&!(await checkedPath(join(value,'manifests'),true).catch(()=>null)))throw localError('В папке Ollama отсутствует каталог manifests.');
+      await change(next=>{next.ollamaDirectory=value;});
+      return snapshot({refresh:true});
+    }
+    if(action==='profile-recommend') {
+      let model=await launchModel(modelFor(body.id));
+      const key=engineKey(body.engine||model.engine);
+      model={...model,engine:key,bytes:await sizeOf(modelPaths(model))};
+      const {model:effective,forecast}=automaticProfile(model,key,await sampleOwned(true));
+      return {profile:effective.profile,forecast};
+    }
+    if(action==='relink')return serialize(async()=>{
+      const previous=modelFor(body.id);
+      if(previous.ownership==='ollama')throw localError('Обновите расположение хранилища Ollama.');
+      if((await engineFiles(previous)).every(Boolean))throw localError('Файл уже доступен по сохранённому пути.',409);
+      await assertFree(previous);
+      const raw=await artifacts(body.path,{projector:body.projector});
+      if(raw.meta.architecture!==previous.meta.architecture||previous.meta.name&&raw.meta.name&&raw.meta.name!==previous.meta.name) {
+        throw localError('Выбранный файл сообщает другое имя или архитектуру.');
+      }
+      const bytes=await sizeOf([...raw.files,...(raw.projector?[raw.projector]:[])]);
+      await change(next=>{
+        next.models[previous.id]={...previous,...raw,bytes,storageRoot:null,observed:undefined,loadFailures:undefined};
+        rememberDirectory(next,dirname(raw.files[0]));
+      });
+      return {id:previous.id};
+    });
+    if(action==='pick')return {path:await picker(body.kind,{report:detail=>onDiagnostic('picker','LOCAL_MODEL_PICKER',detail)})};
     if(action==='engine-verify') {
       const key=engineKey(body.engine);
       if(body.confirm!==true)throw localError('Подтвердите запуск проверки исполняемого файла.');
@@ -608,14 +833,13 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
       if(action==='engine-check')return runtime.status(key);
       if(action==='engine-log')return {log:runtime.log(key)};
       if(action==='engine-stop') {await runtime.stop(key);invalidate();return {stopped:true};}
-      const model=key==='ollama'?null:modelFor(body.id);
+      const model=key==='ollama'?null:await launchModel(modelFor(body.id));
       if(model&&model.engine!==key)throw localError('Модель настроена для другого движка.');
       if(key==='ollama'&&await runtime.probe(key,runtime.endpoint(key)).then(state=>state.ok)&&!runtime.active(key)?.child) {
         throw localError('Доступен внешний Ollama. My AI Hub не управляет его процессом.',409);
       }
       const release=model?protect(model):null;
-      try {await runtime[action==='engine-start'?'start':'restart'](key,model);return {ready:true};}
-      catch(error){runtime.logsError(key,error);throw error;}
+      try {await launchWithFeedback(action==='engine-start'?'start':'restart',key,model);return {ready:true};}
       finally{release?.();invalidate();}
     }
     if(action==='engine-releases') {
@@ -644,12 +868,10 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
       });
     }
     if(action==='storage-add'||action==='storage-primary'||action==='storage-remove') {
-      const root=await rootFor(body.path);
+      const saved=action==='storage-remove'&&typeof body.path==='string'&&data.directories.find(path=>samePath(path,body.path));
+      const root=saved||await rootFor(body.path);
       await change(next=>{
         if(action==='storage-remove') {
-          if(Object.values(next.models).some(model=>model.storageRoot&&samePath(model.storageRoot,root))) {
-            throw localError('Переместите управляемые модели из этого каталога.',409);
-          }
           next.directories=next.directories.filter(path=>!samePath(path,root));
           if(next.primary&&samePath(next.primary,root))next.primary=null;
         } else {
@@ -661,8 +883,9 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
     }
     if(action==='scan')return {paths:await scanGguf(body.path)};
     if(action==='inspect')return ggufMetadata((await checkedPath(body.path)).path);
+    if(action==='inspect-file')return discoveryRow(await inspectDiscoveredFile({path:body.path,source:'Выбранный файл'}));
     if(action==='import') {
-      const importCall=async(extra={})=>register(await artifacts(body.path,body),{...body,...extra});
+      const importCall=async(extra={})=>register(await artifacts(body.path,{ollamaId:body.ollamaId,projector:body.projector}),{...body,...extra});
       if(body.mode==='copy')return jobs.add('copy:'+(body.ollamaId||body.path),'Копирование GGUF',async({signal,progress})=>{
         signal.throwIfAborted();progress(0,null,'Локальное копирование');return serialize(()=>importCall({signal,progress}));
       });
@@ -678,9 +901,12 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
       const engine=data.engines[selected];
       const profile=cleanLaunchProfile(action==='launch-context'?{...model.profile,context:body.context}:body.values||{},engine,model.meta);
       const network=action==='launch-context'?model.network:body.network?engineNetwork(body.network):null;
-      const next={...model,engine:selected,profile,network,auto:action==='launch-context'?model.auto:body.auto!==false};
+      const profileMode=action!=='launch-context'&&body.profileMode==='auto'?'auto':'advanced';
+      const next={...model,engine:selected,profile,profileMode,network,auto:action==='launch-context'?model.auto:body.auto!==false};
       if(action==='command') {
-        const {model:effective,forecast}=launchForecast(next,selected,await sampleOwned());
+        const sample=await sampleOwned();
+        const linked=await launchModel(next);
+        const {model:effective,forecast}=profileMode==='auto'?automaticProfile(linked,selected,sample):launchForecast(linked,selected,sample);
         if(!engine?.path)throw localError('Сначала проверьте исполняемый файл движка в настройках.');
         return {...llamaLaunchCommand(engine.path,effective,engine,runtime.network(selected,next),join(directory,'llama-slots')),forecast};
       }
@@ -693,7 +919,7 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
         const released=sample.processes.find(row=>row.pid===entry?.child?.pid&&entry.modelId===model.id);
         guard.preflight(sample,reservedForecast(launchForecast(next,selected,sample).forecast),{released});
       }
-      await change(state=>{state.models[model.id]={...state.models[model.id],engine:selected,profile,network,auto:next.auto};});
+      await change(state=>{state.models[model.id]={...state.models[model.id],engine:selected,profile,profileMode,network,auto:next.auto};});
       return {saved:true};
     }
     if(action==='move'||action==='remove')return serialize(()=>changeDisk(body.id,body,action));
@@ -704,7 +930,7 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
       return jobs.add('hash:'+model.id,'SHA-256 · '+model.name,async({signal})=>{
         const release=protect(model);
         try{
-          const hash=await sha256File((await checkedPath(model.files[0])).path,signal);
+          const hash=await sha256File((await checkedPath((await launchModel(model)).files[0])).path,signal,64*1024**2);
           await change(next=>{next.models[model.id].hash=hash;});return {hash};
         }finally{release();}
       });
@@ -721,7 +947,7 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
         selection.entries.length===1&&first.sha256&&item.hash===first.sha256);
       if(imported&&(await engineFiles(imported)).every(Boolean))return {id:imported.id,reused:true};
       if(selection.entries.length===1&&first.sha256) {
-        const external=(await ollamaFiles()).find(item=>item.hash===first.sha256&&item.path);
+        const external=(await ollamaDisk()).find(item=>item.hash===first.sha256&&item.path);
         if(external)return serialize(async()=>{
           const result=await register(await artifacts(null,{ollamaId:external.id}),{identity});
           return {...result,reused:true};
@@ -737,7 +963,7 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
         await rename(staging,destination);
         const model={id,files:files.map(path=>join(destination,basename(path))),projector:projector?join(destination,basename(projector)):null,
           name:meta.name||basename(files[0]),meta,bytes,hash:files.length===1&&!projector?first.sha256:null,engine:chooseEngine(meta),
-          profile:{},auto:true,source:'Hugging Face · '+catalog.repo,ownership:'managed',storageRoot:root,downloadIdentity:identity};
+          profile:{},auto:false,profileMode:'auto',source:'Hugging Face · '+catalog.repo,ownership:'managed',storageRoot:root,downloadIdentity:identity};
         try {await change(next=>{next.models[id]=model;});}
         catch(error){await rename(destination,staging).catch(()=>{});throw error;}
         return {id};
@@ -787,7 +1013,7 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
         try {
         const state=await (await ollamaApi(base,'/api/ps',{fetcher})).json();
         if(state.models?.some(item=>(item.name||item.model)===model))throw localError('Модель загружена. Сначала выгрузите её.',409);
-        const owned=(await ollamaFiles()).find(item=>item.id===model);
+        const owned=(await ollamaDisk()).find(item=>item.id===model);
         if(owned?.path&&Object.values(data.models).some(item=>item.files.some(path=>samePath(path,owned.path)))) {
           throw localError('Этот blob используется в GGUF-каталоге My AI Hub.',409);
         }
@@ -799,17 +1025,8 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
         }finally{release();}
       }
       return jobs.add('ollama:'+base+':'+model,'Ollama · '+model,async({signal,progress})=>{
-        const release=claimOllama(base,model,action==='ollama-unload'?'unloading':'loading');
-        let releaseLoad;
         progress(0,null,action==='ollama-unload'?'Выгрузка из памяти':'Загрузка в память');
-        try {
-          if(action==='ollama-load')releaseLoad=await admitOllama(base,model);
-          const reply=await (await ollamaApi(base,'/api/generate',{body:{model,stream:false,
-            keep_alive:action==='ollama-unload'?0:data.keepAlive??300},signal,fetcher})).json();
-          if(reply.error)throw localError(String(reply.error),502);
-          if(action==='ollama-load'&&data.ollamaFailures[model])await change(next=>{delete next.ollamaFailures[model];});
-        } catch(error) {await recordOllamaFailure(model,error.message);throw error;}
-        finally {releaseLoad?.();release();}
+        await setOllamaMemory(base,model,action==='ollama-load',signal);
         return {model};
       });
     }
@@ -820,6 +1037,7 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
     await runtime.configure('ollama',()=>change(next=>{delete next.engines.ollama.host;delete next.engines.ollama.port;}));
   }
   return {snapshot,resources:viewResources,jobs:jobs.list,invoke,modelChoices,providerFor,observe,useStandardOllamaAddress,
+    discovery:()=>discovery.view(!discovery.active()),drives:listDrives,librarySpace,
     guardStatus:()=>{const {level,reasons,history}=guard.view();return {level,reasons,lastEvent:history[0]};},
-    leaseChat,recordOllamaFailure,ollamaBase,knownOllama,keepAlive:()=>data.keepAlive,shutdown(){clearInterval(guardTimer);runtime.shutdown();}};
+    leaseChat,recordOllamaFailure,ollamaBase,knownOllama,keepAlive:()=>data.keepAlive,shutdown(){clearInterval(guardTimer);discovery.stop(discovery.view(false)?.id);runtime.shutdown();}};
 }

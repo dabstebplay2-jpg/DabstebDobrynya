@@ -110,6 +110,8 @@ test('profiles use a fixed argument array and protect active and external proces
   assert.equal(launches,1);
   assert.equal((await runtime.status('prism')).state,'generating');
   await assert.rejects(runtime.stop('prism'),/Дождитесь/);
+  await runtime.stopModel('prism','different-model');
+  await assert.rejects(runtime.stopModel('prism',model.id),/Дождитесь/);
   assert.equal(kills,0);
   lease.release();
   await delay(1100);
@@ -118,6 +120,9 @@ test('profiles use a fixed argument array and protect active and external proces
   child.emit('close',42);
   assert.match((await runtime.status('prism',false)).error,/42/);
   await assert.rejects(runtime.retain('prism',model),/Предыдущий запуск/);
+  await runtime.start('prism',model);
+  await runtime.stopModel('prism',model.id);
+  assert.equal((await runtime.status('prism',false)).state,'stopped');
 });
 
 test('clean slot storage works from a Unicode Windows path and reports startup failures',async t=>{
@@ -180,6 +185,9 @@ test('manager API requires the local UI and preserves the source across copy, mo
   const stop=async()=>{if(child&&child.exitCode===null&&child.signalCode===null)child.kill();await exited;};
   const server=createServer(),port=await listen(server);await close(server);
   const base='http://127.0.0.1:'+port, url=base+'/api/local-models';
+  const memoryCalls=[];
+  let modelLoaded=true;
+  const memoryTag={name:'memory-fixture:latest',size:512};
   const upstream=createServer(async(req,res)=>{
     if(req.url==='/api/pull') {
       let raw='';
@@ -190,8 +198,16 @@ test('manager API requires the local UI and preserves the source across copy, mo
       if(body.model==='slow-fixture:latest')return;
       return res.end(JSON.stringify({status:'success',digest:'one',completed:4,total:4})+'\n');
     }
+    if(req.url==='/api/generate') {
+      let raw='';
+      for await(const chunk of req)raw+=chunk;
+      const body=JSON.parse(raw);
+      memoryCalls.push(body);
+      modelLoaded=body.keep_alive!==0;
+    }
     res.setHeader('Content-Type','application/json');
-    res.end(JSON.stringify(req.url==='/api/version'?{version:'local-fixture'}:{models:[]}));
+    const models=req.url==='/api/tags'||req.url==='/api/ps'&&modelLoaded?[memoryTag]:[];
+    res.end(JSON.stringify(req.url==='/api/version'?{version:'local-fixture'}:{models}));
   });
   const ollama=await listen(upstream);
   t.after(async()=>{await stop();await close(upstream);await rm(root,{recursive:true,force:true,maxRetries:3});});
@@ -228,6 +244,13 @@ test('manager API requires the local UI and preserves the source across copy, mo
   assert.equal((await request('engine-verify',{engine:'prism',path:'x'})).status,400);
   assert.equal((await request('engine-settings',{engine:'prism',host:'0.0.0.0',port:8082})).status,400);
   await invoke('engine-settings',{engine:'ollama',host:'127.0.0.1',port:ollama});
+  const target={kind:'ollama',model:'memory-fixture'};
+  assert.equal((await invoke('model-memory-state',target)).state,'loaded');
+  assert.equal((await invoke('model-memory',{...target,load:true})).state,'loaded');
+  assert.deepEqual(memoryCalls,[]);
+  assert.equal((await invoke('model-memory',{...target,load:false})).state,'unloaded');
+  assert.equal((await invoke('model-memory',{...target,load:true})).state,'loaded');
+  assert.deepEqual(memoryCalls.map(row=>row.keep_alive),[0,300]);
   assert.equal((await invoke('engine-check',{engine:'ollama'})).owner,'external');
   assert.equal((await request('engine-stop',{engine:'ollama'})).status,409);
   const pulled=await invoke('ollama-pull',{model:'fixture:latest',confirm:true});

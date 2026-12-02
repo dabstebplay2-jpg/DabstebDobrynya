@@ -27,12 +27,20 @@ const check=(name,id,value)=>'<label class="lmm-check"><input type="checkbox"'+a
 const input=(id,value,kind='text',extra='')=>'<input'+attr('id',id)+attr('value',value??'')+attr('type',kind)+extra+'>';
 const select=(id,choice,current)=>'<select'+attr('id',id)+'>'+options(choice,current)+'</select>';
 const pick=(label,kind,target)=>button(label,'pick',{kind,target});
+const discoveryLabels={ready:'Готова к импорту',added:'Уже добавлена',engine:'Требуется совместимый движок',
+  unknown:'Совместимость не определена',invalid:'Файл повреждён или недоступен',duplicate:'Возможный дубликат'};
+const fileName=path=>String(path||'').split(/[\\/]/u).at(-1);
+const compatibilityList=rows=>rows?.length?'<ul class="lmm-compatibility">'+rows.map(item=>
+  '<li><strong>'+esc(engineNames[item.id])+'</strong><span>'+esc((item.compatible===true?'Проверено':item.compatible===false?
+    'Несовместимо':item.installed?'Не проверено':'Не найден')+(item.version?' · '+item.version:'')+' · '+item.reason)+'</span></li>').join('')+'</ul>':'';
 const pct=value=>Number.isFinite(value)?numeric.format(value)+' %':'Неизвестно';
 
 export function localManagerUI({dialog,onCatalog,onChoose,isBusy}) {
   const $=id=>dialog.querySelector('#'+id);
   let view,tab='models',modelKey='',engineKey='ollama',ollamaInfo=null,repo=null,releaseList=null,log=null;
-  let interval,reading,loading=false,working=false;
+  let interval,reading,loading=false,working=false,scan=null,resultsLimit=40;
+  const selected=new Set(),projectors=new Map();
+  $('lmm-scan-status').innerHTML=options([['','Все состояния'],...Object.entries(discoveryLabels)],'');
   const visible=()=>dialog.open;
   const call=async (action,params={},subview='')=>{
     const r=await fetch('/api/local-models'+(subview?'?view='+subview:''),{credentials:'same-origin',
@@ -62,12 +70,6 @@ export function localManagerUI({dialog,onCatalog,onChoose,isBusy}) {
       '<small>'+esc(engineNames[model.engine]+' · '+([model.meta?.quantization,model.meta?.format].find(x=>x&&x.toLowerCase()!=='unknown')||'Формат неизвестен'))+'</small></button>').join(''):
       placeholder(view?'Модели не найдены. Импортируйте GGUF или откройте загрузки.':'Читаем локальный каталог…');
     if(focused)Array.from(list.querySelectorAll('button')).find(btn=>btn.dataset.key===focused)?.focus({preventScroll:true});
-    const found=$('lmm-weight-suggestions');
-    const suggestions=view?.suggestions||[];
-    const isOpen=found.querySelector('details')?.open;
-    if(!found.contains(document.activeElement))found.innerHTML=suggestions.length?card('<details'+(isOpen?' open':'')+'><summary>Найденные файлы GGUF</summary>'+
-      suggestions.map(item=>wrappers('div','<span>'+esc(item.name+' · '+engineNames[item.engine])+'</span>'+
-        button('Использовать файл','found-weights',{path:item.path}),'lmm-storage-item')).join('')+'</details>'):'';
     if(drawDetail) renderModelDetail();
   }
   function profileFields(engine,values) {
@@ -90,13 +92,12 @@ export function localManagerUI({dialog,onCatalog,onChoose,isBusy}) {
     const info=detailed.meta||{}, observed=model.observed||{};
     const format=[info.format,info.quantization].filter(Boolean).join(' · ')||null;
     const modelBytes=model.bytes==null?null:size(model.bytes);
-    const compatible=model.compatibleEngines?.map(x=>engineNames[x.id]+' — '+(x.compatible===true?'проверено':x.compatible===false?
-      'несовместимо':'не проверено')).join(', ')||(isOllama?'Ollama':null);
+    const compatibility=detailed.compatibleEngines||model.compatibleEngines;
     const rows=[['ID',model.id,true],['Источник',model.source],['Владелец файлов',ownership[model.ownership]],['Архитектура',info.architecture],
-      ['Семейство',info.family],['Параметры',info.parameters?count(info.parameters):info.parameterLabel],['Формат и квантизация',format],
+      ['Семейство',info.family],['Параметры',info.parameters?count(info.parameters):null],['Метка размера',info.parameterLabel],['Формат и квантизация',format],
       ['Размер файлов',modelBytes],['Контекст модели',count(info.context)],['Контекст сервера',count(observed.runtimeContext)],
       ['Рассуждения',yes(observed.reasoning??info.reasoning)],['Инструменты',yes(observed.tools??info.tools)],
-      ['Изображения',yes(observed.imageInput??info.images)],['MTP',yes(info.mtp)],['Совместимость',compatible,true],
+      ['Изображения',yes(observed.imageInput??info.images)],['MTP',yes(info.mtp)],
       ['Путь',model.files?.join('\n')||model.path,true]];
     if(model.projector)rows.push(['mmproj',model.projector,true]);
     if(model.duplicateOf)rows.push(['Те же веса',model.duplicateOf,true]);
@@ -108,25 +109,36 @@ export function localManagerUI({dialog,onCatalog,onChoose,isBusy}) {
       model.importable&&button('Импортировать как GGUF','import-ollama'),button('Удалить из Ollama','ollama-delete',{},'secondary danger')
     ]:[
       button('В чат','choose',{kind:'api'},'primary'),
-      button('Запустить','engine-start',{engine:model.engine,id:model.id}),
+      model.status==='unavailable'?button('Указать новый файл','relink-file'):
+        !['ready','generating','loading'].includes(model.status)&&button('Запустить','engine-start',{engine:model.engine,id:model.id}),
+      button('Настроить модель','profile-view'),
       ['ready','generating','loading'].includes(model.status)&&button('Выгрузить','engine-stop',{engine:model.engine}),
       model.status==='ready'&&engineFor(model.engine)?.canClearCache&&button('Очистить слоты','engine-clear-cache',{engine:model.engine}),
       !model.hash&&model.files.length===1&&button('Вычислить SHA-256','hash'),
       button('Убрать из каталога','remove-link',{},'secondary danger')
     ];
-    root.innerHTML=card(heading(model.name,model.status)+problem+actions(...control)+facts(rows));
+    root.innerHTML=card(heading(model.name,model.status)+problem+actions(...control)+
+      '<details class="lmm-extra"><summary>Совместимость и сведения</summary>'+compatibilityList(compatibility)+facts(rows)+'</details>');
     if(isOllama)return;
+    const recommendation=compatibility?.find(item=>item.id===model.engine&&item.recommended);
+    if(recommendation&&(!recommendation.verified||model.meta?.architecture==='inkling2_loop')) {
+      const docs=model.meta?.architecture==='inkling2_loop'?'https://github.com/ggml-org/llama.cpp/releases/tag/v1.1.0':
+        model.engine==='prism'?'https://github.com/PrismML-Eng/llama.cpp/releases':null;
+      if(docs)root.innerHTML+=card(heading('Рекомендуемая сборка')+placeholder(recommendation.reason)+
+        '<a href="'+docs+'" target="_blank" rel="noopener noreferrer">Версии и примечания разработчика</a>'+actions(button('Настроить движок','open-recommended-engine',{engine:model.engine})));
+    }
     const network=model.network||{}, engine=engineFor(model.engine);
-    root.innerHTML+=card(heading('Профиль запуска')+
+    root.innerHTML+='<details class="lmm-card" id="lmm-profile"><summary>Настройка запуска</summary>'+
       placeholder('Изменения применяются при следующем запуске. Параметры запроса находятся в «Модели и пресеты».')+
       field('Движок',select('lmm-profile-engine',[['llama','llama.cpp'],['prism','llama.cpp · Prism ML']],model.engine))+
+      field('Режим профиля',select('lmm-profile-mode',[['auto','Автоматический'],['advanced','Расширенный']],model.profileMode||'advanced'))+
       check('Автоматически запускать при первом запросе','lmm-auto',model.auto!==false)+
-      wrappers('div',field('Адрес сервера',select('lmm-profile-host',[['','Из настроек движка'],['127.0.0.1','127.0.0.1'],['::1','::1']],network.host||''))+
+      '<div id="lmm-profile-advanced"'+(model.profileMode==='auto'?' hidden':'')+'>'+wrappers('div',field('Адрес сервера',select('lmm-profile-host',[['','Из настроек движка'],['127.0.0.1','127.0.0.1'],['::1','::1']],network.host||''))+
         field('Порт',input('lmm-profile-port',network.port,'number',' min="1024" max="65535" placeholder="Из настроек движка"')),'lmm-fields-grid')+
-      '<div id="lmm-profile-values">'+profileFields(engine,model.profile||{})+'</div>'+
-      actions(button('Сохранить профиль','profile',{},'primary'),button('Посмотреть команду','command'),
+      '<div id="lmm-profile-values">'+profileFields(engine,model.profile||{})+'</div></div>'+
+      actions(button('Оценить запуск','profile-recommend'),button('Сохранить профиль','profile',{},'primary'),button('Посмотреть команду','command'),
         button('По умолчанию','profile-reset'),model.status==='ready'&&button('Перезапустить','engine-restart',{engine:model.engine,id:model.id}))+
-      '<div id="lmm-command"></div>');
+      '<div id="lmm-command"></div></details>';
     if(model.ownership==='managed')root.innerHTML+=card(heading('Управляемые файлы')+field('Директория назначения',
       select('lmm-move-root',[['','Основная директория'],...view.directories.map(path=>[path,path])],''))+
       actions(button('Переместить','move'),button('Удалить файлы и запись','remove-files',{},'secondary danger')));
@@ -171,9 +183,83 @@ export function localManagerUI({dialog,onCatalog,onChoose,isBusy}) {
   function renderStorage(data) {
     const locations=new Map((data?.locations||[]).map(item=>[item.path,item.free]));
     const paths=[...new Set([view?.primary,...view?.directories||[]].filter(Boolean))];
-    $('lmm-storage-list').innerHTML=paths.map(path=>wrappers('div',
-      '<span>'+esc(path)+(path===view?.primary?' · Основная':'')+(locations.has(path)?' · '+esc(size(locations.get(path)))+' свободно':'')+'</span>'+
-      (view.directories.includes(path)?button('Убрать','storage-remove',{path}):''),'lmm-storage-item')).join('');
+    $('lmm-storage-list').innerHTML=paths.map(path=>card(heading(path===view.primary?'Библиотека для загрузок':fileName(path))+
+      placeholder(Number.isFinite(locations.get(path))?size(locations.get(path))+' свободно':'Свободное место неизвестно')+
+      '<details class="lmm-extra"><summary>Расположение</summary>'+placeholder(path)+'</details>'+
+      actions(button('Сканировать','library-scan',{path}), path!==view.primary&&button('Выбрать для загрузок','storage-primary',{path}),
+        view.directories.includes(path)&&button('Убрать из списка','storage-remove',{path})))).join('');
+    const storage=view?.storage;
+    $('lmm-ollama-location').textContent=storage?storage.source+(storage.available?'':' · Папка недоступна'):'Каталог не обнаружен.';
+    if(!$('lmm-ollama-location-path').closest('details').open)$('lmm-ollama-location-path').value=storage?.path||'';
+  }
+  async function refreshLibraries() {
+    const data=await call(null,{},'library');
+    if(visible()&&tab==='libraries'&&view)renderStorage(data);
+  }
+  function updateSelected() {
+    $('lmm-scan-selected').textContent='Выбрано '+selected.size+' из '+(scan?.found||0);
+    $('lmm-scan-add').disabled=!selected.size;
+  }
+  function filteredResults() {
+    const needle=inputValue('lmm-scan-query').toLocaleLowerCase();
+    const status=inputValue('lmm-scan-status'),sort=inputValue('lmm-scan-sort');
+    return (scan?.results||[]).filter(row=>(!status||status===row.status)&&
+      (row.name+' '+row.path+' '+row.source).toLocaleLowerCase().includes(needle)).sort((a,b)=>
+        sort==='size'?(b.bytes||0)-(a.bytes||0):sort==='source'?a.source.localeCompare(b.source):a.name.localeCompare(b.name));
+  }
+  function renderScanResults() {
+    const rows=filteredResults();
+    $('lmm-scan-results').innerHTML=rows.length?rows.slice(0,resultsLimit).map(row=>{
+      const ready=!['invalid','added'].includes(row.status);
+      const meta=row.meta||{}, estimate=row.estimate;
+      const title='<label class="lmm-scan-title">'+(ready?'<input type="checkbox"'+attr('data-scan-choice',row.key)+
+        (selected.has(row.key)?' checked':'')+'>':'')+'<strong>'+esc(row.name)+'</strong></label>';
+      const specs=[row.source,meta.architecture,meta.quantization,size(row.bytes)].filter(Boolean).join(' · ');
+      const candidates=row.projectorPaths||[];
+      const details=facts([['Расположение',row.alias||row.path,true],['Параметры',meta.parameters?count(meta.parameters):null],
+        ['Метка размера',meta.parameterLabel],['Оценка RAM',estimate&&size(estimate.ram)],['Оценка VRAM при offload',estimate&&size(estimate.vram)],
+        ['Оценка commit',estimate&&size(estimate.commit)],['Кандидаты mmproj',candidates.length?count(candidates.length)+' · запуск не проверен':'Не обнаружены']]);
+      return card('<div class="lmm-scan-result-head">'+title+'<span class="lmm-pill"'+attr('data-state',row.status)+'>'+esc(discoveryLabels[row.status])+'</span></div>'+
+        (specs?placeholder(specs):'')+(row.error?placeholder(row.error):'')+
+        '<details class="lmm-extra"><summary>Движки и сведения о файле</summary>'+compatibilityList(row.compatibility)+details+'</details>'+
+        (candidates.length&&ready?field('Проектор для импорта','<select'+attr('data-scan-projector',row.key)+'>'+
+          options([['','Без проектора'],...candidates.map(path=>[path,fileName(path)])],projectors.get(row.key)||'')+'</select>'):''));
+    }).join('')+(rows.length>resultsLimit?button('Показать ещё','scan-more'):''):scan?.results?placeholder(scan.results.length?'По текущему фильтру ничего не найдено.':'Модели в проверенных папках не найдены.'):'';
+    $('lmm-scan-filter').hidden=!scan?.results?.length;
+    $('lmm-scan-selection').hidden=!scan?.results?.some(row=>!['invalid','added'].includes(row.status));
+    updateSelected();
+  }
+  function renderScanProgress() {
+    $('lmm-scan-progress').hidden=!scan;
+    if(!scan)return;
+    const running=scan.state==='running';
+    const stages={running:'Поиск выполняется',done:'Поиск завершён',limited:'Достигнут предел проверки',cancelled:'Поиск отменён',error:'Поиск прерван'};
+    $('lmm-scan-heading').textContent=stages[scan.state];
+    $('lmm-scan-moving').hidden=!running;
+    $('lmm-scan-stop').hidden=!running;
+    if(!working)$('lmm-scan-stop').disabled=false;
+    const counts=count(scan.files)+' файлов проверено · '+count(scan.found)+' найдено · '+Math.floor(scan.elapsed/1000)+' с';
+    if($('lmm-scan-counts').textContent!==counts)$('lmm-scan-counts').textContent=counts;
+    $('lmm-scan-current').textContent=scan.error||[scan.directory,scan.skipped?count(scan.skipped)+' папок или ссылок пропущено':''].filter(Boolean).join(' · ');
+    for(const key of ['scan-quick','scan-folder','scan-folder-path','scan-disks-start']) {
+      const button=dialog.querySelector('[data-lmm-act="'+key+'"]');
+      if(button)button.disabled=running;
+    }
+  }
+  async function refreshDiscovery() {
+    const {scan:latest}=await call(null,{},'discovery');
+    if(!visible()||tab!=='discovery')return;
+    if(scan?.id!==latest?.id){selected.clear();projectors.clear();resultsLimit=40;}
+    const redraw=scan?.id!==latest?.id||scan?.state!==latest?.state||!!scan?.results!==!!latest?.results;
+    if(redraw||latest?.state==='running')scan=latest;
+    renderScanProgress();
+    if(redraw)renderScanResults();
+  }
+  async function startScan(params) {
+    await call('scan-start',params);
+    $('lmm-drive-picker').hidden=true;
+    await refreshDiscovery();
+    $('lmm-scan-progress').scrollIntoView({block:'nearest'});
   }
   async function renderResources() {
     const data=await call(null,{},'resources');
@@ -215,7 +301,7 @@ export function localManagerUI({dialog,onCatalog,onChoose,isBusy}) {
         check('Отменять генерацию при критическом дефиците','lmm-guard-cancelActive',guard.cancelActive)+
         actions(button('Сохранить защиту','guard-settings',{},'primary'))+'</details>');
     }
-    renderStorage(data);
+
   }
   async function renderJobs() {
     const {jobs}=await call(null,{},'jobs');
@@ -266,6 +352,8 @@ export function localManagerUI({dialog,onCatalog,onChoose,isBusy}) {
       if(tab==='models')renderModels(details);
       else if(tab==='engines'&&details)renderEngines();
       else if(tab==='resources')await renderResources();
+      else if(tab==='libraries')await refreshLibraries();
+      else if(tab==='discovery')await refreshDiscovery();
       else if(tab==='jobs')await renderJobs();
     } catch(error){status(error.message,true);} finally{loading=false;}
   }
@@ -277,7 +365,7 @@ export function localManagerUI({dialog,onCatalog,onChoose,isBusy}) {
     }
     if(tab==='models'&&view)renderModels();
     else if(tab==='engines'&&view)renderEngines();
-    else if(tab==='resources'&&view)renderStorage();
+    else if(tab==='discovery')renderScanProgress();
     void refresh();
   }
   function readProfile(model) {
@@ -288,19 +376,85 @@ export function localManagerUI({dialog,onCatalog,onChoose,isBusy}) {
     }));
     const host=inputValue('lmm-profile-host'),port=inputValue('lmm-profile-port'), base=engineFor(engine);
     const network=host||port?{host:host||(base.host==='[::1]'?'::1':base.host),port:port?Number(port):base.port}:null;
-    return {id:model.id,engine,values,network,auto:$('lmm-auto').checked};
+    return {id:model.id,engine,values,network,profileMode:inputValue('lmm-profile-mode'),auto:$('lmm-auto').checked};
   }
   function jumpJobs(reply) {
     if(reply.id&&!reply.reused){selectTab('jobs');return true;}
     return false;
   }
-  async function run(action,button) {
-    const fields=button.dataset, model=currentModel(), key=fields.engine||engineKey;
+  async function run(action,trigger) {
+    const fields=trigger.dataset, model=currentModel(), key=fields.engine||engineKey;
     if(action==='show-model'){modelKey=fields.key;ollamaInfo=null;renderModels();return;}
     if(action==='show-engine'){engineKey=fields.key;releaseList=null;log=null;renderEngines();return;}
-    if(action==='import-view'){$('lmm-import').open=true;$('lmm-file').focus();return;}
-    if(action==='found-weights'){$('lmm-import').open=true;$('lmm-file').value=fields.path;$('lmm-file').focus();return;}
-    if(action==='scan-select'){$('lmm-file').value=fields.path;$('lmm-file').focus();return;}
+    if(action==='find-view'){selectTab('discovery');$('lmm-tab-discovery').focus();return;}
+    if(action==='downloads-view'){selectTab('jobs');$('lmm-tab-jobs').focus();return;}
+    if(action==='import-view'){
+      $('lmm-import').open=true;
+      $('lmm-import').querySelector('[data-kind="weights"]').focus();
+      return;
+    }
+    if(action==='open-recommended-engine'){engineKey=fields.engine;selectTab('engines');return;}
+    if(action==='profile-view'){$('lmm-profile').open=true;$('lmm-profile-mode').focus();return;}
+    if(action==='catalog-refresh'){
+      view=await call(action);onCatalog(view.selection||[]);renderModels();status('Каталог обновлён.');return;
+    }
+    if(action==='scan-quick'){await startScan({mode:'quick'});return;}
+    if(action==='library-scan'){selectTab('discovery');await startScan({mode:'folder',path:fields.path});return;}
+    if(action==='scan-folder'||action==='scan-folder-path'){
+      const path=action==='scan-folder'?(await call('pick',{kind:'folder'})).path:inputValue('lmm-scan-folder');
+      if(path)await startScan({mode:'folder',path});
+      return;
+    }
+    if(action==='scan-drives'){
+      const {drives}=await call(null,{},'drives'),root=$('lmm-drive-picker');
+      root.hidden=false;
+      root.innerHTML=heading('Локальные накопители')+(drives.length?drives.map(drive=>
+        '<label class="lmm-check"><input type="checkbox" data-lmm-drive'+attr('value',drive.path)+(drive.available?'':' disabled')+'>'+
+        esc([drive.path,drive.name,drive.available?size(drive.free)+' свободно из '+size(drive.total):'Недоступен'].filter(Boolean).join(' · '))+'</label>').join('')+
+        button('Проверить выбранные диски','scan-disks-start',{},'primary'):placeholder('Локальные накопители не обнаружены.'));
+      return;
+    }
+    if(action==='scan-disks-start'){
+      const drives=[...$('lmm-drive-picker').querySelectorAll('[data-lmm-drive]:checked')].map(item=>item.value);
+      if(!drives.length)throw Error('Выберите один или несколько доступных дисков.');
+      if(confirm('Запустить полный поиск на выбранных дисках?'))await startScan({mode:'disks',drives,confirm:true});
+      return;
+    }
+    if(action==='scan-stop'){await call(action,{id:scan.id});await refreshDiscovery();return;}
+    if(action==='scan-more'){resultsLimit+=40;renderScanResults();return;}
+    if(action==='scan-select-visible'){
+      for(const row of filteredResults().slice(0,resultsLimit))if(selected.size<100&&!['invalid','added'].includes(row.status))selected.add(row.key);
+      renderScanResults();return;
+    }
+    if(action==='scan-import'){
+      const {imported}=await call(action,{id:scan.id,items:[...selected].map(key=>({key,projector:projectors.get(key)||undefined}))});
+      for(const result of imported) {
+        const row=scan.results.find(item=>item.key===result.key);
+        if(result.error)row.error=result.error;
+        else {row.status='added';row.error='';selected.delete(result.key);}
+      }
+      renderScanResults();await refresh();
+      const failures=imported.filter(row=>row.error).length;
+      status('Добавлено '+(imported.length-failures)+(failures?' · Не добавлено '+failures:''),!!failures);
+      return;
+    }
+    if(action==='library-pick'){
+      const {path}=await call('pick',{kind:'folder'});
+      if(path){await call('storage-add',{path});await refresh();status('Библиотека добавлена.');}
+      return;
+    }
+    if(action==='ollama-location-save'||action==='ollama-location-auto'){
+      const path=action==='ollama-location-auto'?'':inputValue('lmm-ollama-location-path');
+      if(action==='ollama-location-save'&&!path)throw Error('Выберите папку Ollama.');
+      view=await call('ollama-storage',{path});
+      $('lmm-ollama-location-path').value=view.storage.path;
+      await refreshLibraries();status('Расположение обновлено.');return;
+    }
+    if(action==='relink-file'){
+      const {path}=await call('pick',{kind:'weights'});
+      if(path){await call('relink',{id:model.id,path,projector:model.projector});await refresh();status('Связь с моделью восстановлена.');}
+      return;
+    }
     if(action==='profile-reset') {
       $('lmm-profile-values').innerHTML=profileFields(engineFor(inputValue('lmm-profile-engine')),{});
       $('lmm-profile-port').value='';$('lmm-profile-host').value='';$('lmm-auto').checked=true;return;
@@ -313,7 +467,15 @@ export function localManagerUI({dialog,onCatalog,onChoose,isBusy}) {
     }
     if(action==='pick') {
       const result=await call('pick',{kind:fields.kind});
-      if(result.path)$(fields.target).value=result.path;
+      if(!result.path)return;
+      $(fields.target).value=result.path;
+      if(fields.target==='lmm-file'){
+        $('lmm-projector').value='';
+        $('lmm-picked-file').textContent=result.path.split(/[\\/]/u).at(-1);
+        const inspected=await call('inspect-file',{path:result.path});
+        $('lmm-import-projectors').innerHTML=inspected.projectorPaths.length?field('Найденные проекторы',
+          select('lmm-pick-associated',[['','Без проектора'],...inspected.projectorPaths.map(path=>[path,path.split(/[\\/]/u).at(-1)])],'')):'';
+      } else if(fields.target==='lmm-projector')status('Проектор выбран.');
       return;
     }
     if(action==='resource-refresh'){await renderResources();return;}
@@ -327,21 +489,24 @@ export function localManagerUI({dialog,onCatalog,onChoose,isBusy}) {
       await call(action,{settings});await renderResources();status('Защита настроена.');return;
     }
     if(action==='detect'){view=await call('detect');renderEngines();status('Поиск установленных движков завершён.');return;}
-    if(action==='scan') {
-      const {paths}=await call('scan',{path:inputValue('lmm-scan-path')});
-      $('lmm-scan-results').innerHTML=paths.length?wrappers('div',paths.map(path=>button(path,'scan-select',{path})).join(''),'lmm-scan'):
-        placeholder('В выбранной папке GGUF не найдены.');
-      return;
-    }
     if(action==='import'||action==='import-ollama') {
       const mode=action==='import'?(inputValue('lmm-import-mode')||'reference'):'reference';
       const result=await call('import',{mode,
         ...(action==='import'?{path:inputValue('lmm-file'),projector:inputValue('lmm-projector')}:{ollamaId:model.id})});
       if(mode==='copy'){jumpJobs(result);return;}
       modelKey=result.id;$('lmm-import').open=false;$('lmm-filter').value='';$('lmm-source').value='';
+      $('lmm-file').value='';$('lmm-projector').value='';$('lmm-picked-file').textContent='Файл модели ещё не выбран.';
+      $('lmm-import-projectors').replaceChildren();
       await refresh();status(result.reused?'Эти веса уже есть в каталоге.':'Модель добавлена в каталог.');return;
     }
     if(action==='ollama-info'){ollamaInfo=await call(action,{model:model.id});renderModelDetail();return;}
+    if(action==='profile-recommend') {
+      const result=await call(action,{id:model.id,engine:inputValue('lmm-profile-engine')});
+      const f=result.forecast;
+      $('lmm-command').innerHTML=facts([['Контекст',count(f.context)],['Слои GPU',result.profile.gpuLayers===999?'Все доступные':count(result.profile.gpuLayers)],
+        ['KV-кэш',result.profile.cacheK||'По умолчанию'],['RAM',size(f.ram)],['VRAM',f.vram?size(f.vram):'CPU'],['Commit',size(f.commit)],['Источник оценки',f.source,true]]);
+      return;
+    }
     if(action==='profile'||action==='command') {
       const result=await call(action,readProfile(model));
       if(action==='command'){$('lmm-command').innerHTML=facts([['Рабочая папка',result.cwd,true],...(result.forecast?[
@@ -420,6 +585,16 @@ export function localManagerUI({dialog,onCatalog,onChoose,isBusy}) {
   });
   dialog.addEventListener('input',event=>{
     if (['lmm-filter','lmm-source'].includes(event.target.id))renderModels();
+    if (['lmm-scan-query','lmm-scan-status','lmm-scan-sort'].includes(event.target.id)){resultsLimit=40;renderScanResults();}
+    if(event.target.id==='lmm-pick-associated')$('lmm-projector').value=event.target.value;
+    if(event.target.id==='lmm-profile-mode')$('lmm-profile-advanced').hidden=event.target.value==='auto';
+    if(event.target.dataset.scanChoice){
+      const key=event.target.dataset.scanChoice;
+      if(event.target.checked && selected.size<100)selected.add(key);
+      else {selected.delete(key);event.target.checked=false;}
+      updateSelected();
+    }
+    if(event.target.dataset.scanProjector)projectors.set(event.target.dataset.scanProjector,event.target.value);
     if (event.target.id==='lmm-profile-engine')$('lmm-profile-values').innerHTML=profileFields(engineFor(event.target.value),{});
     if (['lmm-hf-file','lmm-hf-projector'].includes(event.target.id))showHfSize();
   });
@@ -436,7 +611,7 @@ export function localManagerUI({dialog,onCatalog,onChoose,isBusy}) {
     interval=setInterval(()=>{
       if(working||reading||document.hidden)return;
       if(tab==='models'&&view){void refresh({details:false});return;}
-      const work=tab==='jobs'?renderJobs:tab==='resources'?renderResources:null;
+      const work=tab==='jobs'?renderJobs:tab==='resources'?renderResources:tab==='discovery'?refreshDiscovery:null;
       if(work){reading=true;void work().catch(()=>{}).finally(()=>{reading=false;});}
     },3000);
   }};

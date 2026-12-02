@@ -37,6 +37,7 @@ import {createChatSaving} from './src/chat-saving.mjs';
     sliders:'<path d="M4 7h16M4 17h16M9 4v6m6 4v6"/>',server:'<rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01"/>',
     copy:'<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/>',
     retry:'<path d="M20 11a8 8 0 1 0-1.3 5M20 4v7h-7"/>',edit:'<path d="M12 20h9M16 3l5 5-12 12-6 1 1-6z"/>',
+    power:'<path d="M12 3v8M6.4 5.7a8 8 0 1 0 11.2 0"/>',
     stop:'<rect x="6" y="6" width="12" height="12" rx="2"/>',file:'<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6"/>',
     check:'<path d="M20 6 9 17l-5-5"/>', external:'<path d="M14 3h7v7m0-7-10 10M20 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5"/>',
     download:'<path d="M12 3v12m-5-5 5 5 5-5M4 17v4h16v-4"/>',
@@ -299,6 +300,72 @@ import {createChatSaving} from './src/chat-saving.mjs';
     state.config?.providers.some(provider => provider.id===selection.providerId) ||
     state.config?.localModels?.some(model=>model.id===selection.providerId&&model.id===selection.model));
   const identity = model => JSON.stringify([model.kind,model.providerId||'',model.model]);
+  let memoryKey='', memoryState=null, memoryPending=null, memoryRequest=0;
+  function memorySelection() {
+    const selection=state.selected;
+    if(!selection)return null;
+    if(state.config?.localModels?.some(model=>model.id===selection.model&&model.id===selection.providerId))return selection;
+    if(selection.kind==='ollama') {
+      try {
+        const {protocol,hostname}=new URL(state.config?.ollamaUrl);
+        if(protocol==='http:'&&['localhost','127.0.0.1','[::1]'].includes(hostname))return selection;
+      } catch {}
+    }
+    return null;
+  }
+  const memoryLabels={unloaded:'Загрузить',loaded:'Выгрузить',loading:'Загрузка…',unloading:'Выгрузка…',
+    busy:'Занята',external:'Внешняя',offline:'Нет связи',checking:'Проверка…'};
+  function renderModelMemory() {
+    const button=$('modelMemoryButton'), selection=memorySelection();
+    const current=selection&&identity(selection)===memoryKey?memoryState:null;
+    const pending=selection&&memoryPending?.key===identity(selection)?memoryPending.stage:null;
+    const status=pending||current?.state||'checking', label=memoryLabels[status];
+    button.hidden=!selection;
+    button.disabled=!selection||state.busy||!!memoryPending||!['unloaded','loaded'].includes(status);
+    button.dataset.state=status;
+    const detail=current?.message||(['unloaded','loaded'].includes(status)?label+' модель':label);
+    button.title=detail;
+    button.setAttribute('aria-label',detail);
+    if($('modelMemoryLabel').textContent!==label)$('modelMemoryLabel').textContent=label;
+  }
+  function modelMemoryRequest(action,{kind,providerId,model},load) {
+    const options=jsonOpts('POST',{action,kind,providerId,model,load});
+    options.headers['X-Dabi-Local-Manager']='1';
+    return api('/api/local-models',options);
+  }
+  async function refreshModelMemory() {
+    const selection=memorySelection(), key=selection?identity(selection):'';
+    if(key!==memoryKey){memoryKey=key;memoryState=null;}
+    const request=++memoryRequest;
+    renderModelMemory();
+    if(!selection||memoryPending)return;
+    try {
+      const result=await modelMemoryRequest('model-memory-state',selection);
+      if(request===memoryRequest)memoryState=result;
+    } catch(error) {
+      if(request===memoryRequest)memoryState={state:'offline',message:error.message};
+    }
+    renderModelMemory();
+  }
+  async function changeModelMemory() {
+    const selection=memorySelection(), current=memoryState?.state;
+    if(!selection||memoryKey!==identity(selection)||state.busy||memoryPending||!['unloaded','loaded'].includes(current))return;
+    const load=current==='unloaded', key=identity(selection);
+    memoryPending={key,stage:load?'loading':'unloading'};
+    ++memoryRequest;
+    renderModelMemory();
+    try {
+      const result=await modelMemoryRequest('model-memory',selection,load);
+      if(result.state!==(load?'loaded':'unloaded'))throw Error(result.message||'Сервер ещё не подтвердил состояние модели.');
+      toast(load?'Модель загружена.':'Модель выгружена.');
+      if(sameModel(selection,state.selected))void loadModes();
+    } catch(error){toast(error.message);}
+    finally {
+      memoryPending=null;
+      await refreshModelMemory();
+      contextWindow.schedule({runtime:true});
+    }
+  }
   const providerLabel = provider => provider?.adapter==='llamacpp' && provider.name.toLowerCase()!=='llama.cpp'
     ? 'llama.cpp · '+provider.name : provider?.name;
   const capabilityLabels = { text:'Текст',imageInput:'Приём изображений',imageOutput:'Генерация изображений',
@@ -351,6 +418,7 @@ import {createChatSaving} from './src/chat-saving.mjs';
     $('modelTrigger').title=chosen ? chosen.connection + ' · ' + currentModel() : 'Выбор модели';
     $('modelSettingsTab').disabled = !state.selected;
     $('modelProfileManage').hidden = !state.selected;
+    void refreshModelMemory();
     if (!$('modelPopup').classList.contains('hidden')) renderModelOptions();
     if ($('settingsModal').open && !document.querySelector('[data-pane="presets"]').classList.contains('hidden')) renderPresetCatalog();
     renderOverview();
@@ -706,6 +774,7 @@ import {createChatSaving} from './src/chat-saving.mjs';
     $('thinkingAnchor').classList.toggle('hidden',!controls);
     $('thinkingTrigger').disabled=state.busy;
     $('modelTrigger').disabled=state.busy;
+    renderModelMemory();
     if (!controls) {
       label.textContent='Мышление';
       if (!$('thinkingPopup').classList.contains('hidden')) closePopups();
@@ -1506,6 +1575,7 @@ function renderCurrentSettings() {
     if(!historyReady){toast('Дождитесь загрузки истории.');return;}
     if(state.busy)return;
     if(!state.selected){togglePopup('modelPopup');return;}
+    if(memoryPending?.key===identity(state.selected)){toast('Дождитесь завершения операции с моделью.');return;}
     if((state.modelInfo||state.models.find(entry=>sameModel(entry,state.selected))?.record)?.capabilities?.text===false){toast("Для этой модели нужен отдельный API. Выберите текстовую модель в поле ввода.");return;}
     const input=$('messageInput'),text=input.value.trim();
     let c=getChat();
@@ -1660,6 +1730,7 @@ function renderCurrentSettings() {
       for (const close of approvals.values()) close();
       settleWork(assistant);
       state.busy=false;state.streamingId=null;state.controller=null;state.status='';c.updatedAt=Date.now();contextWindow.finish();updateSendButton();renderChats();patchStreamingMessage(assistant,false);void saveNow(c.id).catch(()=>{});
+      void refreshModelMemory();
       if(payload.kind==='ollama')void refreshOllama();
       else if(state.config?.localModels?.some(model=>model.id===payload.providerId))void loadModes();
     }
@@ -1822,6 +1893,9 @@ function renderCurrentSettings() {
     $('chatList').querySelector('button[aria-current]')?.focus();
   };
   $('modelTrigger').onclick=()=>togglePopup('modelPopup');
+  $('modelMemoryButton').onclick=changeModelMemory;
+  window.addEventListener('focus',()=>void refreshModelMemory());
+  setInterval(()=>{if(!document.hidden&&!state.busy)void refreshModelMemory();},5000);
   $('thinkingTrigger').onclick=()=>togglePopup('thinkingPopup');
   $('composerTrigger').onclick=()=>togglePopup('composerPopup');
   $('contextMeterButton').onclick=()=>{togglePopup('contextMeterPanel');contextWindow.render();};

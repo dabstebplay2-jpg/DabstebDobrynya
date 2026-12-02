@@ -221,6 +221,12 @@
 .composer-symbol { flex:none; color:var(--accent); }
 .composer-symbol svg { width:15px; height:15px; }
 .composer-controls :is(#currentModelLabel,#thinkingLabel) { overflow:hidden; text-overflow:ellipsis; min-width:0; }
+.model-control-pair { display:flex; align-items:center; gap:5px; min-width:0; }
+.model-control-pair #modelTrigger { min-width:0; }
+.composer-controls .model-memory-button { min-width:38px; min-height:38px; flex:none; justify-content:center; gap:5px; padding-inline:8px; }
+.model-memory-button svg { width:15px; height:15px; }
+.model-memory-button[data-state=loaded] { color:var(--success); }
+.model-memory-button:disabled { opacity:.65; }
 .composer-controls .tool-circle:focus-visible,.composer-controls .tool-circle:hover { background:var(--surface); }
 .composer-controls .send-button { border-radius:10px; height:39px; width:39px; flex-basis:39px; color:var(--on-accent); }
 .composer-controls .send-button.is-stop { color:var(--bg); }
@@ -389,6 +395,7 @@ dialog::backdrop { background:#090b1075; }
 .diagnostic-body { background:var(--bg); }
 
 @container (max-width:500px) {
+  .model-memory-button #modelMemoryLabel { display:none; }
   .composer-controls :is(.model-control-anchor,.context-meter) { position:static; }
   .composer-controls :is(.model-popover,.thinking-popover,.context-meter-panel) { inset:auto 5px calc(100% + 6px); width:auto; max-width:none; }
   .composer-controls .model-control-trigger { max-width:100%; }

@@ -82,7 +82,10 @@
               </div>
 
               <div class="popover-anchor model-control-anchor">
-          <button class="model-trigger model-control-trigger" id="modelTrigger" aria-expanded="false" aria-controls="modelPopup"><span class="composer-symbol" data-icon="layers"></span><span id="currentModelLabel">Выбрать модель</span><span class="chevron" data-icon="chevron-down"></span></button>
+          <div class="model-control-pair">
+            <button class="model-trigger model-control-trigger" id="modelTrigger" aria-expanded="false" aria-controls="modelPopup"><span class="composer-symbol" data-icon="layers"></span><span id="currentModelLabel">Выбрать модель</span><span class="chevron" data-icon="chevron-down"></span></button>
+            <button class="model-trigger model-memory-button" id="modelMemoryButton" type="button" hidden><span data-icon="power"></span><span id="modelMemoryLabel" aria-live="polite"></span></button>
+          </div>
           <div class="popover model-popover hidden" id="modelPopup">
             <input id="modelFilter" class="popup-search" type="search" aria-label="Найти модель" placeholder="Найти модель…" autocomplete="off">
             <div id="modelOptions" class="model-options"></div>
@@ -187,6 +190,8 @@
     </header>
     <nav class="lmm-tabs" role="tablist" aria-label="Локальные модели">
       <button type="button" data-lmm-tab="models" role="tab" id="lmm-tab-models" aria-controls="lmm-models" aria-selected="true">Модели</button>
+      <button type="button" data-lmm-tab="discovery" role="tab" id="lmm-tab-discovery" aria-controls="lmm-discovery" aria-selected="false">Поиск</button>
+      <button type="button" data-lmm-tab="libraries" role="tab" id="lmm-tab-libraries" aria-controls="lmm-libraries" aria-selected="false">Библиотеки</button>
       <button type="button" data-lmm-tab="engines" role="tab" id="lmm-tab-engines" aria-controls="lmm-engines" aria-selected="false">Движки</button>
       <button type="button" data-lmm-tab="resources" role="tab" id="lmm-tab-resources" aria-controls="lmm-resources" aria-selected="false">Ресурсы</button>
       <button type="button" data-lmm-tab="jobs" role="tab" id="lmm-tab-jobs" aria-controls="lmm-jobs" aria-selected="false">Загрузки</button>
@@ -194,33 +199,91 @@
     <div class="lmm-content">
       <p id="lmm-status" class="lmm-status" role="status" aria-live="polite" hidden></p>
       <section id="lmm-models" role="tabpanel" aria-labelledby="lmm-tab-models">
-        <div class="lmm-toolbar">
-          <label>Найти модель<input id="lmm-filter" type="search" placeholder="Название, формат, движок" autocomplete="off"></label>
-          <label>Источник<select id="lmm-source"><option value="">Все источники</option><option value="gguf">Каталог GGUF</option><option value="ollama">Ollama</option></select></label>
-          <button class="button secondary" type="button" data-lmm-act="import-view">Импортировать</button>
+        <div class="lmm-intro">
+          <div><h3>Модели на этом ПК</h3><p>Добавьте GGUF с диска или скачайте модель. Подбор движка и настройка памяти доступны в карточке модели.</p></div>
+          <div class="horizontal-actions">
+            <button type="button" class="button primary" data-lmm-act="find-view">Найти модели на компьютере</button>
+            <button type="button" class="button secondary" data-lmm-act="import-view">Добавить модель</button>
+            <button type="button" class="button secondary" data-lmm-act="downloads-view">Скачать модель</button>
+          </div>
         </div>
         <details id="lmm-import" class="lmm-card lmm-import">
-          <summary>Импорт GGUF</summary>
-          <div class="lmm-fields">
-            <label>Файл GGUF<input id="lmm-file" type="text" placeholder="Абсолютный путь"></label>
-            <button class="button secondary" type="button" data-lmm-act="pick" data-kind="weights" data-target="lmm-file">Выбрать файл</button>
-            <label>Каталог для поиска<input id="lmm-scan-path" type="text" placeholder="Абсолютный путь"></label>
-            <div class="horizontal-actions">
-              <button class="button secondary" type="button" data-lmm-act="pick" data-kind="folder" data-target="lmm-scan-path">Выбрать папку</button>
-              <button class="button secondary" type="button" data-lmm-act="scan">Найти GGUF</button>
-            </div>
-            <label>Файл проектора mmproj (необязательно)<input id="lmm-projector" type="text" placeholder="Абсолютный путь"></label>
-            <button class="button secondary" type="button" data-lmm-act="pick" data-kind="weights" data-target="lmm-projector">Выбрать mmproj</button>
-            <label>Хранение<select id="lmm-import-mode"><option value="reference">Использовать по текущему пути</option><option value="copy">Копировать в хранилище My AI Hub</option></select></label>
-            <button class="button primary" type="button" data-lmm-act="import">Добавить в каталог</button>
+          <summary>Добавить файл GGUF</summary>
+          <div class="horizontal-actions">
+            <button class="button secondary" type="button" data-lmm-act="pick" data-kind="weights" data-target="lmm-file">Выбрать GGUF</button>
+            <button class="button secondary" type="button" data-lmm-act="pick" data-kind="projector" data-target="lmm-projector">Выбрать проектор</button>
           </div>
-          <div id="lmm-scan-results"></div>
+          <p id="lmm-picked-file" class="lmm-muted" aria-live="polite">Файл модели ещё не выбран.</p>
+          <div id="lmm-import-projectors"></div>
+          <details class="lmm-extra">
+            <summary>Ввести путь или выбрать копирование</summary>
+            <div class="lmm-fields">
+              <label>Путь к GGUF<input id="lmm-file" type="text"></label>
+              <label>Путь к проектору (необязательно)<input id="lmm-projector" type="text"></label>
+              <label>Хранение<select id="lmm-import-mode"><option value="reference">Использовать файл на месте</option><option value="copy">Копировать в основную библиотеку</option></select></label>
+            </div>
+          </details>
+          <button class="button primary" type="button" data-lmm-act="import">Добавить модель</button>
         </details>
-        <div id="lmm-weight-suggestions"></div>
+        <div class="lmm-toolbar lmm-catalog-filter">
+          <label>Поиск в каталоге<input id="lmm-filter" type="search" placeholder="Название, формат, движок" autocomplete="off"></label>
+          <label>Источник<select id="lmm-source"><option value="">Все источники</option><option value="gguf">GGUF</option><option value="ollama">Ollama</option></select></label>
+          <button class="button secondary" type="button" data-lmm-act="catalog-refresh">Обновить</button>
+        </div>
         <div class="lmm-model-layout">
           <div id="lmm-model-list" class="lmm-model-list" aria-label="Каталог моделей"></div>
           <div id="lmm-model-detail" class="lmm-detail"></div>
         </div>
+      </section>
+      <section id="lmm-discovery" role="tabpanel" aria-labelledby="lmm-tab-discovery" hidden>
+        <div class="lmm-section-head"><h3>Найти модели на компьютере</h3></div>
+        <div class="lmm-discovery-modes">
+          <article class="lmm-card"><h4>Быстрый поиск</h4><p>Ollama, библиотеки DD, кеш Hugging Face и известные приложения.</p><button class="button primary" type="button" data-lmm-act="scan-quick">Проверить известные папки</button></article>
+          <article class="lmm-card"><h4>Выбранная папка</h4><p>Поиск GGUF во всех вложенных папках.</p><button class="button secondary" type="button" data-lmm-act="scan-folder">Выбрать папку</button>
+            <details class="lmm-extra"><summary>Ввести путь</summary><label>Путь к папке<input id="lmm-scan-folder" type="text"></label><button class="button secondary" type="button" data-lmm-act="scan-folder-path">Начать поиск</button></details>
+          </article>
+          <article class="lmm-card"><h4>Полный поиск</h4><p>Проверка выбранных локальных накопителей. Может занять время.</p><button class="button secondary" type="button" data-lmm-act="scan-drives">Выбрать диски</button></article>
+        </div>
+        <div id="lmm-drive-picker" class="lmm-card" hidden></div>
+        <article id="lmm-scan-progress" class="lmm-card lmm-scan-progress" hidden>
+          <div class="lmm-section-head"><h4 id="lmm-scan-heading">Поиск моделей</h4><button id="lmm-scan-stop" class="button secondary small" type="button" data-lmm-act="scan-stop">Отменить поиск</button></div>
+          <progress id="lmm-scan-moving" aria-label="Поиск выполняется"></progress>
+          <p id="lmm-scan-counts" role="status" aria-live="polite"></p><p id="lmm-scan-current" class="lmm-muted"></p>
+        </article>
+        <div id="lmm-scan-filter" class="lmm-discovery-filter" hidden>
+          <label>Поиск по результатам<input id="lmm-scan-query" type="search" placeholder="Название или расположение"></label>
+          <label>Состояние<select id="lmm-scan-status"></select></label>
+          <label>Сортировка<select id="lmm-scan-sort"><option value="name">По названию</option><option value="size">По размеру</option><option value="source">По источнику</option></select></label>
+        </div>
+        <div id="lmm-scan-results"></div>
+        <div id="lmm-scan-selection" class="lmm-scan-selection" hidden>
+          <span id="lmm-scan-selected" role="status"></span>
+          <button class="button secondary small" type="button" data-lmm-act="scan-select-visible">Выбрать показанные</button>
+          <button id="lmm-scan-add" class="button primary small" type="button" data-lmm-act="scan-import">Добавить выбранные модели</button>
+        </div>
+      </section>
+      <section id="lmm-libraries" role="tabpanel" aria-labelledby="lmm-tab-libraries" hidden>
+        <div class="lmm-section-head"><h3>Библиотеки моделей</h3><button class="button primary" type="button" data-lmm-act="library-pick">Добавить библиотеку</button></div>
+        <div id="lmm-storage-list"></div>
+        <details class="lmm-card lmm-extra">
+          <summary>Добавить библиотеку по пути</summary>
+          <label>Путь к библиотеке<input id="lmm-storage-path" type="text"></label>
+          <div class="horizontal-actions"><button class="button secondary" type="button" data-lmm-act="storage-add">Добавить</button></div>
+        </details>
+        <article class="lmm-card">
+          <h4>Хранилище Ollama</h4>
+          <p id="lmm-ollama-location" class="lmm-muted"></p>
+          <details class="lmm-extra">
+            <summary>Расположение для DD</summary>
+            <p class="lmm-muted">Эта настройка определяет, где DD ищет установленные веса. Для внешней Ollama её каталог меняется отдельно.</p>
+            <label>Каталог Ollama<input id="lmm-ollama-location-path" type="text"></label>
+            <div class="horizontal-actions">
+              <button class="button secondary" type="button" data-lmm-act="pick" data-kind="folder" data-target="lmm-ollama-location-path">Выбрать папку</button>
+              <button class="button secondary" type="button" data-lmm-act="ollama-location-save">Сохранить</button>
+              <button class="button secondary" type="button" data-lmm-act="ollama-location-auto">Определять автоматически</button>
+            </div>
+          </details>
+        </article>
       </section>
       <section id="lmm-engines" role="tabpanel" aria-labelledby="lmm-tab-engines" hidden>
         <div class="lmm-section-head"><h3>Серверы инференса</h3><button class="button primary" type="button" data-lmm-act="detect">Обнаружить движки</button></div>
@@ -231,16 +294,6 @@
         <div class="lmm-section-head"><h3>Ресурсы компьютера</h3><button class="button secondary" type="button" data-lmm-act="resource-refresh">Обновить</button></div>
         <div id="lmm-resources-detail"></div>
         <div id="lmm-guard-settings"></div>
-        <article class="lmm-card">
-          <h4>Хранилище GGUF</h4>
-          <div id="lmm-storage-list"></div>
-          <label>Директория хранения<input id="lmm-storage-path" type="text" placeholder="Абсолютный путь"></label>
-          <div class="horizontal-actions">
-            <button class="button secondary" type="button" data-lmm-act="pick" data-kind="folder" data-target="lmm-storage-path">Выбрать папку</button>
-            <button class="button secondary" type="button" data-lmm-act="storage-add">Добавить</button>
-            <button class="button secondary" type="button" data-lmm-act="storage-primary">Сделать основной</button>
-          </div>
-        </article>
       </section>
       <section id="lmm-jobs" role="tabpanel" aria-labelledby="lmm-tab-jobs" hidden>
         <div class="lmm-section-head"><h3>Загрузки</h3></div>

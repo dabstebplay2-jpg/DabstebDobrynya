@@ -3,6 +3,7 @@ import {createReadStream} from 'node:fs';
 import {lstat,open,readdir,readFile,realpath} from 'node:fs/promises';
 import {basename,dirname,isAbsolute,join,parse,relative,resolve,sep} from 'node:path';
 import {homedir} from 'node:os';
+import {setTimeout as delay} from 'node:timers/promises';
 
 export const localError=(message,status=400)=>Object.assign(new Error(message),{status});
 export const sha256Pattern=/^[a-f0-9]{64}$/i;
@@ -87,13 +88,13 @@ const widths=[1,1,2,2,4,4,4,1,null,null,8,8,8];
 const bounded=number=>Number.isSafeInteger(number)&&number>=0?number:null;
 const decodedText=(text,length=180)=>typeof text==='string'?text.replace(/[\u0000-\u001f\u007f]/g,' ').trim().slice(0,length):null;
 
-export function decodeGguf(header) {
+export function decodeGguf(header,fileSize) {
   if (header.length<24||header.toString('ascii',0,4)!=='GGUF') throw localError('Файл не является GGUF.');
   const version=header.readUInt32LE(4);
   if (![2,3].includes(version)) throw localError('Поддерживаются заголовки GGUF v2 и v3 little-endian.');
   let offset=8;
   const read=(width,method)=>{
-    if (offset+width>header.length) throw localError('Повреждённый или слишком большой заголовок GGUF.');
+    if (offset+width>header.length) throw Object.assign(localError('Повреждённый или слишком большой заголовок GGUF.'),{code:'GGUF_HEADER_SHORT'});
     const value=method?header[method](offset):offset;
     offset+=width;
     return value;
@@ -128,9 +129,25 @@ export function decodeGguf(header) {
   const metadata=new Map();
   for(let index=0;index<count;index++) {
     const key=string(true), type=u32();
-    const keep=/^(?:general\.(?:architecture|name|basename|size_label|file_type|parameter_count)|split\.(?:no|count)|[^.]+\.(?:context_length|nextn_predict_layers|mtp_num_layers)|clip\.has_vision_encoder)$/u.test(key);
+    const keep=/^(?:general\.(?:architecture|name|basename|size_label|file_type|parameter_count|alignment)|split\.(?:no|count)|[^.]+\.(?:context_length|nextn_predict_layers|mtp_num_layers)|clip\.has_vision_encoder)$/u.test(key);
     const item=value(type,keep);
     if (keep) metadata.set(key,item);
+  }
+  if(fileSize!==undefined&&tensors>0) {
+    if(tensors>100000)throw localError('Слишком много тензоров GGUF.');
+    let lastTensor=0;
+    for(let i=0;i<tensors;i++) {
+      string(false);
+      const dimensions=u32();
+      if(dimensions<1||dimensions>4)throw localError('Некорректная размерность тензора GGUF.');
+      for(let d=0;d<dimensions;d++)if(!u64())throw localError('Пустой тензор GGUF.');
+      u32();
+      lastTensor=Math.max(lastTensor,u64());
+    }
+    const alignment=metadata.get('general.alignment')??32;
+    if(!Number.isInteger(alignment)||alignment<=0||alignment>1048576||(alignment&(alignment-1)))throw localError('Некорректное выравнивание GGUF.');
+    const start=Math.ceil(offset/alignment)*alignment;
+    if(lastTensor>=fileSize-start)throw localError('Данные тензора выходят за пределы файла GGUF.');
   }
   const arch=metadata.get('general.architecture');
   return {format:'GGUF',version,tensors,
@@ -138,37 +155,61 @@ export function decodeGguf(header) {
     architecture:decodedText(arch),parameterLabel:decodedText(metadata.get('general.size_label'),40),
     parameters:bounded(metadata.get('general.parameter_count')),
     quantization:formats[metadata.get('general.file_type')]??null,
+    fileType:metadata.get('general.file_type')??null,
     context:bounded(metadata.get(arch+'.context_length')),mtp:
       (metadata.get(arch+'.nextn_predict_layers')||metadata.get(arch+'.mtp_num_layers'))>0?true:null,
     images:metadata.get('clip.has_vision_encoder')===true?true:null,
     shards:metadata.get('split.count')??null};
 }
 
-export async function ggufMetadata(path) {
+export async function ggufMetadata(path,signal) {
+  signal?.throwIfAborted();
   const handle=await open(path,'r');
   try {
     const stats=await handle.stat();
-    const buffer=Buffer.alloc(Math.min(stats.size,64*1024*1024));
-    const {bytesRead}=await handle.read(buffer,0,buffer.length,0);
     if (!stats.isFile()) throw localError('Ожидается файл GGUF.');
-    return decodeGguf(buffer.subarray(0,bytesRead));
+    const limit=Math.min(stats.size,64*1024*1024);
+    for(let length=Math.min(limit,256*1024);;length=Math.min(limit,length*4)) {
+      signal?.throwIfAborted();
+      const buffer=Buffer.alloc(length);
+      let filled=0;
+      while(filled<length) {
+        const {bytesRead}=await handle.read(buffer,filled,length-filled,filled);
+        if(!bytesRead)break;
+        filled+=bytesRead;
+      }
+      signal?.throwIfAborted();
+      try {return decodeGguf(buffer.subarray(0,filled),stats.size);}
+      catch(error) {if(error.code!=='GGUF_HEADER_SHORT'||length===limit||filled<length)throw error;}
+    }
   } finally { await handle.close(); }
 }
 
-export async function sha256File(path,signal) {
+export async function sha256File(path,signal,bytesPerSecond) {
   const hash=createHash('sha256');
-  for await (const bytes of createReadStream(path,{signal})) hash.update(bytes);
+  const start=performance.now();
+  let received=0;
+  for await (const bytes of createReadStream(path,{signal,highWaterMark:1024*1024})) {
+    hash.update(bytes);
+    received+=bytes.length;
+    if(bytesPerSecond) {
+      const pause=received/bytesPerSecond*1000-(performance.now()-start);
+      if(pause>1)await delay(pause,null,{signal});
+    }
+  }
   return hash.digest('hex');
 }
 
 export const ollamaModelsRoot=()=>resolve(process.env.OLLAMA_MODELS||join(homedir(),'.ollama','models'));
 
-export async function ollamaFiles(root=ollamaModelsRoot()) {
+export async function ollamaFiles(root=ollamaModelsRoot(),signal) {
   const rootPath=join(root,'manifests'), items=[];
   let visited=0;
   async function walk(dir,parts) {
+    signal?.throwIfAborted();
     if (visited++>700||items.length>=500) return;
     for (const entry of await readdir(dir,{withFileTypes:true}).catch(()=>[])) {
+      signal?.throwIfAborted();
       if (!safeComponent(entry.name)) continue;
       const path=join(dir,entry.name), names=[...parts,entry.name];
       if (entry.isDirectory()&&names.length<4) {

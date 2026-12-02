@@ -220,7 +220,8 @@ async function prepareSlotDirectory(path) {
 
 function engineFailure(entry,code,signal) {
   const lines=(entry.startupOutput+'\n'+entry.log).split(/\r?\n/u).map(line=>line.trim());
-  const cause=lines.find(line=>/^error while handling argument\b/iu.test(line))||lines.findLast(line=>
+  const formatFailure=lines.find(line=>/unsupported tensor|unknown model architecture|unsupported GGUF|unsupported model architecture/iu.test(line));
+  const cause=formatFailure||lines.find(line=>/^error while handling argument\b/iu.test(line))||lines.findLast(line=>
     /^(?:error|fatal)(?:\s*:|\b.*(?:failed|unable))|\s[EF]\s+\S+|\b(?:failed to (?:load|initialize|bind|allocate)|out of memory)\b/iu.test(line));
   const status='Процесс завершился ('+String(signal||code)+').';
   return cause?status+' '+safeDiagnostic(cause,[entry.apiKey]).slice(0,700):status+' Подробности доступны в журнале движка.';
@@ -255,7 +256,7 @@ export async function ollamaApi(base,path,{body,signal=AbortSignal.timeout(6000)
   return response;
 }
 
-export function createEngineRuntime({settings,app,launch=spawn,fetcher=fetch,prepareLaunch,onReady,slotDirectory}) {
+export function createEngineRuntime({settings,app,launch=spawn,fetcher=fetch,prepareLaunch,onReady,slotDirectory,ollamaDirectory}) {
   const entries=new Map();
   const externalLeases=new Map();
   let queue=Promise.resolve();
@@ -329,7 +330,7 @@ export function createEngineRuntime({settings,app,launch=spawn,fetcher=fetch,pre
   async function start(key,model,explicit=false,restart=false) {
     const engine=settings(key), current=active(key), network=profileNet(key,model);
     const base=engineAddress(localEngines[key],network);
-    const revision=JSON.stringify([engine?.hash,network,model?.files,model?.projector,model?.profile]);
+    const revision=JSON.stringify([engine?.hash,network,model?.files,model?.projector,model?.profile,model?.profileMode]);
     if (!restart&&current?.child&&current.modelId===(model?.id||null)&&current.revision===revision) {
       if(current.state==='ready') return current;
       throw localError('Дождитесь запуска движка.',409);
@@ -349,6 +350,8 @@ export function createEngineRuntime({settings,app,launch=spawn,fetcher=fetch,pre
     }
     const conflict=reservedPort(app(),network.port);
     if (conflict && !(key==='ollama'&&conflict==='Ollama')) throw localError('Порт уже назначен сервису «'+conflict+'».',409);
+    if ((!current?.child||current.base!==base)&&!await portAvailable(network.host,network.port))
+      throw localError('Порт занят другим процессом. Остановите его или измените порт.',409);
     const prepared=prepareLaunch&&await prepareLaunch(key,model?{...model,bytes}:null,current?.child?current:null);
     if (prepared?.model)model=prepared.model;
     try {
@@ -361,7 +364,8 @@ export function createEngineRuntime({settings,app,launch=spawn,fetcher=fetch,pre
   async function spawnEngine(key,model,engine,exe,network,base,revision,prepared,slots) {
     const apiKey=key==='ollama'?null:randomBytes(32).toString('hex');
     const {args,cwd}=key==='ollama'?{args:['serve'],cwd:dirname(exe.path)}:llamaLaunchCommand(exe.path,model,engine,network,slots,apiKey);
-    const env=key==='ollama'?{OLLAMA_HOST:formatHost(network.host)+':'+network.port}:undefined;
+    const env=key==='ollama'?{OLLAMA_HOST:formatHost(network.host)+':'+network.port,
+      ...(ollamaDirectory?{OLLAMA_MODELS:await ollamaDirectory()}: {})}:undefined;
     const entry={state:'loading',base,apiKey,idle:model?.profile?.idle??0,leases:0,log:'',startupOutput:'',revision,
       startedAt:Date.now(),lastUsed:Date.now(),profile:model?.profile||{},forecast:prepared?.forecast,slotActions:!!slots,
       modelId:model?.id||null,error:null,paths:[...(model?.files||[]),...(model?.projector?[model.projector]:[])]};
@@ -410,6 +414,9 @@ export function createEngineRuntime({settings,app,launch=spawn,fetcher=fetch,pre
     logsError(key,error){ const entry=active(key);if (!entry?.child) entries.set(key,{...entry,state:'error',error:error.message}); },
     start:(key,model)=>serial(()=>start(key,model,true)),
     stop:key=>serial(()=>stop(key)),
+    stopModel:(key,id)=>serial(async()=>{
+      if(active(key)?.modelId===id&&active(key)?.child)await stop(key);
+    }),
     restart:(key,model)=>serial(()=>start(key,model,true,true)),
     async eraseSlots(key) {
       return serial(async()=>{
