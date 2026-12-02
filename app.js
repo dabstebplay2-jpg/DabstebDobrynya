@@ -12,6 +12,7 @@ import {localManagerUI} from './src/local-model-manager-ui.mjs';
 import {contextWindowUI} from './src/context-window-ui.mjs';
 import {diagnosticsUI} from './src/diagnostics-ui.mjs';
 import {createChatSaving} from './src/chat-saving.mjs';
+import {personalMemoryUI,rememberCommand} from './src/personal-memory-ui.mjs';
 
 (() => {
   'use strict';
@@ -38,6 +39,7 @@ import {createChatSaving} from './src/chat-saving.mjs';
     copy:'<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/>',
     retry:'<path d="M20 11a8 8 0 1 0-1.3 5M20 4v7h-7"/>',edit:'<path d="M12 20h9M16 3l5 5-12 12-6 1 1-6z"/>',
     power:'<path d="M12 3v8M6.4 5.7a8 8 0 1 0 11.2 0"/>',
+    clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
     stop:'<rect x="6" y="6" width="12" height="12" rx="2"/>',file:'<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6"/>',
     check:'<path d="M20 6 9 17l-5-5"/>', external:'<path d="M14 3h7v7m0-7-10 10M20 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5"/>',
     download:'<path d="M12 3v12m-5-5 5 5 5-5M4 17v4h16v-4"/>',
@@ -91,10 +93,14 @@ import {createChatSaving} from './src/chat-saving.mjs';
   const healthUI=diagnosticsUI({openHistory:()=>openSettings('diagnostics'),copy});
   async function api(path, opts={}) { const r = await fetch(path, opts); const data = await r.json(); if (!r.ok) throw Error(data.error || `HTTP ${r.status}`); return data; }
   const jsonOpts = (method, data) => ({ method, headers: {'Content-Type':'application/json'}, body:JSON.stringify(data) });
-  const workspace = workspaceUI({root:$('workspacePanel'),api,jsonOpts,toast,chatId:()=>state.chatId,
+  const savedChatId=()=>getChat()?.temporary?null:state.chatId;
+  const workspace = workspaceUI({root:$('workspacePanel'),api,jsonOpts,toast,chatId:savedChatId,
     ensureChat:()=>{createChat();return state.chatId;},esc,highlight:highlightCode,onChange:refreshWorkspaceUI});
   const localFolder = localFolderUI({root:$('localFolderPanel'),dialog:$('folderConsent'),
-    api,jsonOpts,toast,chatId:()=>state.chatId,ensureChat:()=>{createChat();return state.chatId;},saveChat:()=>persistChats([state.chatId]),onChange:renderOverview});
+    api,jsonOpts,toast,chatId:savedChatId,ensureChat:()=>{
+      if(getChat()?.temporary){toast('Подключение папки доступно в обычном чате.');return null;}
+      createChat();return state.chatId;
+    },saveChat:()=>persistChats([state.chatId]),onChange:renderOverview});
   const contextWindow=contextWindowUI({root:$('contextMeter'),onChange:renderOverview,read:()=>state.selected&&({...state.selected,
     busy:state.busy,chatId:state.chatId,draft:$('messageInput').value.trim(),searchMode:state.searchMode,
     canReset:(getChat()?.messages.length||0)>(getChat()?.contextStart||0),
@@ -113,18 +119,18 @@ import {createChatSaving} from './src/chat-saving.mjs';
       const chat=getChat();if(!chat||state.busy)return;
       chat.contextStart=chat.messages.length;
       closePopups(true);
-      try {await saveNow(chat.id);toast(historyWarning?'Контекст сеанса сброшен.':'Контекст сброшен. Сообщения сохранены в истории.');} catch {}
+      try {await saveNow(chat.id);toast(historyWarning||chat.temporary?'Контекст сеанса сброшен.':'Контекст сброшен. Сообщения сохранены в истории.');} catch {}
     }});
   async function persistChats(ids) {
     try {if(!historyWarning)await historySaving.save(ids);contextWindow.schedule();}
     catch(error) {toast(error.message);throw error;}
   }
   function saveNow(id) {
-    if(!historyWarning)historySaving.mark(id);
+    if(!historyWarning&&!state.chats.find(chat=>chat.id===id)?.temporary)historySaving.mark(id);
     return persistChats([id]);
   }
   function queueSave(id) {
-    if(historyWarning)return;
+    if(historyWarning||state.chats.find(chat=>chat.id===id)?.temporary)return;
     historySaving.mark(id);
     clearTimeout(saveTimer);
     saveTimer=setTimeout(()=>void persistChats().catch(()=>{}),620);
@@ -209,14 +215,16 @@ import {createChatSaving} from './src/chat-saving.mjs';
   function saveDraft() {
     chatDrafts.set(state.chatId, { text:$('messageInput').value, attachments:state.attachments });
   }
-  function createChat() {
+  function createChat(temporary=false) {
     if (!historyReady) {toast('Дождитесь загрузки истории.');return;}
     if (state.busy) { toast('Дождитесь завершения ответа или остановите генерацию.'); return; }
-    const c = {id:newId(),title:'Новый чат',messages:[],createdAt:Date.now(),updatedAt:Date.now(),selection:state.selected,searchMode:'auto',modelReasoning:!state.chatId?pendingReasoning:undefined};
+    const c = {id:newId(),title:temporary?'Временный чат':'Новый чат',messages:[],createdAt:Date.now(),updatedAt:Date.now(),selection:state.selected,searchMode:'auto',modelReasoning:!state.chatId?pendingReasoning:undefined,
+      ...(temporary?{temporary:true}:{})};
     state.chats.unshift(c);
     chooseChat(c.id);
     queueSave(c.id);
     $('messageInput').focus();
+    if(temporary)toast('Временный чат хранится в этой вкладке до её закрытия или обновления.');
   
     pendingReasoning={};
   }
@@ -249,14 +257,14 @@ import {createChatSaving} from './src/chat-saving.mjs';
   }
   function renderChats() {
     const list=$('chatList');list.replaceChildren();
-    const title=getChat()?.title||'Новый диалог';
-    $('activeChatTitle').textContent=title==='Новый чат'?'Новый диалог':title;
+    const activeChat=getChat(), title=activeChat?.title||'Новый диалог';
+    $('activeChatTitle').textContent=activeChat?.temporary?'Временный чат':title==='Новый чат'?'Новый диалог':title;
     $('activeChatTitle').title=title;
-    const ordered=[...state.chats].sort((a,b)=>(b.updatedAt||0)-(a.updatedAt||0));
+    const ordered=[...state.chats].sort((a,b)=>Number(!!b.temporary)-Number(!!a.temporary)||(b.updatedAt||0)-(a.updatedAt||0));
     if(!ordered.length){list.innerHTML='<div class="chat-empty">Здесь появятся ваши разговоры.</div>';return;}
     let lastGroup;
     for(const c of ordered){const row=document.createElement('div');row.className='chat-item'+(c.id===state.chatId?' active':'');
-      const group=chatGroup(c.updatedAt||c.createdAt);
+      const group=c.temporary?'В этой вкладке':chatGroup(c.updatedAt||c.createdAt);
       if (group!==lastGroup) {
         const caption=document.createElement('div');
         caption.className='chat-group';
@@ -288,7 +296,7 @@ import {createChatSaving} from './src/chat-saving.mjs';
         menu.hidePopover();
         if(state.busy){toast('Остановите генерацию перед изменением истории.');return;}
         if(!historySaving.isDeleting(c.id)&&!confirm(`Удалить чат «${c.title}»?`)) return;
-        if(historyWarning){removeChatFromView(c.id);return;}
+        if(historyWarning||c.temporary){removeChatFromView(c.id);return;}
         historySaving.mark(c.id,true);
         void persistChats([c.id]).catch(()=>{});
       };
@@ -1574,11 +1582,22 @@ function renderCurrentSettings() {
   async function sendMessage({retryIndex,edit}={}) {
     if(!historyReady){toast('Дождитесь загрузки истории.');return;}
     if(state.busy)return;
+    const input=$('messageInput'),text=input.value.trim();
+    let c=getChat();
+    const memory=!edit&&retryIndex===undefined&&rememberCommand(text);
+    if(memory) {
+      if(c?.temporary){toast('Память доступна в обычном чате.');return;}
+      if(state.attachments.length){toast('Команда памяти принимает только текст.');return;}
+      try {
+        await api('/api/memory',jsonOpts('POST',{action:'save',...memory,chatId:c?.id,projectId:workspace.context().projectId}));
+        if(input.value.trim()===text){input.value='';resizeInput();updateSendButton();}
+        toast('Запись сохранена в памяти.');
+      } catch(error) {toast(error.message);}
+      return;
+    }
     if(!state.selected){togglePopup('modelPopup');return;}
     if(memoryPending?.key===identity(state.selected)){toast('Дождитесь завершения операции с моделью.');return;}
     if((state.modelInfo||state.models.find(entry=>sameModel(entry,state.selected))?.record)?.capabilities?.text===false){toast("Для этой модели нужен отдельный API. Выберите текстовую модель в поле ввода.");return;}
-    const input=$('messageInput'),text=input.value.trim();
-    let c=getChat();
     if(c && historySaving.isDeleting(c.id)){toast('Дождитесь сохранения удаления диалога.');return;}
     if (edit) {
       const index=c?.messages.findIndex(m=>m.id===edit.id);
@@ -1614,7 +1633,7 @@ function renderCurrentSettings() {
     const payload={...state.selected,reasoningMode:modelProfile(state.selected).active.reasoningMode||'auto',
       reasoningChoice:chatReasoning()[identity(state.selected)]??null,searchMode:state.searchMode,searchProtocol:4,messages,
       timeZone:Intl.DateTimeFormat().resolvedOptions().timeZone,
-      chatId:c.id,workspace:workspace.context(),...(localFolderId?{localFolderId}:{})};
+      ...(c.temporary?{temporary:true}:{chatId:c.id,workspace:workspace.context(),...(localFolderId?{localFolderId}:{})})};
     const controller=state.controller;
     let savedContent='', checkpoint;
     const timer=setInterval(()=>{
@@ -1748,9 +1767,12 @@ function renderCurrentSettings() {
   const extensionSettings=createExtensionsUI($('extensionsPane'),{
     toast,context:()=>({models:currentModel(),chat:state.chatId,project:workspace.context().projectId})
   });
+  const personalMemory=personalMemoryUI($('memoryPane'),{api,jsonOpts,toast,
+    context:()=>({chatId:savedChatId(),projectId:workspace.context().projectId,temporary:getChat()?.temporary===true})});
   function openSettings(tab='general'){closePopups();const d=$('settingsModal');if(!d.open)d.showModal();chooseTab(tab);fillSettings();}
   function chooseTab(tab){if(tab!=='extensions'&&$('extensionsPane').classList.contains('hidden')===false&&!extensionSettings.canLeave())return;
     if(tab==='extensions')void extensionSettings.refresh();
+    if(tab==='memory')void personalMemory.refresh();
     document.querySelectorAll('[data-tab]').forEach(el=>el.classList.toggle('active',el.dataset.tab===tab));document.querySelectorAll('[data-pane]').forEach(el=>el.classList.toggle('hidden',el.dataset.pane!==tab));if(tab==='presets')renderPresetCatalog();}
   function fillSettings(){const cfg=state.config;if(!cfg)return; $('answerDepth').value=cfg.answerDepth||'balanced';
     $('generationStatsMode').value=generationMode();
@@ -1817,7 +1839,8 @@ function renderCurrentSettings() {
   }
   function showChatSearch(){const d=$('searchModal');d.showModal();$('searchChatsInput').value='';drawSearchResults();$('searchChatsInput').focus();}
   function drawSearchResults(){const q=$('searchChatsInput').value.trim().toLowerCase(),root=$('searchResults');root.replaceChildren();
-    const found=[...state.chats].sort((a,b)=>(b.updatedAt||0)-(a.updatedAt||0)).filter(c=>!q||(c.title||'').toLowerCase().includes(q)||c.messages.some(m=>m.content?.toLowerCase().includes(q))).slice(0,45);
+    const found=state.chats.filter(c=>!c.temporary&&(!q||(c.title||'').toLowerCase().includes(q)||c.messages.some(m=>m.content?.toLowerCase().includes(q))))
+      .sort((a,b)=>(b.updatedAt||0)-(a.updatedAt||0)).slice(0,45);
     if(!found.length){const el=document.createElement('p');el.className='chat-empty';el.textContent='Совпадений нет.';root.append(el);}
     for(const c of found){const b=document.createElement('button');b.className='search-result';const name=document.createElement('strong');name.textContent=c.title||'Новый чат';
       const sample=document.createElement('small');sample.textContent=(c.messages.find(m=>m.content?.toLowerCase().includes(q))?.content||c.messages.at(-1)?.content||'Пустой диалог').slice(0,200);
@@ -1883,7 +1906,7 @@ function renderCurrentSettings() {
   $('hideSidebar').onclick=()=>{localStorage.setItem('dd-sidebar-hidden','true');updateSidebar();$('openMobile').focus();};
   $('openMobile').onclick=openMobile;$('closeMobile').onclick=closeMobile;$('mobileShade').onclick=closeMobile;
   compactLayout.addEventListener('change',()=>{closeMobile();updateSidebar();});
-  $('newChat').onclick=createChat;$('focusSearch').onclick=showChatSearch;
+  $('newChat').onclick=()=>createChat();$('newTemporaryChat').onclick=()=>createChat(true);$('focusSearch').onclick=showChatSearch;
   $('renameChatForm').onsubmit=event=>{
     event.preventDefault();
     const name=$('renameChatInput').value.trim(), chat=state.chats.find(item=>item.id===event.currentTarget.dataset.id);
@@ -2064,7 +2087,7 @@ function renderCurrentSettings() {
       queryParam:$('searchQueryParam').value,resultsPath:$('searchResultsPath').value,titleField:$('searchTitleField').value,urlField:$('searchUrlField').value,snippetField:$('searchSnippetField').value};
     try{state.config=await api('/api/preferences',jsonOpts('PUT',{search}));updateSearchButton();toast('Настройки поиска сохранены.');}catch(e){toast(e.message);}
   };
-  $('exportChats').onclick=()=>{const file=new Blob([JSON.stringify({version:2,chats:state.chats},null,2)],{type:'application/json'}),url=URL.createObjectURL(file);
+  $('exportChats').onclick=()=>{const file=new Blob([JSON.stringify({version:2,chats:state.chats.filter(chat=>!chat.temporary)},null,2)],{type:'application/json'}),url=URL.createObjectURL(file);
     const a=document.createElement('a');a.href=url;a.download='aether-chats-'+new Date().toISOString().slice(0,10)+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
   $('importChats').onclick=()=>$('importInput').click();
   $('importInput').onchange=async e=>{const f=e.target.files?.[0];if(!f)return;try{const data=JSON.parse(await f.text()),imported=Array.isArray(data)?data:data.chats;

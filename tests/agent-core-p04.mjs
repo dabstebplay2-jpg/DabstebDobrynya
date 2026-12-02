@@ -11,6 +11,8 @@ import {storedSources} from '../src/evidence.mjs';
 import {adjudicateMarkdown} from '../src/research-answer.mjs';
 import {decodeResponseBlock,responseFenceClosed} from '../src/response-format.mjs';
 import {eventEvidence,eventRequest,researchClock,structuredEvents} from '../src/event-research.mjs';
+import {createPersonalMemory} from '../src/personal-memory.mjs';
+import {rememberCommand} from '../src/personal-memory-ui.mjs';
 
 const bind = server => new Promise(resolve => server.listen(0,'127.0.0.1',()=>resolve(server.address().port)));
 
@@ -177,6 +179,55 @@ test('event verification respects the supplied time zone and checks matching str
   assert.equal(eventEvidence('Moscow Developer Meetup starts December 3.',[{view:{events:[...cancelled,...moving]}}],'2026-12-02'),'conflicting');
   assert.equal(eventEvidence('Moscow Developer Meetup was cancelled.',[{view:{events:cancelled}}],'2026-12-02'),'');
   assert.equal(eventEvidence('Another event is open.',[{view:{events:cancelled}}],'2026-12-02'),'');
+});
+
+test('personal memory is opt-in, scoped, bounded, and respects temporary and external model choices',async()=>{
+  assert.deepEqual(rememberCommand('Запомни, что я предпочитаю бесплатные митапы'),{scope:'user',text:'я предпочитаю бесплатные митапы'});
+  assert.deepEqual(rememberCommand('/remember-project Conference context'),{scope:'project',text:'Conference context'});
+  assert.equal(rememberCommand('Can you remember what we discussed?'),null);
+  let saved;
+  const memory=createPersonalMemory(undefined,{persist:async value=>{saved=structuredClone(value);},
+    projectExists:(chatId,projectId)=>chatId==='chat-1'&&projectId==='project-1'});
+  await Promise.all([
+    memory.update({action:'save',scope:'user',text:'На конференциях интересуют воркшопы.'}),
+    memory.update({action:'save',scope:'project',chatId:'chat-1',projectId:'project-1',text:'Для конференций в проекте нужна запись доклада.'}),
+    memory.update({action:'save',scope:'user',text:'Предпочитаю тёмную тему.'})
+  ]);
+  assert.equal(memory.select('Подбери конференцию').length,0);
+  await memory.update({action:'preferences',enabled:true});
+  assert.equal(memory.select('Подбери конференцию').length,1);
+  assert.equal(memory.select('Подбери конференцию',{projectId:'project-1'}).length,2);
+  assert.equal(memory.select('Подбери конференцию',{projectId:'project-2'}).length,1);
+  assert.equal(memory.select('Подбери конференцию',{projectId:'project-1',temporary:true}).length,0);
+  assert.equal(memory.select('Подбери конференцию',{projectId:'project-1',external:true}).length,0);
+  await memory.update({action:'preferences',enabled:true,shareWithApi:true});
+  assert.equal(memory.select('Подбери конференцию',{external:true}).length,1);
+  const stored=createPersonalMemory(saved);
+  assert.equal(stored.select('Подбери конференцию',{projectId:'project-1'}).length,2);
+});
+
+test('saved memory reaches the chosen local model selectively and never enters a temporary turn',async t=>{
+  const dd=await fixture(t,(_request,res)=>plain(res,'Answer.'));
+  const memory=async body=>{
+    const response=await fetch(dd.base+'/api/memory',{method:body?'POST':'GET',body:body?JSON.stringify(body):undefined});
+    assert.equal(response.status,200);
+    return response.json();
+  };
+  await memory({action:'save',scope:'user',text:'For developer conferences I prefer free workshops.'});
+  await memory({action:'save',scope:'user',text:'I like potato soup.'});
+  assert.equal((await memory()).entries.length,2);
+  await memory({action:'preferences',enabled:true});
+  const ask=()=> 'Recommend developer conferences.';
+  await collect(dd.chat(ask(),{searchMode:'off'}));
+  assert.match(JSON.stringify(dd.requests.at(-1)),/free workshops/);
+  assert.doesNotMatch(JSON.stringify(dd.requests.at(-1)),/potato soup/);
+  await collect(dd.chat(ask(),{temporary:true,searchMode:'off',chatId:'temporary-hidden'}));
+  assert.doesNotMatch(JSON.stringify(dd.requests.at(-1)),/free workshops/);
+  const response=await fetch(dd.base+'/api/chats',{method:'PUT',body:JSON.stringify({chats:[
+    {id:'temporary-hidden',temporary:true,title:'Temporary',messages:[]}
+  ]})});
+  assert.equal(response.status,400);
+  assert.equal((await fetch(dd.base+'/api/chats').then(r=>r.json())).chats.length,0);
 });
 
 test('P04 shows an ordinary answer while the upstream response is still open with native tools available',{timeout:10000},async t=>{

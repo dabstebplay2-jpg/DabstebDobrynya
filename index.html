@@ -30,6 +30,7 @@
       </div>
       <div class="nav-actions">
         <button class="nav-button" id="newChat" title="Новый чат"><span data-icon="square-pen"></span><span class="side-text">Новый чат</span></button>
+        <button class="nav-button" id="newTemporaryChat" type="button" title="Временный чат" aria-label="Временный чат"><span data-icon="clock"></span><span class="side-text">Временный чат</span></button>
         <button class="nav-button" id="focusSearch" title="Поиск по чатам"><span data-icon="search"></span><span class="side-text">Поиск чатов</span></button>
       </div>
       <div class="chat-section side-text">
@@ -331,6 +332,7 @@
         <button class="settings-tab" data-tab="providers" title="Модели и API"><span data-icon="server"></span> Модели и API</button>
         <button class="settings-tab" data-tab="local-models" title="Локальные модели"><span data-icon="layers"></span> Локальные модели</button>
         <button class="settings-tab" data-tab="search" title="Поиск"><span data-icon="globe"></span> Поиск</button>
+        <button class="settings-tab" data-tab="memory" title="Память"><span data-icon="brain"></span> Память</button>
         <button class="settings-tab" data-tab="extensions" title="Инструменты"><span data-icon="code"></span> Инструменты</button>
         <button class="settings-tab" data-tab="workspace" title="Workspace и доступ"><span data-icon="folder"></span> Workspace и доступ</button>
         <button class="settings-tab" data-tab="diagnostics" title="Диагностика"><span data-icon="activity"></span> Диагностика</button>
@@ -366,6 +368,21 @@
           <div class="diagnostic-list" id="diagnosticHistory"></div>
         </section>
         <section class="settings-pane hidden" data-pane="extensions" id="extensionsPane"></section>
+        <section class="settings-pane hidden" data-pane="memory" id="memoryPane">
+          <h3>Память</h3>
+          <form id="memorySettings">
+            <label class="check-row"><input name="enabled" type="checkbox"><span>Использовать релевантные записи в ответах</span></label>
+            <label class="check-row"><input name="shareWithApi" type="checkbox"><span>Разрешить передачу выбранных записей внешней модели</span></label>
+            <button type="submit" class="button secondary">Сохранить настройки памяти</button>
+          </form>
+          <form id="memoryForm" class="provider-card">
+            <label class="field-label">Область<select id="memoryScope"><option value="user">Личная память</option><option value="project">Открытый проект</option></select></label>
+            <label class="field-label">Запись<textarea id="memoryText" required maxlength="800" rows="3"></textarea></label>
+            <div class="horizontal-actions"><button type="submit" class="button primary" id="memorySave">Добавить запись</button><button type="button" class="button secondary" id="memoryCancel" hidden>Отменить правку</button></div>
+          </form>
+          <p class="help" id="memoryStatus" role="status"></p>
+          <div id="memoryEntries"></div>
+        </section>
         <section class="settings-pane" data-pane="general">
           <h3>Основные параметры</h3><p class="help">Информация и переписки остаются на этом компьютере.</p>
           <label class="field-label">Глубина ответов <select id="answerDepth"><option value="balanced">По сложности задачи</option><option value="brief">Предпочитать краткость</option><option value="detailed">Больше деталей в сложных задачах</option></select></label>
