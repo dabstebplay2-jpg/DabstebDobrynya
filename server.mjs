@@ -47,6 +47,7 @@ import {localModelManager} from './src/local-model-manager.mjs';
 import {createPersonalMemory} from './src/personal-memory.mjs';
 import {decodeImageAttachment,imageFilePattern,imageService,imageSettings,publicImageSettings} from './src/image-providers.mjs';
 import {skillService} from './src/agent-skills.mjs';
+import {artifactIntent} from './src/artifact-formats.mjs';
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const baseSystem = (await readFile(join(ROOT,'prompts','base-system.md'),'utf8')).trim();
@@ -925,19 +926,22 @@ async function chatStream(req, res) {
       /папк|файл|директор|каталог|проект|исходник|структур|строк|код|текст|слов|\b(?:folder|directory|files?|repo|project|code|text|string)\b/iu.test(latestRequest));
   const chatProjects = chatId ? projects.filter(project=>project.chatId===chatId) : [];
   let activeProject = chatProjects.find(project=>project.id===input.workspace?.projectId) || chatProjects.at(-1);
+  const artifactType=artifactIntent(latestRequest);
   const workspaceEnabled = !folder && !!chatId && (!!activeProject || input.workspace?.enabled===true ||
+    !!artifactType ||
     /(?:проект|сайт|лендинг|веб-приложени|html|workspace|\bwebsite\b|\bweb app\b)/iu.test(latestRequest));
   const workspaceAvailable = workspaceEnabled && !intent.greeting && !unavailableStores.has('projects');
   const asksWorkspace = /(?:workspace|проект|сайт|страниц|лендинг|файл|предпросмотр|\b(?:files?|preview|project|website)\b|index\.|css\b|html\b|\.js\b)/iu;
   const creatingFile = /(?:создай|create|add)\b.*\bfile|\bcreate a file|создай.{0,50}файл/iu.test(latestRequest);
   let workspaceGoal = '';
   if (workspaceAvailable) {
-    if (/(?:создай|собери|сделай|create|build)/iu.test(latestRequest) &&
+    if (artifactType&&!activeProject) workspaceGoal='create';
+    else if (/(?:создай|собери|сделай|create|build)/iu.test(latestRequest) &&
         /(?:сайт|проект|лендинг|website|project)/iu.test(latestRequest) &&
         (!activeProject||/(?:новый|новую|new|создай|create)/iu.test(latestRequest))) workspaceGoal='create';
     else if (activeProject && /(?:удали|remove|delete)/iu.test(latestRequest) && /(?:файл|file|[.]\w+)/iu.test(latestRequest)) workspaceGoal='remove';
-    else if (activeProject && (creatingFile||/(?:измени|сделай|исправь|обнови|добавь|поменяй|change|edit|update|make)/iu.test(latestRequest)) &&
-        (asksWorkspace.test(latestRequest)||/(?:фон|цвет|кнопк|шрифт|дизайн|background|color|button)/iu.test(latestRequest)||
+    else if (activeProject && (artifactType||creatingFile||/(?:измени|сделай|исправь|обнови|добавь|поменяй|change|edit|update|make)/iu.test(latestRequest)) &&
+        (artifactType||asksWorkspace.test(latestRequest)||/(?:фон|цвет|кнопк|шрифт|дизайн|background|color|button)/iu.test(latestRequest)||
          input.workspace?.enabled===true)) workspaceGoal='write';
     else if (activeProject && /(?:перечисли.{0,45}файл|покажи дерево|\blist (?:the )?files)/iu.test(latestRequest)) workspaceGoal='list';
     else if (activeProject && /(?:прочитай.{0,45}файл|\bread (?:the )?file)/iu.test(latestRequest)) workspaceGoal='read';
@@ -1090,6 +1094,11 @@ async function chatStream(req, res) {
     folder && folderToolInstructions,
     folder && 'Подключённая папка доступна только для чтения. Если нужна запись, предложи скачиваемый файл и явно скажи, что папка не изменялась.',
     workspaceContext ? 'Перед записью существующего файла прочитай его. Для локальной правки большого файла используй workspace_read с offset и workspace_patch с уникальным исходным фрагментом. Подтверждай только сохранённые изменения.\nWorkspace: '+JSON.stringify(workspaceContext) : '',
+    workspaceAvailable&&artifactType&&{
+      document:'Создай или исправь редактируемый .md или .txt в Workspace. В панели пользователь может скачать DOCX или PDF.',
+      sheet:'Создай или исправь .csv в Workspace. Разделитель запятая, кавычки по CSV. В панели пользователь может скачать XLSX.',
+      slides:'Создай или исправь .slides.json в Workspace. Формат — JSON-массив объектов {"title":"Заголовок","body":"Текст слайда"}. В панели пользователь может скачать PPTX.'
+    }[artifactType],
     !modelDriven&&(available||contextSources.length) ? sourceGuide : '',
     savedOnly&&'Пользователь просит ответить по уже собранным данным. Используй только относящиеся к вопросу материалы и укажи, чего в них не хватает.',
     !intent.greeting && 'По запросу на график используй блок dabi-chart с JSON {"type":"bar","title":"Название","unit":"ед.","data":[{"label":"Категория","value":12}]}. Допустимы bar, line, pie. Для каждого скачиваемого файла используй отдельный закрытый блок dabi-file с JSON {"filename":"index.html","content":"..."}. Код в content экранируй как обычную JSON-строку. Файл доступен для скачивания, это не запись на диск. Для формул используй $...$ или $$...$$.'
@@ -2923,6 +2932,8 @@ async function route(req, res) {
     '/src/extensions-ui.mjs':['src/extensions-ui.mjs','text/javascript'],
     '/extensions.css':['extensions.css','text/css'],
     '/src/workspace-ui.mjs':['src/workspace-ui.mjs','text/javascript'],
+    '/src/artifact-formats.mjs':['src/artifact-formats.mjs','text/javascript'],
+    '/src/artifact-pdf.mjs':['src/artifact-pdf.mjs','text/javascript'],
     '/src/local-folder-ui.mjs':['src/local-folder-ui.mjs','text/javascript'], '/style.css': ['style.css', 'text/css'],
     '/src/chat-saving.mjs':['src/chat-saving.mjs','text/javascript'],
     '/src/personal-memory-ui.mjs':['src/personal-memory-ui.mjs','text/javascript'],
@@ -3028,6 +3039,20 @@ async function route(req, res) {
   if (req.method==='GET' && path==='/api/workspace/file') {
     const project = workspaceProject(url.searchParams.get('chatId'),url.searchParams.get('projectId'));
     return httpJson(res,200,projectFile(project,url.searchParams.get('path')));
+  }
+  if(req.method==='GET'&&path==='/api/workspace/artifact'){
+    const project=workspaceProject(url.searchParams.get('chatId'),url.searchParams.get('projectId'));
+    const file=projectFile(project,url.searchParams.get('path'));
+    const format=url.searchParams.get('format')||'source';
+    let bytes=Buffer.from(file.content),name=file.path.split('/').at(-1),type='application/octet-stream';
+    if(format!=='source'){
+      const {officeExport}=await import('./src/office-export.mjs');
+      try {({bytes,name,type}=officeExport(file,format));}
+      catch(error){throw err(error.message);}
+    }
+    res.writeHead(200,{'Content-Type':type,'Content-Length':bytes.byteLength,'Cache-Control':'no-store',
+      'Content-Disposition':"attachment; filename*=UTF-8''"+encodeURIComponent(name),'X-Content-Type-Options':'nosniff'});
+    return res.end(bytes);
   }
   if (req.method==='GET' && path==='/api/workspace/export') {
     const project = workspaceProject(url.searchParams.get('chatId'),url.searchParams.get('projectId'));

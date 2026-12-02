@@ -279,6 +279,13 @@
 .generated-image img { display:block; height:auto; max-height:min(480px,56svh); }
 .generated-image .horizontal-actions { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
 .generated-image .horizontal-actions :is(a,button) { width:auto; min-height:38px; aspect-ratio:auto; cursor:pointer; padding:6px 10px; white-space:nowrap; }
+.artifact-review { margin:8px 0; padding:9px; overflow:auto; border:1px solid var(--line); border-radius:9px; }
+.artifact-review summary { cursor:pointer; }
+.artifact-review :is(pre,p) { white-space:pre-wrap; overflow-wrap:anywhere; }
+.artifact-review pre { max-height:380px; overflow:auto; }
+.artifact-review table { border-collapse:collapse; margin-top:8px; }
+.artifact-review td { min-width:82px; padding:5px 8px; border:1px solid var(--line); }
+.artifact-review article { margin:8px 0; padding:10px; background:var(--surface2); border-radius:7px; }
 .answer-note,.error-text { width:fit-content; max-width:100%; border-radius:8px; }
 .compact-work {
   display:flex;

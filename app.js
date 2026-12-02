@@ -98,7 +98,10 @@ import {agentSkillsUI} from './src/agent-skills-ui.mjs';
   const jsonOpts = (method, data) => ({ method, headers: {'Content-Type':'application/json'}, body:JSON.stringify(data) });
   const savedChatId=()=>getChat()?.temporary?null:state.chatId;
   const workspace = workspaceUI({root:$('workspacePanel'),api,jsonOpts,toast,chatId:savedChatId,
-    ensureChat:()=>{createChat();return state.chatId;},esc,highlight:highlightCode,onChange:refreshWorkspaceUI});
+    ensureChat:()=>{
+      if(getChat()?.temporary){toast('Workspace доступен в обычном чате.');return null;}
+      createChat();return state.chatId;
+    },esc,highlight:highlightCode,onChange:refreshWorkspaceUI});
   const localFolder = localFolderUI({root:$('localFolderPanel'),dialog:$('folderConsent'),
     api,jsonOpts,toast,chatId:savedChatId,ensureChat:()=>{
       if(getChat()?.temporary){toast('Подключение папки доступно в обычном чате.');return null;}

@@ -1,3 +1,5 @@
+import {artifactKind,artifactTemplates,csvRows,slideRows} from './artifact-formats.mjs';
+
 export function workspaceUI({root,api,jsonOpts,toast,chatId,ensureChat,esc,highlight,onChange=()=>{}}) {
   const views = new Map(), actions = new Map(), openedFolders = new Map();
   const drafts = new Map(), pending = new Set();
@@ -27,6 +29,87 @@ export function workspaceUI({root,api,jsonOpts,toast,chatId,ensureChat,esc,highl
   }
   function exportUrl(projectId) {
     return '/api/workspace/export?'+parse(['chatId',chatId()],['projectId',projectId]);
+  }
+  function artifactUrl(projectId,path,format) {
+    return '/api/workspace/artifact?'+parse(['chatId',chatId()],['projectId',projectId],['path',path],['format',format]);
+  }
+  function download(blob,name) {
+    const url=URL.createObjectURL(blob),link=document.createElement('a');
+    link.href=url;link.download=name;link.click();
+    setTimeout(()=>URL.revokeObjectURL(url),30_000);
+  }
+  function artifactTools(project) {
+    const tools=document.createElement('div'),select=document.createElement('select');
+    tools.className='workspace-actions';
+    select.setAttribute('aria-label','Тип артефакта');
+    for(const [key,item] of Object.entries(artifactTemplates))select.add(new Option(item.label,key));
+    tools.append(select,button('Добавить артефакт',async()=>{
+      const {path,content,label}=artifactTemplates[select.value];
+      const existing=new Set(project?.files.map(file=>file.path.toLowerCase()));
+      const suffix=path.match(/(?:\.slides\.json|\.[^.]+)$/u)?.[0]||'';
+      const base=path.slice(0,path.length-suffix.length);
+      let candidate=path;
+      for(let number=2;existing.has(candidate.toLowerCase());number++)candidate=base+' '+number+suffix;
+      const result=await mutate(project?{action:'write',projectId:project.id,files:[{path:candidate,content}]}:
+        {action:'create',name:label,files:[{path:candidate,content}]});
+      if(result){log('write','Создан артефакт '+candidate);await choose({projectId:result.id,path:candidate,mode:'code'});}
+    }));
+    return tools;
+  }
+  function artifactDetails(project,file) {
+    const kind=artifactKind(file.path);
+    const actions=document.createElement('div');
+    actions.className='workspace-actions';
+    for(const format of ['source',...(kind==='document'?['docx','pdf']:kind==='sheet'?['xlsx']:kind==='slides'?['pptx']:[])]){
+      const action=button(format==='source'?'Скачать исходник':'Скачать '+format.toUpperCase(),async()=>{
+        action.disabled=true;
+        try {
+          const original=file.path.split('/').at(-1);
+          const filename=format==='source'?original:original.replace(/(?:\.slides\.json|\.[^.]+)$/iu,'')+'.'+format;
+          if(format==='pdf'){
+            const {makeDocumentPdf}=await import('./artifact-pdf.mjs');
+            download(await makeDocumentPdf(file.content),filename);
+          }else{
+            const response=await fetch(artifactUrl(project.id,file.path,format));
+            if(!response.ok)throw Error((await response.json()).error||'Не удалось скачать артефакт.');
+            download(await response.blob(),filename);
+          }
+        }catch(error){toast(error.message);}
+        finally{action.disabled=false;}
+      });
+      actions.append(action);
+    }
+    if(!kind)return actions;
+    const preview=document.createElement('details'),summary=document.createElement('summary');
+    preview.className='artifact-review';
+    summary.textContent='Предпросмотр';
+    preview.append(summary);
+    try {
+      if(kind==='document'){
+        const pre=document.createElement('pre');pre.textContent=file.content;preview.append(pre);
+      }else if(kind==='sheet'){
+        const rows=csvRows(file.content),table=document.createElement('table');
+        const body=table.createTBody();
+        for(const row of rows.slice(0,40)){
+          const tr=body.insertRow();
+          for(const cell of row.slice(0,12))tr.insertCell().textContent=cell;
+        }
+        preview.append(table);
+        if(rows.length>40||rows.some(row=>row.length>12)){
+          const note=document.createElement('p');note.className='help';note.textContent='Первые 40 строк и 12 столбцов.';preview.append(note);
+        }
+      }else{
+        for(const row of slideRows(file.content)){
+          const slide=document.createElement('article'),title=document.createElement('h4'),text=document.createElement('p');
+          title.textContent=row.title;text.textContent=row.body;slide.append(title,text);preview.append(slide);
+        }
+      }
+    }catch(error){
+      const note=document.createElement('p');note.className='error-text';note.textContent=error.message;preview.append(note);
+    }
+    const region=document.createDocumentFragment();
+    region.append(actions,preview);
+    return region;
   }
   function upsert(project) {
     const index = projects.findIndex(p=>p.id===project.id);
@@ -152,7 +235,7 @@ export function workspaceUI({root,api,jsonOpts,toast,chatId,ensureChat,esc,highl
       const result = await mutate({action:'write',projectId:project.id,files:[{path,content:''}]});
       if (result) { log('write','Создан файл '+path); await choose({path,mode:'code'}); }
     }));
-    body.append(tools,tree(project));
+    body.append(tools,artifactTools(project),tree(project));
     if (project.trash.length) {
       const trash=document.createElement('details');
       trash.className='workspace-trash';
@@ -181,7 +264,7 @@ export function workspaceUI({root,api,jsonOpts,toast,chatId,ensureChat,esc,highl
     editor.className='workspace-editor';
     const overlay=document.createElement('pre'), textarea=document.createElement('textarea');
     overlay.setAttribute('aria-hidden','true');
-    textarea.setAttribute('aria-label','Код файла '+file.path);
+    textarea.setAttribute('aria-label','Текст файла '+file.path);
     textarea.setAttribute('wrap','off');
     textarea.spellcheck=false;
     textarea.value=savedDraft?.text??file.content;
@@ -223,7 +306,7 @@ export function workspaceUI({root,api,jsonOpts,toast,chatId,ensureChat,esc,highl
       }
     }));
     editor.append(overlay,textarea);
-    body.append(editor,actions);
+    body.append(editor,actions,artifactDetails(project,file));
     return body;
   }
   function previewPanel(project) {
@@ -325,7 +408,7 @@ export function workspaceUI({root,api,jsonOpts,toast,chatId,ensureChat,esc,highl
       const note=document.createElement('p');
       note.className='help';
       note.textContent='Создайте проект здесь или попросите модель в чате.';
-      root.append(note);
+      root.append(note,artifactTools());
     } else {
       const controls=document.createElement('div');
       controls.className='workspace-switch workspace-actions';
