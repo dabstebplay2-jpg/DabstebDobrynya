@@ -542,7 +542,7 @@ test('HTTP handler, DTR and external model exchange work together without a sock
   history.chats[0].messages.push({id:'private',role:'assistant',content:'Private analysis',localFolderAnswer:true});
   assert.equal((await call('PUT','/api/chats',history)).status,200);
   const saved = JSON.parse(await readFile(join(copy,'data','chats.json'),'utf8'));
-  assert.equal(saved[0].messages[1].localFolderAnswer,true);
+  assert.equal(saved.records.find(row=>row.id==='one').chat.messages[1].localFolderAnswer,true);
   const plain = await call('POST','/api/chat',{chatId:'one',kind:'api',providerId:'example',model:'test',
     messages:[{role:'user',content:'Старое сообщение.'},{role:'assistant',content:'Private analysis'},
       {role:'user',content:'Привет'}]});

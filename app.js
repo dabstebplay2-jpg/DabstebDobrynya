@@ -11,6 +11,7 @@ import { localFolderUI } from './src/local-folder-ui.mjs';
 import {localManagerUI} from './src/local-model-manager-ui.mjs';
 import {contextWindowUI} from './src/context-window-ui.mjs';
 import {diagnosticsUI} from './src/diagnostics-ui.mjs';
+import {createChatSaving} from './src/chat-saving.mjs';
 
 (() => {
   'use strict';
@@ -65,7 +66,26 @@ import {diagnosticsUI} from './src/diagnostics-ui.mjs';
   let accent=localStorage.getItem('dd-accent')==='blue'?'blue':'lavender';
   const getChat = () => state.chats.find(c => c.id === state.chatId);
   const newId = () => crypto.randomUUID();
-  let saving = Promise.resolve(), saveTimer = 0, toastTimer = 0, renderPending = false;
+  let saveTimer = 0, toastTimer = 0, renderPending = false, historyReady = false;
+  let historyWarning = '';
+  function removeChatFromView(id) {
+    state.chats=state.chats.filter(chat=>chat.id!==id);
+    if(state.chatId===id)chooseChat(state.chats[0]?.id||null);
+    chatDrafts.delete(id);
+    renderChats();
+  }
+  const historySaving=createChatSaving({
+    findChat:id=>state.chats.find(chat=>chat.id===id), operationId:newId,
+    async send(body) {
+      const response=await fetch('/api/chats',{method:'PATCH',headers:{'Content-Type':'application/json'},body});
+      const data=await response.json();
+      if(!response.ok) throw Object.assign(Error(data.error||'Ошибка сохранения переписки'),{
+        status:response.status,code:data.code,chatId:data.chatId
+      });
+      return data;
+    },
+    onRemoved:removeChatFromView
+  });
   function toast(s) { const t=$('toast'); t.textContent=s; t.classList.remove('hidden'); clearTimeout(toastTimer); toastTimer=setTimeout(()=>t.classList.add('hidden'),4400); }
   const healthUI=diagnosticsUI({openHistory:()=>openSettings('diagnostics'),copy});
   async function api(path, opts={}) { const r = await fetch(path, opts); const data = await r.json(); if (!r.ok) throw Error(data.error || `HTTP ${r.status}`); return data; }
@@ -73,7 +93,7 @@ import {diagnosticsUI} from './src/diagnostics-ui.mjs';
   const workspace = workspaceUI({root:$('workspacePanel'),api,jsonOpts,toast,chatId:()=>state.chatId,
     ensureChat:()=>{createChat();return state.chatId;},esc,highlight:highlightCode,onChange:refreshWorkspaceUI});
   const localFolder = localFolderUI({root:$('localFolderPanel'),dialog:$('folderConsent'),
-    api,jsonOpts,toast,chatId:()=>state.chatId,ensureChat:()=>{createChat();return state.chatId;},saveChat:saveNow,onChange:renderOverview});
+    api,jsonOpts,toast,chatId:()=>state.chatId,ensureChat:()=>{createChat();return state.chatId;},saveChat:()=>persistChats([state.chatId]),onChange:renderOverview});
   const contextWindow=contextWindowUI({root:$('contextMeter'),onChange:renderOverview,read:()=>state.selected&&({...state.selected,
     busy:state.busy,chatId:state.chatId,draft:$('messageInput').value.trim(),searchMode:state.searchMode,
     canReset:(getChat()?.messages.length||0)>(getChat()?.contextStart||0),
@@ -92,17 +112,22 @@ import {diagnosticsUI} from './src/diagnostics-ui.mjs';
       const chat=getChat();if(!chat||state.busy)return;
       chat.contextStart=chat.messages.length;
       closePopups(true);
-      try {await saveNow();toast('Контекст сброшен. Сообщения сохранены в истории.');} catch {}
+      try {await saveNow(chat.id);toast(historyWarning?'Контекст сеанса сброшен.':'Контекст сброшен. Сообщения сохранены в истории.');} catch {}
     }});
-  async function saveNow() {
-    clearTimeout(saveTimer);
-    // Use a snapshot to avoid mutated shared state during an in-flight write.
-    const snapshot = JSON.stringify({ chats: state.chats });
-    saving = saving.catch(()=>{}).then(async()=> { const r=await fetch('/api/chats', { method:'PUT',headers:{'Content-Type':'application/json'},body:snapshot });
-      if(!r.ok) throw Error((await r.json()).error || 'Ошибка сохранения переписки'); });
-    try { await saving; contextWindow.schedule(); } catch(e) {toast(e.message);} return saving;
+  async function persistChats(ids) {
+    try {if(!historyWarning)await historySaving.save(ids);contextWindow.schedule();}
+    catch(error) {toast(error.message);throw error;}
   }
-  function queueSave() { clearTimeout(saveTimer); saveTimer=setTimeout(()=>void saveNow().catch(()=>{}), 620); }
+  function saveNow(id) {
+    if(!historyWarning)historySaving.mark(id);
+    return persistChats([id]);
+  }
+  function queueSave(id) {
+    if(historyWarning)return;
+    historySaving.mark(id);
+    clearTimeout(saveTimer);
+    saveTimer=setTimeout(()=>void persistChats().catch(()=>{}),620);
+  }
   function currentModel() { return state.selected?.model || ''; }
   function updateTheme() {
     if (!['system','dark','light'].includes(state.theme)) state.theme='dark';
@@ -184,11 +209,12 @@ import {diagnosticsUI} from './src/diagnostics-ui.mjs';
     chatDrafts.set(state.chatId, { text:$('messageInput').value, attachments:state.attachments });
   }
   function createChat() {
+    if (!historyReady) {toast('Дождитесь загрузки истории.');return;}
     if (state.busy) { toast('Дождитесь завершения ответа или остановите генерацию.'); return; }
     const c = {id:newId(),title:'Новый чат',messages:[],createdAt:Date.now(),updatedAt:Date.now(),selection:state.selected,searchMode:'auto',modelReasoning:!state.chatId?pendingReasoning:undefined};
     state.chats.unshift(c);
     chooseChat(c.id);
-    queueSave();
+    queueSave(c.id);
     $('messageInput').focus();
   
     pendingReasoning={};
@@ -260,10 +286,10 @@ import {diagnosticsUI} from './src/diagnostics-ui.mjs';
       menu.lastElementChild.onclick=()=>{
         menu.hidePopover();
         if(state.busy){toast('Остановите генерацию перед изменением истории.');return;}
-        if(!confirm(`Удалить чат «${c.title}»?`)) return;
-        state.chats=state.chats.filter(x=>x.id!==c.id);
-        if(state.chatId===c.id)chooseChat(state.chats[0]?.id||null);
-        chatDrafts.delete(c.id);renderChats();queueSave();
+        if(!historySaving.isDeleting(c.id)&&!confirm(`Удалить чат «${c.title}»?`)) return;
+        if(historyWarning){removeChatFromView(c.id);return;}
+        historySaving.mark(c.id,true);
+        void persistChats([c.id]).catch(()=>{});
       };
       row.append(button,more,menu);list.append(row);
     }
@@ -487,7 +513,8 @@ import {diagnosticsUI} from './src/diagnostics-ui.mjs';
     const {kind,model,providerId}=sel;
     state.selected={kind,model,...(providerId?{providerId}:{})};
     localStorage.setItem(selectionKey,JSON.stringify(state.selected));
-    if(getChat()){getChat().selection=state.selected;queueSave();}
+    const chat=getChat();
+    if(chat){chat.selection=state.selected;queueSave(chat.id);}
     closePopups();renderModels();$('modelTrigger').focus();
     await loadModes();
   }
@@ -503,7 +530,8 @@ import {diagnosticsUI} from './src/diagnostics-ui.mjs';
       const key=identity(sel), values=chatReasoning(), saved=values[key];
       if (saved && info.reasoning?.supported!==null && !validReasoningChoice(saved,info.reasoning)) {
         delete values[key];
-        if (getChat()) queueSave();
+        const chat=getChat();
+        if (chat) queueSave(chat.id);
         toast('Сохранённый режим мышления недоступен. Действуют настройки модели.');
       } else if (!saved && info.reasoning?.supported!==null &&
           !validReasoningChoice(cleanReasoningChoice(modelProfile(sel).active),info.reasoning)) {
@@ -701,7 +729,7 @@ import {diagnosticsUI} from './src/diagnostics-ui.mjs';
     else delete values[key];
     if (chat) {
       chat.modelReasoning=values;
-      void saveNow().catch(()=>{});
+      void saveNow(chat.id).catch(()=>{});
     } else pendingReasoning=values;
     renderCurrentSettings();
     const root=$(focusArea);
@@ -732,7 +760,7 @@ import {diagnosticsUI} from './src/diagnostics-ui.mjs';
         if (!chat) return;
         chat.showReasoning=show.checked;
         renderConversation();
-        void saveNow().catch(()=>{});
+        void saveNow(chat.id).catch(()=>{});
       };
       visibility.append(show,' Показывать полученные рассуждения');
       details.append(heading,choices,visibility);
@@ -887,7 +915,7 @@ function renderCurrentSettings() {
         input.min = spec.min;
         input.max = spec.max;
         input.step = spec.step===1?'1':'any';
-        input.placeholder = 'По умолчанию';
+        input.placeholder = spec.defaultValue == null ? 'По умолчанию' : String(spec.defaultValue);
         input.value = draft.values[spec.key]??'';
       }
       input.oninput = change;
@@ -1324,7 +1352,8 @@ function renderCurrentSettings() {
       const firstReceivedMs=message.generationStats?.firstReceivedMs;
       message.generationStats={...message.generationStats,firstVisibleMs,
         ...(Number.isFinite(firstReceivedMs)?{renderLagMs:Math.max(0,firstVisibleMs-firstReceivedMs)}:{})};
-      if (!live) void saveNow().catch(()=>{});
+      const chat=getChat();
+      if (!live && chat) void saveNow(chat.id).catch(()=>{});
     }
     updateGenerationStats(article,message);
     const media = article.querySelector('[data-stream-media]');
@@ -1470,11 +1499,13 @@ function renderCurrentSettings() {
     return messages;
   }
   async function sendMessage({retryIndex,edit}={}) {
+    if(!historyReady){toast('Дождитесь загрузки истории.');return;}
     if(state.busy)return;
     if(!state.selected){togglePopup('modelPopup');return;}
     if((state.modelInfo||state.models.find(entry=>sameModel(entry,state.selected))?.record)?.capabilities?.text===false){toast("Для этой модели нужен отдельный API. Выберите текстовую модель в поле ввода.");return;}
     const input=$('messageInput'),text=input.value.trim();
     let c=getChat();
+    if(c && historySaving.isDeleting(c.id)){toast('Дождитесь сохранения удаления диалога.');return;}
     if (edit) {
       const index=c?.messages.findIndex(m=>m.id===edit.id);
       if (!(index>=0)) return;
@@ -1504,6 +1535,7 @@ function renderCurrentSettings() {
     responseClocks.set(assistant,performance.now());
     if (localFolderId) assistant.localFolderAnswer=true;
     c.messages.push(assistant);
+    void saveNow(c.id).catch(()=>{});
     state.busy=true;state.streamingId=assistant.id;state.status='Ожидание ответа…';state.controller=new AbortController();contextWindow.schedule();updateSendButton();renderChats();renderConversation();
     const payload={...state.selected,reasoningMode:modelProfile(state.selected).active.reasoningMode||'auto',
       reasoningChoice:chatReasoning()[identity(state.selected)]??null,searchMode:state.searchMode,searchProtocol:4,messages,
@@ -1512,8 +1544,8 @@ function renderCurrentSettings() {
     let savedContent='', checkpoint;
     const timer=setInterval(()=>{
       if(!checkpoint&&assistant.content&&assistant.content!==savedContent){
-        savedContent=assistant.content;
-        checkpoint=saveNow().catch(()=>{}).finally(()=>{checkpoint=null;});
+        const content=assistant.content;
+        checkpoint=saveNow(c.id).then(()=>{savedContent=content;}).catch(()=>{}).finally(()=>{checkpoint=null;});
       }
       if (generationMode()!=='hidden' && !document.hidden) {
         updateStatsClock($('conversation').querySelector('[data-id="'+assistant.id+'"]'),assistant);
@@ -1620,7 +1652,7 @@ function renderCurrentSettings() {
       localFolder.closeConsent();
       for (const close of approvals.values()) close();
       settleWork(assistant);
-      state.busy=false;state.streamingId=null;state.controller=null;state.status='';c.updatedAt=Date.now();contextWindow.finish();updateSendButton();renderChats();patchStreamingMessage(assistant,false);void saveNow().catch(()=>{});
+      state.busy=false;state.streamingId=null;state.controller=null;state.status='';c.updatedAt=Date.now();contextWindow.finish();updateSendButton();renderChats();patchStreamingMessage(assistant,false);void saveNow(c.id).catch(()=>{});
       if(payload.kind==='ollama')void refreshOllama();
       else if(state.config?.localModels?.some(model=>model.id===payload.providerId))void loadModes();
     }
@@ -1717,9 +1749,20 @@ function renderCurrentSettings() {
   async function init(){updateTheme();updateMascot();updateSidebar();
     try{
       const [cfg,history]=await Promise.all([api('/api/config'),api('/api/chats')]);state.config=cfg;state.chats=history.chats||[];
+      historyWarning=history.storageWarning||'';
+      if(historyWarning)toast(historyWarning);
+      historySaving.load(history.revisions||{});
       updateSearchButton();
       // Миграция переписок предыдущей двухфайловой версии без потери старых чатов.
-      if(!state.chats.length){const old=JSON.parse(localStorage.getItem('ai-chat-lite-chats-v1')||'[]');if(Array.isArray(old)&&old.length){state.chats=old.map(c=>({...c,messages:(c.messages||[]).map(m=>({...m,id:m.id||newId(),attachments:[]}))}));await saveNow();toast('Переписки из предыдущей версии импортированы.');}}
+      if(history.canImportLegacy && !state.chats.length) {
+        const old=JSON.parse(localStorage.getItem('ai-chat-lite-chats-v1')||'[]');
+        if(Array.isArray(old)&&old.length) {
+          state.chats=old.map(c=>({...c,messages:(c.messages||[]).map(m=>({...m,id:m.id||newId(),attachments:[]}))}));
+          for (const chat of state.chats) historySaving.mark(chat.id);
+          try {await persistChats();toast('Переписки из предыдущей версии импортированы.');}
+          catch {} // Keep the original localStorage for a later attempt.
+        }
+      }
       const legacySearchMode = localStorage.getItem('aether-search-mode');
       for (const chat of state.chats) {
         if (!chat.searchMode) chat.searchMode=['on','off'].includes(legacySearchMode)?legacySearchMode:'auto';
@@ -1730,7 +1773,9 @@ function renderCurrentSettings() {
           settleWork(message);
         }
       }
-      state.chatId=state.chats[0]?.id||null;
+      historyReady=true;
+      const latest=state.chats.reduce((first,chat)=>!first||(chat.updatedAt||0)>(first.updatedAt||0)?chat:first,null);
+      state.chatId=latest?.id||null;
       state.selected=getChat()?.selection||null;
       state.searchMode=displayMode(getChat()?.searchMode);
       renderChats();renderConversation();updateSearchButton();
@@ -1766,7 +1811,7 @@ function renderCurrentSettings() {
     const name=$('renameChatInput').value.trim(), chat=state.chats.find(item=>item.id===event.currentTarget.dataset.id);
     if (!chat||!name||state.busy) return;
     chat.title=name;chat.updatedAt=Date.now();
-    $('renameChatModal').close();renderChats();queueSave();
+    $('renameChatModal').close();renderChats();queueSave(chat.id);
     $('chatList').querySelector('button[aria-current]')?.focus();
   };
   $('modelTrigger').onclick=()=>togglePopup('modelPopup');
@@ -1844,7 +1889,7 @@ function renderCurrentSettings() {
     state.searchMode=state.searchMode==='off'?'auto':'off';
     updateSearchButton();
     const chat=getChat();
-    if(chat){chat.searchMode=state.searchMode;queueSave();}
+    if(chat){chat.searchMode=state.searchMode;queueSave(chat.id);}
   };
   $('attachButton').onclick=()=>{closePopups(true);$('fileInput').click();};
   $('fileInput').onchange=e=>{void addFiles(e.target.files);e.target.value='';};
@@ -1944,8 +1989,9 @@ function renderCurrentSettings() {
   $('importInput').onchange=async e=>{const f=e.target.files?.[0];if(!f)return;try{const data=JSON.parse(await f.text()),imported=Array.isArray(data)?data:data.chats;
     if(!Array.isArray(imported)||!imported.every(c=>c.id&&Array.isArray(c.messages)))throw Error('Файл не содержит корректной истории чатов.');
     if(!confirm(`Импортировать ${imported.length} чатов? Существующие диалоги сохранятся.`))return;
-    const ids=new Set(state.chats.map(c=>c.id));for(const c of imported){const copy={...c,id:ids.has(c.id)?newId():c.id};state.chats.push(copy);ids.add(copy.id);}
-    await saveNow();renderEverything();toast('Чаты импортированы.');
+    const ids=new Set(state.chats.map(c=>c.id)), importedIds=[];
+    for(const c of imported){const copy={...c,id:ids.has(c.id)?newId():c.id};state.chats.push(copy);ids.add(copy.id);importedIds.push(copy.id);historySaving.mark(copy.id);}
+    await persistChats(importedIds);renderEverything();toast('Чаты импортированы.');
   }catch(error){toast(error.message);}finally{e.target.value='';}};
   updateSearchButton();updateSendButton();void init();
 })();

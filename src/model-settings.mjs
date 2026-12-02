@@ -15,6 +15,8 @@ const sampling = [
 const geminiFields = {temperature:'temperature',top_p:'topP',top_k:'topK'};
 
 export const settingsKey = (kind, id, model) => JSON.stringify([kind,id||'',model]);
+export const defaultGenerationTimeout = provider =>
+  ['ollama','llamacpp'].includes(adapterFor(provider))?600:provider?.timeoutSeconds||300;
 
 export function modelSettingsSchema(provider, info) {
   if (info.capabilities?.text===false) return [];
@@ -37,6 +39,8 @@ export function modelSettingsSchema(provider, info) {
   if (info.reasoning?.modes.length>1) {
     fields.push({key:'reasoningMode',label:'Уровень / политика мышления по умолчанию',choices:[...info.reasoning.modes,...(info.reasoning.automatic?['dabi_auto']:[])],defaultValue:'auto'});
   }
+  fields.push(field('generationTimeoutSeconds','Тайм-аут генерации, с',1,1800,1,defaultGenerationTimeout(provider)),
+    field('streamIdleSeconds','Пауза потока, с (0 — выкл.)',0,1800,1,0));
   if (info.reasoning?.adaptive) {
     fields.push({key:'thinkingMode',label:'Адаптивное мышление по умолчанию',choices:['auto','adaptive',...(info.reasoning.off?['none']:[])],defaultValue:'auto'});
   }

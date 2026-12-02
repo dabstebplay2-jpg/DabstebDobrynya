@@ -358,7 +358,9 @@ test('managed chat accounts for every model call and always settles its task',{t
       {id:'old',role:'assistant',content:'Old history'},
       {id:'new',role:'assistant',content:'New reply',generationStats:stats}
     ]}]});
-    const [oldReply,newReply]=(await f.apiJson('/api/chats')).chats[0].messages;
+    const {chats}=await f.apiJson('/api/chats');
+    const [oldReply,newReply]=chats.find(chat=>chat.id==='history').messages;
+    assert.ok(chats.some(chat=>chat.id==='disconnect'));
     assert.equal(oldReply.generationStats,undefined);
     assert.equal(newReply.generationStats.clientTotalMs,8500);
     assert.equal(newReply.generationStats.calls[0].usage.output,undefined);

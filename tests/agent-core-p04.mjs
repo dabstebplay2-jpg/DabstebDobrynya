@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {cp,mkdir,mkdtemp,rm,writeFile} from 'node:fs/promises';
+import {cp,mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -13,10 +13,14 @@ import {decodeResponseBlock,responseFenceClosed} from '../src/response-format.mj
 
 const bind = server => new Promise(resolve => server.listen(0,'127.0.0.1',()=>resolve(server.address().port)));
 
-async function fixture(t,model,{results=[],provider={},search={},...config}={}) {
+async function fixture(t,model,{results=[],provider={},search={},stores={},...config}={}) {
   const requests=[];
   const queries=[];
   const backend=createServer(async (req,res)=>{
+    if(req.url==='/api/show'){
+      res.setHeader('Content-Type','application/json');
+      return res.end(JSON.stringify({capabilities:['completion']}));
+    }
     if(req.url==='/search'||req.url?.startsWith('/search?')){
       queries.push(new URL(req.url,'http://fixture').searchParams.get('q'));
       res.setHeader('Content-Type','application/json');
@@ -40,7 +44,9 @@ async function fixture(t,model,{results=[],provider={},search={},...config}={}) 
   });
   await Promise.all(['server.mjs','src','prompts'].map(name=>cp(new URL('../'+name,import.meta.url),join(root,name),{recursive:true})));
   await mkdir(join(root,'data'));
+  await Promise.all(Object.entries(stores).map(([name,value])=>writeFile(join(root,'data',name+'.json'),value)));
   await writeFile(join(root,'data','config.json'),JSON.stringify({
+    ollamaUrl:origin,
     providers:[{id:'fixture',name:'OpenAI-compatible fixture',adapter:'openai',baseUrl:origin+'/v1',
       models:['fixture'],timeoutSeconds:8,...provider}],
     search:{enabled:true,readPages:false,adapter:'searxng',url:origin,maxQueries:3,...search},...config
@@ -59,7 +65,7 @@ async function fixture(t,model,{results=[],provider={},search={},...config}={}) 
       body:JSON.stringify({kind:'api',model:'fixture',providerId:'fixture',searchProtocol:4,searchMode:'auto',
         messages:typeof messages==='string'?[{role:'user',content:messages}]:messages,...options})});
   }
-  return {base,requests,queries,chat};
+  return {base,requests,queries,chat,root};
 }
 
 const packet=(res,delta,finish_reason=null)=>res.write('data: '+JSON.stringify({choices:[{index:0,delta,finish_reason}]})+'\n\n');
@@ -87,6 +93,51 @@ async function* packets(response) {
   }
   if(buffer.trim())yield JSON.parse(buffer);
 }
+
+test('damaged optional stores leave the selected LLM usable and preserve the original files', async t=>{
+  const stores={chats:'{"version":1',projects:'{}',tasks:'[{"id":"invalid"}]',diagnostics:'[',extensions:'{',
+    'local-models':'{'};
+  const dd=await fixture(t,(_request,res)=>plain(res,'Here is an HTML draft you can use.'),{stores});
+  const history=await fetch(dd.base+'/api/chats').then(response=>response.json());
+  assert.match(history.storageWarning,/История недоступна/u);
+  assert.equal(history.canImportLegacy,false);
+  assert.equal((await fetch(dd.base+'/api/chats',{method:'PATCH',body:'{}'})).status,503);
+  assert.equal((await fetch(dd.base+'/api/workspace?chatId=example')).status,503);
+  const events=await collect(dd.chat('Draft a page for this project.',{
+    chatId:'example',task:{userId:'example-user',replyId:'example-reply'},workspace:{enabled:true}
+  }));
+  assert.match(events.filter(event=>event.type==='delta').map(event=>event.text).join(''),/HTML draft/);
+  assert.match(events.filter(event=>event.type==='warning').map(event=>event.text).join(' '),/История.*задач.*Workspace/u);
+  assert.equal(events.at(-1).type,'done');
+  assert.equal(events.at(-1).partial,true);
+  assert.equal(dd.requests.length,1);
+  assert.equal(dd.requests[0].tools,undefined);
+  for(const [name,value] of Object.entries(stores)) assert.equal(await readFile(join(dd.root,'data',name+'.json'),'utf8'),value);
+});
+
+test('ordinary streaming still works with a damaged task store', async t=>{
+  const dd=await fixture(t,(_request,res)=>plain(res,'The model remains available.'),{stores:{tasks:'['}});
+  const events=await collect(dd.chat('Explain what a compiler does.',{chatId:'example',searchMode:'off'}));
+  assert.match(events.filter(event=>event.type==='delta').map(event=>event.text).join(''),/remains available/);
+  assert.equal(events.at(-1).type,'done');
+  assert.equal(events.at(-1).partial,undefined);
+  assert.equal(await readFile(join(dd.root,'data','tasks.json'),'utf8'),'[');
+});
+
+test('minimal mode preserves the Ollama model request and streams native NDJSON', async t=>{
+  const dd=await fixture(t,(_request,res)=>{
+    res.setHeader('Content-Type','application/x-ndjson');
+    res.write(JSON.stringify({message:{content:'Local answer'},done:false})+'\n');
+    res.end(JSON.stringify({done:true,done_reason:'stop'})+'\n');
+  },{stores:{projects:'{'}});
+  const events=await collect(dd.chat('Draft a page.',{kind:'ollama',providerId:undefined,
+    chatId:'example',searchMode:'off',workspace:{enabled:true}}));
+  assert.equal(dd.requests.length,1);
+  assert.equal(typeof dd.requests[0].options.num_predict,'number');
+  assert.equal(dd.requests[0].tools,undefined);
+  assert.equal(events.filter(event=>event.type==='delta').map(event=>event.text).join(''),'Local answer');
+  assert.equal(events.at(-1).partial,true);
+});
 
 test('P04 shows an ordinary answer while the upstream response is still open with native tools available',{timeout:10000},async t=>{
   let finish;
