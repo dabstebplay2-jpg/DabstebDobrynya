@@ -102,11 +102,11 @@ export function executionSandbox(directory,{enabled=()=>false}={}) {
     if(cached&&Date.now()-checkedAt<5000)return cached;
     checkedAt=Date.now();
     cached=Promise.all([
-      command(['info','--format','{{.OSType}} {{.MemoryLimit}} {{.SwapLimit}} {{.PidsLimit}}']),
+      command(['info','--format','{{.OSType}} {{.MemoryLimit}} {{.SwapLimit}} {{.PidsLimit}} {{.CPUCfsQuota}}']),
       command(['image','inspect','--format','{{json .}}',image])
     ]).then(([engine,record])=>{
       const inspected=JSON.parse(record.stdout);
-      if(engine.stdout.trim()!=='linux true true true'||inspected.Os!=='linux'||
+      if(engine.stdout.trim()!=='linux true true true true'||inspected.Os!=='linux'||
         inspected.Config?.Labels?.['org.dabstebdobrynya.execution']!=='1'||
         Object.keys(inspected.Config?.Volumes||{}).length||!/^sha256:[a-f\d]{64}$/u.test(inspected.Id))throw unavailable;
       return inspected.Id;
