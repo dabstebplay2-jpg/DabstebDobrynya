@@ -1277,6 +1277,7 @@ function renderCurrentSettings() {
         </details>
         <div data-execution-runs></div>
         <div class="message-content" data-live-content><div data-stream-text></div><div data-stream-media></div></div>
+        <div data-artifact-files></div>
         <details class="response-sources" data-keep="sources" ${openDetails.has(m.id+':sources')?'open':''} hidden>
           <summary><span></span>${icon('chevron-down')}</summary><div data-source-groups></div>
         </details>
@@ -1474,6 +1475,14 @@ function renderCurrentSettings() {
     }
     updateGenerationStats(article,message);
     updateExecutionRuns(article,message,live);
+    const files=article.querySelector('[data-artifact-files]');
+    if(files.items!==message.artifacts){
+      files.items=message.artifacts;
+      files.innerHTML=artifactCards(message.artifacts);
+      for(const button of files.querySelectorAll('[data-file-project]'))button.onclick=()=>{
+        setContext('workspace');workspace.openProject(button.dataset.fileProject);
+      };
+    }
     const media = article.querySelector('[data-stream-media]');
     if (media.items !== message.media) {
       media.innerHTML = message.localFolderAnswer ? '' : (message.media || []).map(mediaMarkup).join('');
@@ -1541,7 +1550,6 @@ function renderCurrentSettings() {
     root.innerHTML=(message.executionRuns||[]).map(run=>{
       const state=run.state==='running'&&!live?'cancelled':run.state;
       const label=run.code?'Выполнение Python':'Файлы Python';
-      const downloads=(run.files||[]).filter(file=>/^\/api\/execution\/files\/[\w-]{1,80}\/[a-f\d-]{36}$/u.test(file.href));
       const streams=[['STDOUT',run.stdout],['STDERR',run.stderr]].filter(([,text])=>text);
       const metadata=[states[state],Number.isInteger(run.exitCode)?'код '+run.exitCode:null,
         run.durationMs>=0?(run.durationMs/1000).toLocaleString('ru-RU',{maximumFractionDigits:2})+' с':null].filter(Boolean).join(' · ');
@@ -1549,14 +1557,19 @@ function renderCurrentSettings() {
         <summary>${icon('code')} ${label}<small>${esc(metadata)}</small>${icon('chevron-down')}</summary>
         ${run.code?`<button class="button secondary small" type="button" data-copy-execution="${esc(run.id)}">Копировать код</button><pre tabindex="0">${esc(run.code)}</pre>`:''}
         ${streams.map(([name,text])=>`<div class="execution-output"><strong>${name}</strong><pre tabindex="0">${esc(text)}</pre></div>`).join('')}
-        ${run.truncated?'<p class="help">Вывод сокращён.</p>':''}</details>
-        ${downloads.length?`<div class="msg-files">${downloads.map(file=>`<a class="file-tile" href="${esc(file.href)}" download>${icon('file')}
-          <span title="${esc(file.name)}">${esc(file.name)} <small>· ${new Intl.NumberFormat('ru-RU').format(file.size)} Б · Скачать</small></span></a>`).join('')}</div>`:''}`;
+        ${run.truncated?'<p class="help">Вывод сокращён.</p>':''}</details>${artifactCards(run.files)}`;
     }).join('');
     for(const button of root.querySelectorAll('[data-copy-execution]'))button.onclick=()=>{
       const run=message.executionRuns.find(item=>item.id===button.dataset.copyExecution);
       if(run?.code)void copy(run.code);
     };
+  }
+  function artifactCards(files=[]){
+    const downloads=files.filter(file=>/^\/api\/execution\/files\/[\w-]{1,80}\/[a-f\d-]{36}$/u.test(file?.href));
+    if(!downloads.length)return '';
+    return `<div class="msg-files">${downloads.map(file=>`<div class="file-artifact"><a class="file-tile" href="${esc(file.href)}" download>${icon('file')}
+      <span title="${esc(file.name)}">${esc(file.name)} <small>· ${new Intl.NumberFormat('ru-RU').format(file.size)} Б · Скачать</small></span></a>
+      ${file.projectId?`<button class="button secondary small" type="button" data-file-project="${esc(file.projectId)}">Открыть в артефактах</button>`:''}</div>`).join('')}</div>`;
   }
   function requestRender() {
     if (renderPending) return;
@@ -1788,6 +1801,10 @@ function renderCurrentSettings() {
             void saveNow(c.id).catch(()=>{});
             break;
           }
+          case 'artifact':
+            assistant.artifacts=[...(assistant.artifacts||[]).filter(file=>file.href!==packet.file.href),packet.file].slice(-16);
+            void saveNow(c.id).catch(()=>{});
+            break;
           case 'research_metrics':
             assistant.generationStats=cleanGenerationStats({...assistant.generationStats,search:{...assistant.generationStats.search,...packet}});
             break;

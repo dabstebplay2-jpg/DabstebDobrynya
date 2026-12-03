@@ -45,7 +45,8 @@ import { localFolders, localFolderPermission, folderRecipient, folderToolInstruc
 import { pickLocalFolder } from './src/local-folder-fs.mjs';
 import {localModelManager} from './src/local-model-manager.mjs';
 import {createPersonalMemory,memoryTools} from './src/personal-memory.mjs';
-import {cleanExecutionRuns,executionSandbox,sandboxFilePath} from './src/execution-sandbox.mjs';
+import {artifactCard,cleanExecutionRuns,executionSandbox,sandboxFilePath} from './src/execution-sandbox.mjs';
+import {chatArtifactTool,makeChatArtifact} from './src/chat-artifact.mjs';
 import {decodeImageAttachment,imageFilePattern,imageService,imageSettings,publicImageSettings} from './src/image-providers.mjs';
 import {skillService} from './src/agent-skills.mjs';
 import {artifactIntent} from './src/artifact-formats.mjs';
@@ -203,6 +204,7 @@ function normalizeChat(c) {
       sources: m.citationFormat === 1 ? storedSources(m.sources) : Array.isArray(m.sources) ? m.sources : [],
       citationFormat: m.citationFormat === 1 ? 1 : undefined,
       ...(m.role==='assistant'&&Array.isArray(m.executionRuns)?{executionRuns:cleanExecutionRuns(m.executionRuns,c.id)}:{}),
+      ...(m.role==='assistant'&&Array.isArray(m.artifacts)?{artifacts:m.artifacts.slice(-16).map(file=>artifactCard(file,c.id)).filter(Boolean)}:{}),
       media: (Array.isArray(m.media)?m.media:[]).filter(x=>x?.kind==='image'&&typeof x.url==='string'&&
         (x.generated===true?imageFilePattern.exec(x.url)?.[1]===c.id:typeof x.sourceUrl==='string')).slice(0,6)
         .map(x=>({id:safeText(x.id,100),kind:'image',url:safeText(x.url,1100),sourceUrl:safeText(x.sourceUrl,1100),
@@ -943,21 +945,23 @@ async function chatStream(req, res) {
   const chatProjects = chatId ? projects.filter(project=>project.chatId===chatId) : [];
   let activeProject = chatProjects.find(project=>project.id===input.workspace?.projectId) || chatProjects.at(-1);
   const artifactType=artifactIntent(latestRequest);
+  const artifactAllowed=!!chatId&&!folder&&!intent.greeting&&selected.capabilities.tools!==false&&modelDriven;
+  const artifactInWorkspace=!!artifactType&&(!artifactAllowed||input.workspace?.enabled===true);
   const workspaceEnabled = !folder && !!chatId && (!!activeProject || input.workspace?.enabled===true ||
-    !!artifactType ||
+    artifactInWorkspace ||
     /(?:проект|сайт|лендинг|веб-приложени|html|workspace|\bwebsite\b|\bweb app\b)/iu.test(latestRequest));
   const workspaceAvailable = workspaceEnabled && !intent.greeting && !unavailableStores.has('projects');
   const asksWorkspace = /(?:workspace|проект|сайт|страниц|лендинг|файл|предпросмотр|\b(?:files?|preview|project|website)\b|index\.|css\b|html\b|\.js\b)/iu;
   const creatingFile = /(?:создай|create|add)\b.*\bfile|\bcreate a file|создай.{0,50}файл/iu.test(latestRequest);
   let workspaceGoal = '';
   if (workspaceAvailable) {
-    if (artifactType&&!activeProject) workspaceGoal='create';
+    if (artifactInWorkspace&&!activeProject) workspaceGoal='create';
     else if (/(?:создай|собери|сделай|create|build)/iu.test(latestRequest) &&
         /(?:сайт|проект|лендинг|website|project)/iu.test(latestRequest) &&
         (!activeProject||/(?:новый|новую|new|создай|create)/iu.test(latestRequest))) workspaceGoal='create';
     else if (activeProject && /(?:удали|remove|delete)/iu.test(latestRequest) && /(?:файл|file|[.]\w+)/iu.test(latestRequest)) workspaceGoal='remove';
-    else if (activeProject && (artifactType||creatingFile||/(?:измени|сделай|исправь|обнови|добавь|поменяй|change|edit|update|make)/iu.test(latestRequest)) &&
-        (artifactType||asksWorkspace.test(latestRequest)||/(?:фон|цвет|кнопк|шрифт|дизайн|background|color|button)/iu.test(latestRequest)||
+    else if (activeProject && (artifactInWorkspace||creatingFile||/(?:измени|сделай|исправь|обнови|добавь|поменяй|change|edit|update|make)/iu.test(latestRequest)) &&
+        (artifactInWorkspace||asksWorkspace.test(latestRequest)||/(?:фон|цвет|кнопк|шрифт|дизайн|background|color|button)/iu.test(latestRequest)||
          input.workspace?.enabled===true)) workspaceGoal='write';
     else if (activeProject && /(?:перечисли.{0,45}файл|покажи дерево|\blist (?:the )?files)/iu.test(latestRequest)) workspaceGoal='list';
     else if (activeProject && /(?:прочитай.{0,45}файл|\bread (?:the )?file)/iu.test(latestRequest)) workspaceGoal='read';
@@ -1125,7 +1129,9 @@ async function chatStream(req, res) {
     folder && folderToolInstructions,
     folder && 'Подключённая папка доступна только для чтения. Если нужна запись, предложи скачиваемый файл и явно скажи, что папка не изменялась.',
     workspaceContext ? 'Перед записью существующего файла прочитай его. Для локальной правки большого файла используй workspace_read с offset и workspace_patch с уникальным исходным фрагментом. Подтверждай только сохранённые изменения.\nWorkspace: '+JSON.stringify(workspaceContext) : '',
-    workspaceAvailable&&artifactType&&{
+    artifactAllowed&&'Когда требуется готовый скачиваемый файл, используй artifact_create или выгрузи результат Python, если он доступен. '+
+      'Для документа Office передавай один исходный текст или используй существующий файл Workspace. Подтверждай готовность только по результату инструмента.',
+    workspaceAvailable&&artifactInWorkspace&&{
       document:'Создай или исправь редактируемый .md или .txt в Workspace. В панели пользователь может скачать DOCX или PDF.',
       sheet:'Создай или исправь .csv в Workspace. Разделитель запятая, кавычки по CSV. В панели пользователь может скачать XLSX.',
       slides:'Создай или исправь .slides.json в Workspace. Формат — JSON-массив объектов {"title":"Заголовок","body":"Текст слайда"}. В панели пользователь может скачать PPTX.'
@@ -2060,6 +2066,7 @@ async function chatStream(req, res) {
   if (customTools.length) permissions.add('extensions.http');
   if (memoryEntries.length) permissions.add('memory.chat');
   if(executionAllowed)permissions.add('execution.chat');
+  if(artifactAllowed)permissions.add('artifact.chat');
   if (selected.capabilities.tools===false&&extensions.canUse(extensionContext)) {
     emit(res,{type:'warning',text:'Выбранная модель не поддерживает вызов зарегистрированных инструментов.'});
   }
@@ -2244,6 +2251,15 @@ async function chatStream(req, res) {
     ...skillEntries,
     ...memoryEntries,
     ...executionEntries,
+    {name:'artifact_create',permission:'artifact.chat',scope:'chat',mutates:true,available:()=>artifactAllowed,
+      describe:()=>chatArtifactTool,async run(args){
+        const {name,bytes}=await makeChatArtifact(args,path=>projectFile(workspaceProject(chatId,activeProject?.id),path));
+        requestSignal.throwIfAborted();
+        const file=await sandbox.saveFile(chatId,name,bytes);
+        if(args.workspacePath&&activeProject?.id)file.projectId=activeProject.id;
+        emit(res,{type:'artifact',file});
+        return {file};
+      }},
     {name:'web_search',permission:'web.search',available:()=>webV2?!managedSearchStarted&&!!managedPlan?.initial.length:!searchUnavailable&&queriesUsed<budget,
       describe:()=>searchTool(budget-queriesUsed,modelDriven),run:webV2?managedSearch:executeSearch},
     {name:'image_search',permission:'web.search',available:()=>!searchUnavailable&&queriesUsed<budget&&searchSettings.adapter==='searxng',
@@ -2380,6 +2396,7 @@ async function chatStream(req, res) {
   });
 
   const mutations=new Set([...workspaceEntries,...customTools,...memoryEntries].filter(entry=>entry.mutates).map(entry=>entry.name));
+  if(artifactAllowed)mutations.add('artifact_create');
   if(executionAllowed){mutations.add('python_execute');mutations.add('execution_files');}
   async function invokeTool(call,offered) {
     requestSignal.throwIfAborted();
@@ -2689,7 +2706,7 @@ async function chatStream(req, res) {
         if (signal.aborted) throw signal.reason;
         throw e;
       }
-      if(!answer.calls.length&&(answer.rawDsml||answer.finishReason==='tool_calls'||hasTools&&answer.rawToolMarkup)&&
+      if(!answer.calls.length&&(answer.rawDsml||answer.finishReason==='tool_calls'||hasTools&&answer.rawToolMarkup&&!answer.content.trim())&&
         answer.finishReason!=='length'){
         rawCallUnresolved=true;
         const message='Провайдер передал некорректный вызов инструмента. Операция не выполнена.';

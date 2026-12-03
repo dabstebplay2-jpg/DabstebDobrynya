@@ -33,6 +33,9 @@ const flags=['--pull=never','--rm','--interactive','--network=none','--read-only
   '--env=OMP_NUM_THREADS=1','--env=PYTHONUTF8=1','--env=PYTHONDONTWRITEBYTECODE=1'];
 
 export const sandboxFilePath=/^\/api\/execution\/files\/([\w-]{1,80})\/([a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})$/u;
+export const artifactCard=(file,chatId)=>name(file?.name)&&Number.isSafeInteger(file.size)&&file.size>=0&&
+  file.size<=transferLimit&&sandboxFilePath.exec(file.href)?.[1]===chatId ?
+  {name:file.name,size:file.size,href:file.href,...(id(file.projectId)?{projectId:file.projectId}:{})}:null;
 
 export function cleanExecutionRuns(raw,chatId) {
   if(!Array.isArray(raw))return [];
@@ -41,8 +44,7 @@ export function cleanExecutionRuns(raw,chatId) {
     stdout:typeof run.stdout==='string'?run.stdout.slice(0,outputLimit):'',stderr:typeof run.stderr==='string'?run.stderr.slice(0,outputLimit):'',
     exitCode:[0,1].includes(run.exitCode)?run.exitCode:null,durationMs:Number.isInteger(run.durationMs)?Math.max(0,Math.min(run.durationMs,120000)):0,
     truncated:run.truncated===true,
-    files:Array.isArray(run.files)?run.files.slice(0,8).filter(file=>name(file?.name)&&Number.isSafeInteger(file.size)&&
-      file.size>=0&&file.size<=transferLimit&&sandboxFilePath.exec(file.href)?.[1]===chatId):[]}));
+    files:Array.isArray(run.files)?run.files.slice(0,8).map(file=>artifactCard(file,chatId)).filter(Boolean):[]}));
 }
 
 function worker(child,broken) {
@@ -201,6 +203,12 @@ export function executionSandbox(directory,{enabled=()=>false}={}) {
     const result=await session.worker.send({action:'export',name:filename});
     const bytes=typeof result.data==='string'?Buffer.from(result.data,'base64'):null;
     if(!bytes||bytes.length>transferLimit)throw protocolError();
+    return saveFile(chatId,filename,bytes);
+  }
+  async function saveFile(chatId,filename,bytes){
+    if(!id(chatId)||!name(filename)||!Buffer.isBuffer(bytes)||bytes.length>transferLimit){
+      throw failure('EXECUTION_FILE','Проверьте имя и размер выходного файла.');
+    }
     const folder=join(directory,chatId), fileId=randomUUID();
     const stored=join(folder,fileId+'.bin');
     await mkdir(folder,{recursive:true});
@@ -232,7 +240,7 @@ export function executionSandbox(directory,{enabled=()=>false}={}) {
           .map(({name,bytes})=>({name,bytes})):[]};
     });
   }
-  return {status,run,file,
+  return {status,run,file,saveFile,
     inputs:(chatId,attachments,signal)=>transact(chatId,signal,(session,active)=>importAttachments(session,attachments,active)),
     export:(chatId,filename,signal)=>transact(chatId,signal,session=>exportFile(chatId,session,filename)),
     cancel:chatId=>sessions.has(chatId)?close(sessions.get(chatId)):Promise.resolve(true),

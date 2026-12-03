@@ -124,6 +124,27 @@ test('HTTP tool loop returns a real Python artifact and downloads its persisted 
   assert.equal(await fetch(dd.base+file.href).then(response=>response.text()),'проверено');
 });
 
+test('a normal chat delivers the requested DOCX without asking the user to export from Workspace',async t=>{
+  const dd=await fixture(t,(request,res)=>{
+    const result=request.messages.findLast(row=>row.role==='tool');
+    if(result){plain(res,JSON.parse(result.content).ok?'Документ готов.':'Документ не создан.');return;}
+    assert.ok(request.tools?.some(row=>row.function.name==='artifact_create'));
+    toolCall(res,'docx','artifact_create',JSON.stringify({name:'Протокол.docx',format:'docx',content:'# Итоги\n\nСогласовано.'}));
+  });
+  await mkdir(join(dd.root,'vendor'));
+  await cp(new URL('../vendor/fflate.mjs',import.meta.url),join(dd.root,'vendor','fflate.mjs'));
+  const events=await collect(dd.chat('Создай документ DOCX.',{chatId:'documents',searchMode:'off'}));
+  const card=events.find(event=>event.type==='artifact').file;
+  const response=await fetch(dd.base+card.href);
+  assert.ok(response.ok);
+  const bytes=new Uint8Array(await response.arrayBuffer());
+  assert.equal(bytes.length,card.size);
+  const {unzipSync,strFromU8}=await import('../vendor/fflate.mjs');
+  const content=strFromU8(unzipSync(bytes)['word/document.xml']);
+  assert.match(content,/Согласовано/u);
+  assert.ok(events.some(row=>row.type==='done'&&!row.partial));
+});
+
 test('damaged optional stores leave the selected LLM usable and preserve the original files', async t=>{
   const stores={chats:'{"version":1',projects:'{}',tasks:'[{"id":"invalid"}]',diagnostics:'[',extensions:'{',
     'local-models':'{'};
@@ -428,7 +449,7 @@ test('P04 greeting, no-search and streamed HTML keep tool markup and tagged reas
   const visible=html.filter(row=>row.type==='delta').map(row=>row.text).join('');
   assert.match(visible,/<main>Hello<\/main>/u);
   assert.doesNotMatch(visible,/opaque reasoning|private|tool_call/u);
-  assert.equal(dd.requests[1].tools,undefined);
+  assert.deepEqual(dd.requests[1].tools?.map(row=>row.function.name),['artifact_create']);
   assert.ok(html.some(event=>event.type==='done'&&!event.partial));
   assert.deepEqual(dd.queries,[]);
 });
