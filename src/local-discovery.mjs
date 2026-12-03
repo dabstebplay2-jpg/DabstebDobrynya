@@ -6,7 +6,7 @@ import {basename, dirname, join, parse, resolve} from 'node:path';
 import {setImmediate as yieldTurn} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
 import {promisify} from 'node:util';
-import {checkedPath, ggufMetadata, localError, safeComponent, samePath, siblingsFor} from './local-weights.mjs';
+import {checkedPath, ggufMetadata, ggufSet, localError, safeComponent, samePath, sha256File, siblingsFor} from './local-weights.mjs';
 
 const exec = promisify(execFile);
 const windows = process.platform === 'win32';
@@ -102,13 +102,19 @@ async function cacheBlob(cacheRoot,path) {
   return (await checkedPath(actual).catch(()=>null))?.path??null;
 }
 
-export async function inspectDiscoveredFile(candidate,signal) {
+export async function inspectDiscoveredFile(candidate,signal,metadataCache) {
   const info=await checkedPath(candidate.path);
   const slices=candidate.alias?siblingsFor(candidate.alias):siblingsFor(info.path);
   if(candidate.alias&&slices.length>1)throw localError('Составной набор из кеша HF требует локальной папки со всеми частями.');
   const files=await Promise.all((candidate.alias?[info.path]:slices).map(async path=>checkedPath(path)));
-  const meta=await ggufMetadata(files[0].path,signal);
-  if(meta.shards>1&&meta.shards!==files.length)throw localError('В наборе отсутствуют части GGUF.');
+  const identity=files.map(file=>file.inode?file.device+':'+file.inode:keyOf(file.path)).join(';');
+  const stamp=files.map(file=>file.size+':'+file.mtime).join(';');
+  const cached=metadataCache?.get(identity);
+  const meta=cached?.stamp===stamp?cached.meta:await ggufSet(files.map(file=>file.path),signal);
+  if(metadataCache&&cached?.stamp!==stamp){
+    if(metadataCache.size>=1024)metadataCache.delete(metadataCache.keys().next().value);
+    metadataCache.set(identity,{stamp,meta});
+  }
   const projectorPaths=[];
   if (meta.architecture !== 'clip' && !candidate.alias && !candidate.ollamaId) {
     const dir=await opendir(dirname(files[0].path)).catch(()=>null);
@@ -127,33 +133,59 @@ export async function inspectDiscoveredFile(candidate,signal) {
     }
   }
   projectorPaths.sort((a,b)=>a.localeCompare(b));
-  return {...candidate,path:files[0].path,meta,files:files.map(file=>file.path),
+  return {...candidate,path:files[0].path,meta,files:files.map(file=>file.path),...(files.every(file=>file.inode)?{identity}:{}),
     name:meta.name||basename(candidate.alias||candidate.path),bytes:files.reduce((total,file)=>total+file.size,0),projectorPaths};
 }
 
 export function createModelDiscovery({inspect=inspectDiscoveredFile,decorate=row=>row,maxFiles=450000,maxDirectories=90000,maxResults=600}={}) {
+  const metadataCache=new Map();
   let current;
-  async function run(job,roots,manifestRows) {
+  async function run(job,roots,manifestRows,excluded) {
     const signal=job.controller.signal, visited=new Set(), candidates=new Set();
-    function stopAtLimit() {
+    const hashes=new Map();
+    let fileTarget=maxFiles,directoryTarget=maxDirectories,resultTarget=maxResults;
+    const reached=()=>job.files>=fileTarget||job.directories>=directoryTarget||job.results.length>=resultTarget;
+    async function checkpoint() {
       signal.throwIfAborted();
-      return job.files>=maxFiles || job.directories>=maxDirectories || job.results.length>=maxResults;
+      if(reached()&&job.state==='running')job.state='limited';
+      if(job.state==='running')return;
+      const release=Promise.withResolvers();
+      job.release=release.resolve;
+      await release.promise;
+      job.release=null;
+      signal.throwIfAborted();
+      if(reached()){
+        fileTarget=job.files+maxFiles;directoryTarget=job.directories+maxDirectories;resultTarget=job.results.length+maxResults;
+      }
     }
     async function add(candidate) {
       const paths=candidate.ollamaId||candidate.alias?[candidate.path]:siblingsFor(candidate.path);
       const key=keyOf(paths[0]);
       if(candidates.has(key)||projectorName.test(basename(candidate.alias||candidate.path)))return;
       candidates.add(key);
-      const inspected=await inspect({...candidate,path:paths[0]},signal).catch(error=>{
+      const inspected=await inspect({...candidate,path:paths[0]},signal,metadataCache).catch(error=>{
         signal.throwIfAborted();
         return {...candidate,name:basename(candidate.alias||candidate.path),status:'invalid',error:error.status?error.message:'Файл недоступен.'};
       });
       signal.throwIfAborted();
+      if(inspected.meta?.name&&inspected.files?.length){
+        const sameShape=job.results.filter(row=>row.meta?.name===inspected.meta.name&&row.bytes===inspected.bytes&&
+          row.meta.architecture===inspected.meta.architecture&&row.files?.length===inspected.files.length);
+        if(sameShape.length&&!sameShape.some(row=>inspected.identity&&row.identity===inspected.identity)){
+          const hash=async row=>{
+            if(!hashes.has(row.path))hashes.set(row.path,Promise.all(row.files.map(file=>sha256File(file,signal)))
+              .then(values=>values.join(':')).catch(error=>{signal.throwIfAborted();return null;}));
+            return hashes.get(row.path);
+          };
+          inspected.contentHash=await hash(inspected);
+          for(const row of sameShape)row.contentHash=await hash(row);
+        }
+      }
       if(inspected.meta?.architecture!=='clip')job.results.push(decorate({...inspected,key:String(job.results.length+1)},job.results));
     }
     try {
       for (const row of await manifestRows(signal)) {
-        if(stopAtLimit())break;
+        if(reached()||job.state!=='running')await checkpoint();
         job.directory=row.path?dirname(row.path):row.root;
         job.files++;
         if(row.path)await add(row);
@@ -162,7 +194,9 @@ export function createModelDiscovery({inspect=inspectDiscoveredFile,decorate=row
       }
       for (const root of roots) {
         const queue=[root.path];
-        while(queue.length&&!stopAtLimit()) {
+        while(queue.length) {
+          signal.throwIfAborted();
+          if(reached()||job.state!=='running')await checkpoint();
           const directory=queue.pop();
           const checked=await checkedPath(directory,true).catch(()=>null);
           if(!checked){job.skipped++;continue;}
@@ -175,11 +209,12 @@ export function createModelDiscovery({inspect=inspectDiscoveredFile,decorate=row
           if(!dir){job.skipped++;continue;}
           try {
             for await(const entry of dir) {
-              if(stopAtLimit())break;
-              if(!safeComponent(entry.name)||entry.name.startsWith('.'))continue;
+              signal.throwIfAborted();
+              if(reached()||job.state!=='running')await checkpoint();
+              if(!safeComponent(entry.name)||root.quick&&entry.name.startsWith('.'))continue;
               const path=join(checked.path,entry.name);
               if(entry.isDirectory()) {
-                if(!systemDirectory.test(entry.name))queue.push(path);
+                if(!excluded.has(entry.name.toLowerCase())&&!(root.quick&&systemDirectory.test(entry.name)))queue.push(path);
                 else job.skipped++;
                 continue;
               }
@@ -204,7 +239,8 @@ export function createModelDiscovery({inspect=inspectDiscoveredFile,decorate=row
           await yieldTurn();
         }
       }
-      job.state=stopAtLimit()?'limited':'done';
+      signal.throwIfAborted();
+      job.state='done';
     } catch (error) {
       job.state=signal.aborted?'cancelled':'error';
       if(!signal.aborted)job.error='Не удалось завершить поиск. Проверьте доступность выбранных папок.';
@@ -212,12 +248,12 @@ export function createModelDiscovery({inspect=inspectDiscoveredFile,decorate=row
   }
   return {
     active:()=>current?.state==='running',
-    start(roots,manifestRows=async()=>[]) {
-      if(current?.state==='running')throw localError('Поиск уже выполняется.',409);
+    start(roots,manifestRows=async()=>[],excluded=new Set()) {
+      if(current&&!current.finished)throw localError('Текущий поиск ещё не завершён.',409);
       current={id:randomUUID(),state:'running',controller:new AbortController(),started:Date.now(),
         files:0,directories:0,skipped:0,results:[],directory:''};
       const job=current;
-      void yieldTurn().then(()=>run(job,roots,manifestRows));
+      void yieldTurn().then(()=>run(job,roots,manifestRows,excluded));
       return {id:job.id};
     },
     view(includeResults=true) {
@@ -227,7 +263,16 @@ export function createModelDiscovery({inspect=inspectDiscoveredFile,decorate=row
         ...(includeResults?{results:results.slice()}: {})};
     },
     stop(id) {
-      if(current&&current.id===id&&current.state==='running')current.controller.abort();
+      if(current&&current.id===id&&!current.finished){current.controller.abort();current.release?.();}
+    },
+    pause(id) {
+      if(current?.id!==id||current.state!=='running')throw localError('Активный поиск не найден.',409);
+      current.state='paused';
+    },
+    resume(id) {
+      if(current?.id!==id||!['paused','limited'].includes(current.state))throw localError('Поиск уже завершён или выполняется.',409);
+      current.state='running';
+      current.release?.();
     },
     candidate(id,key) {
       return current?.id===id?current.results.find(row=>row.key===key):null;

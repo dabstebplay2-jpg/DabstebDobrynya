@@ -43,7 +43,7 @@ export async function checkedPath(raw, directory=false) {
     const actual=shortName?await lstat(canonical):null;
     if(!actual||actual.dev!==status.dev||actual.ino!==status.ino)throw localError('Путь перенаправлен в другое расположение.');
   }
-  return {path:canonical,size:status.size,links:status.nlink,mtime:status.mtimeMs};
+  return {path:canonical,size:status.size,links:status.nlink,mtime:status.mtimeMs,device:status.dev,inode:status.ino};
 }
 
 export async function scanGguf(root,{limit=300,depth=5}={}) {
@@ -85,6 +85,12 @@ const formats={0:'F32',1:'F16',2:'Q4_0',3:'Q4_1',7:'Q8_0',8:'Q5_0',9:'Q5_1',10:'
   11:'Q3_K_S',12:'Q3_K_M',13:'Q3_K_L',14:'Q4_K_S',15:'Q4_K_M',16:'Q5_K_S',17:'Q5_K_M',18:'Q6_K',
   21:'Q2_K_S',32:'BF16',40:'Q1_0',41:'Q2_0',141:'PQ2_0',142:'PQ2_0',143:'PTQ1_0',144:'PQ1_0'};
 const widths=[1,1,2,2,4,4,4,1,null,null,8,8,8];
+// Element count and encoded byte width per block, from GGML and the Prism fork.
+const tensorBlocks={0:[1,4],1:[1,2],2:[32,18],3:[32,20],6:[32,22],7:[32,24],8:[32,34],9:[32,36],
+  10:[256,84],11:[256,110],12:[256,144],13:[256,176],14:[256,210],15:[256,292],16:[256,66],
+  17:[256,74],18:[256,98],19:[256,50],20:[32,18],21:[256,110],22:[256,82],23:[256,136],
+  24:[1,1],25:[1,2],26:[1,4],27:[1,8],28:[1,8],29:[256,56],30:[1,2],34:[256,54],35:[256,66],
+  39:[32,17],40:[64,36],41:[128,18],42:[64,18],43:[1,1],142:[128,34],143:[128,28],144:[64,10],145:[128,36]};
 const bounded=number=>Number.isSafeInteger(number)&&number>=0?number:null;
 const decodedText=(text,length=180)=>typeof text==='string'?text.replace(/[\u0000-\u001f\u007f]/g,' ').trim().slice(0,length):null;
 
@@ -120,34 +126,56 @@ export function decodeGguf(header,fileSize) {
     }
     if (!widths[type]) throw localError('Неизвестный тип метаданных GGUF.');
     if (keep&&type===4) return u32();
+    if (keep&&type===2) return read(2,'readUInt16LE');
+    if (keep&&type===5) return read(4,'readInt32LE');
     if (keep&&type===10) return u64();
     if (keep&&type===7) return read(1,'readUInt8')===1;
     read(widths[type]);
   }
   const tensors=u64(), count=u64();
   if (count>100000) throw localError('Слишком много полей метаданных GGUF.');
-  const metadata=new Map();
+  const metadata=new Map(), keys=new Set();
   for(let index=0;index<count;index++) {
     const key=string(true), type=u32();
-    const keep=/^(?:general\.(?:architecture|name|basename|size_label|file_type|parameter_count|alignment)|split\.(?:no|count)|[^.]+\.(?:context_length|nextn_predict_layers|mtp_num_layers)|clip\.has_vision_encoder)$/u.test(key);
+    if(!key||keys.has(key))throw localError('Пустой или повторяющийся ключ метаданных GGUF.');
+    keys.add(key);
+    const keep=/^(?:general\.(?:architecture|name|basename|size_label|file_type|parameter_count|alignment)|split\.(?:no|count|tensors\.count)|[^.]+\.(?:context_length|nextn_predict_layers|mtp_num_layers)|clip\.has_vision_encoder)$/u.test(key);
     const item=value(type,keep);
     if (keep) metadata.set(key,item);
   }
-  if(fileSize!==undefined&&tensors>0) {
+  const shards=metadata.get('split.count')??null;
+  const part=metadata.get('split.no')??null;
+  const splitTensors=metadata.get('split.tensors.count')??null;
+  let tensorDataVerified;
+  if(fileSize!==undefined) {
     if(tensors>100000)throw localError('Слишком много тензоров GGUF.');
-    let lastTensor=0;
+    if(tensors===0&&!(shards>1&&part===0))throw localError('В GGUF отсутствует таблица тензоров.');
+    const entries=[],names=new Set();
     for(let i=0;i<tensors;i++) {
-      string(false);
+      const name=string(true);
+      if(!name||names.has(name))throw localError('Пустое или повторяющееся имя тензора GGUF.');
+      names.add(name);
       const dimensions=u32();
       if(dimensions<1||dimensions>4)throw localError('Некорректная размерность тензора GGUF.');
-      for(let d=0;d<dimensions;d++)if(!u64())throw localError('Пустой тензор GGUF.');
-      u32();
-      lastTensor=Math.max(lastTensor,u64());
+      const width=u64();
+      let cells=BigInt(width);
+      for(let d=1;d<dimensions;d++)cells*=BigInt(u64());
+      if(!cells)throw localError('Пустой тензор GGUF.');
+      const type=u32(), location=u64(), block=tensorBlocks[type];
+      if(block&&width%block[0])throw localError('Размерность тензора не кратна блоку GGUF.');
+      const bytes=block?cells/BigInt(block[0])*BigInt(block[1]):null;
+      entries.push({location,bytes});
     }
     const alignment=metadata.get('general.alignment')??32;
     if(!Number.isInteger(alignment)||alignment<=0||alignment>1048576||(alignment&(alignment-1)))throw localError('Некорректное выравнивание GGUF.');
     const start=Math.ceil(offset/alignment)*alignment;
-    if(lastTensor>=fileSize-start)throw localError('Данные тензора выходят за пределы файла GGUF.');
+    entries.sort((a,b)=>a.location-b.location);
+    for (const [index,{location,bytes}] of entries.entries()) {
+      const end=entries[index+1]?.location??fileSize-start;
+      if(location%alignment||location>=end||location>=fileSize-start||
+        bytes!==null&&bytes>BigInt(end-location))throw localError('Данные тензоров GGUF перекрываются или выходят за пределы файла.');
+    }
+    tensorDataVerified=entries.every(entry=>entry.bytes!==null);
   }
   const arch=metadata.get('general.architecture');
   return {format:'GGUF',version,tensors,
@@ -159,7 +187,7 @@ export function decodeGguf(header,fileSize) {
     context:bounded(metadata.get(arch+'.context_length')),mtp:
       (metadata.get(arch+'.nextn_predict_layers')||metadata.get(arch+'.mtp_num_layers'))>0?true:null,
     images:metadata.get('clip.has_vision_encoder')===true?true:null,
-    shards:metadata.get('split.count')??null};
+    shards,part,splitTensors,tensorDataVerified};
 }
 
 export async function ggufMetadata(path,signal) {
@@ -183,6 +211,26 @@ export async function ggufMetadata(path,signal) {
       catch(error) {if(error.code!=='GGUF_HEADER_SHORT'||length===limit||filled<length)throw error;}
     }
   } finally { await handle.close(); }
+}
+
+export async function ggufSet(paths,signal) {
+  const first=await ggufMetadata(paths[0],signal);
+  if(paths.length===1){
+    if(first.shards>1)throw localError('В наборе отсутствуют части GGUF.');
+    return first;
+  }
+  let tensors=0, verified=true;
+  for(const [index,path] of paths.entries()){
+    const part=index===0?first:await ggufMetadata(path,signal);
+    if(part.part!==index||part.shards!==paths.length||part.splitTensors!==first.splitTensors||
+      part.architecture&&first.architecture&&part.architecture!==first.architecture){
+      throw localError('Заголовки частей GGUF не относятся к одному набору.');
+    }
+    tensors+=part.tensors;
+    verified &&= part.tensorDataVerified;
+  }
+  if(!tensors||first.splitTensors!==null&&first.splitTensors!==tensors)throw localError('Число тензоров в наборе GGUF не совпадает.');
+  return {...first,tensors,tensorDataVerified:verified};
 }
 
 export async function sha256File(path,signal,bytesPerSecond) {

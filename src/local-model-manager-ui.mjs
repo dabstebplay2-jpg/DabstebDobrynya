@@ -216,7 +216,8 @@ export function localManagerUI({dialog,onCatalog,onChoose,isBusy}) {
         (selected.has(row.key)?' checked':'')+'>':'')+'<strong>'+esc(row.name)+'</strong></label>';
       const specs=[row.source,meta.architecture,meta.quantization,size(row.bytes)].filter(Boolean).join(' · ');
       const candidates=row.projectorPaths||[];
-      const details=facts([['Расположение',row.alias||row.path,true],['Параметры',meta.parameters?count(meta.parameters):null],
+      const details=facts([['Расположение',(row.locations||[row.alias||row.path]).join(' · '),true],['Параметры',meta.parameters?count(meta.parameters):null],
+        ['Данные тензоров',meta.tensorDataVerified===true?'Структура проверена':meta.tensorDataVerified===false?'Для части типов нужен тест движком':null],
         ['Метка размера',meta.parameterLabel],['Оценка RAM',estimate&&size(estimate.ram)],['Оценка VRAM при offload',estimate&&size(estimate.vram)],
         ['Оценка commit',estimate&&size(estimate.commit)],['Кандидаты mmproj',candidates.length?count(candidates.length)+' · запуск не проверен':'Не обнаружены']]);
       return card('<div class="lmm-scan-result-head">'+title+'<span class="lmm-pill"'+attr('data-state',row.status)+'>'+esc(discoveryLabels[row.status])+'</span></div>'+
@@ -233,17 +234,20 @@ export function localManagerUI({dialog,onCatalog,onChoose,isBusy}) {
     $('lmm-scan-progress').hidden=!scan;
     if(!scan)return;
     const running=scan.state==='running';
-    const stages={running:'Поиск выполняется',done:'Поиск завершён',limited:'Достигнут предел проверки',cancelled:'Поиск отменён',error:'Поиск прерван'};
+    const paused=['paused','limited'].includes(scan.state);
+    const stages={running:'Поиск выполняется',done:'Поиск завершён',paused:'Поиск приостановлен',limited:'Порция проверки завершена',cancelled:'Поиск отменён',error:'Поиск прерван'};
     $('lmm-scan-heading').textContent=stages[scan.state];
     $('lmm-scan-moving').hidden=!running;
-    $('lmm-scan-stop').hidden=!running;
+    $('lmm-scan-stop').hidden=!running&&!paused;
+    $('lmm-scan-pause').hidden=!running;
+    $('lmm-scan-resume').hidden=!paused;
     if(!working)$('lmm-scan-stop').disabled=false;
     const counts=count(scan.files)+' файлов проверено · '+count(scan.found)+' найдено · '+Math.floor(scan.elapsed/1000)+' с';
     if($('lmm-scan-counts').textContent!==counts)$('lmm-scan-counts').textContent=counts;
     $('lmm-scan-current').textContent=scan.error||[scan.directory,scan.skipped?count(scan.skipped)+' папок или ссылок пропущено':''].filter(Boolean).join(' · ');
     for(const key of ['scan-quick','scan-folder','scan-folder-path','scan-disks-start']) {
       const button=dialog.querySelector('[data-lmm-act="'+key+'"]');
-      if(button)button.disabled=running;
+      if(button)button.disabled=running||paused;
     }
   }
   async function refreshDiscovery() {
@@ -256,7 +260,7 @@ export function localManagerUI({dialog,onCatalog,onChoose,isBusy}) {
     if(redraw)renderScanResults();
   }
   async function startScan(params) {
-    await call('scan-start',params);
+    await call('scan-start',{...params,exclude:inputValue('lmm-scan-exclude').split(',').map(value=>value.trim()).filter(Boolean)});
     $('lmm-drive-picker').hidden=true;
     await refreshDiscovery();
     $('lmm-scan-progress').scrollIntoView({block:'nearest'});
@@ -420,7 +424,7 @@ export function localManagerUI({dialog,onCatalog,onChoose,isBusy}) {
       if(confirm('Запустить полный поиск на выбранных дисках?'))await startScan({mode:'disks',drives,confirm:true});
       return;
     }
-    if(action==='scan-stop'){await call(action,{id:scan.id});await refreshDiscovery();return;}
+    if(['scan-stop','scan-pause','scan-resume'].includes(action)){await call(action,{id:scan.id});await refreshDiscovery();return;}
     if(action==='scan-more'){resultsLimit+=40;renderScanResults();return;}
     if(action==='scan-select-visible'){
       for(const row of filteredResults().slice(0,resultsLimit))if(selected.size<100&&!['invalid','added'].includes(row.status))selected.add(row.key);

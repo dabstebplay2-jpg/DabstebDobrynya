@@ -247,8 +247,13 @@
           <article class="lmm-card"><h4>Полный поиск</h4><p>Проверка выбранных локальных накопителей. Может занять время.</p><button class="button secondary" type="button" data-lmm-act="scan-drives">Выбрать диски</button></article>
         </div>
         <div id="lmm-drive-picker" class="lmm-card" hidden></div>
+        <details class="lmm-extra"><summary>Исключения поиска</summary><label>Имена пропускаемых папок через запятую
+          <input id="lmm-scan-exclude" type="text" placeholder="node_modules, Chromium"></label></details>
         <article id="lmm-scan-progress" class="lmm-card lmm-scan-progress" hidden>
-          <div class="lmm-section-head"><h4 id="lmm-scan-heading">Поиск моделей</h4><button id="lmm-scan-stop" class="button secondary small" type="button" data-lmm-act="scan-stop">Отменить поиск</button></div>
+          <div class="lmm-section-head"><h4 id="lmm-scan-heading">Поиск моделей</h4><div class="horizontal-actions">
+            <button id="lmm-scan-pause" class="button secondary small" type="button" data-lmm-act="scan-pause" hidden>Пауза</button>
+            <button id="lmm-scan-resume" class="button secondary small" type="button" data-lmm-act="scan-resume" hidden>Продолжить</button>
+            <button id="lmm-scan-stop" class="button secondary small" type="button" data-lmm-act="scan-stop">Отменить поиск</button></div></div>
           <progress id="lmm-scan-moving" aria-label="Поиск выполняется"></progress>
           <p id="lmm-scan-counts" role="status" aria-live="polite"></p><p id="lmm-scan-current" class="lmm-muted"></p>
         </article>

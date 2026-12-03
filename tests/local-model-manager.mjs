@@ -20,10 +20,12 @@ import {zipSync} from '../vendor/fflate.mjs';
 const long=value=>{const buffer=Buffer.alloc(8);buffer.writeBigUInt64LE(BigInt(value));return buffer;};
 const integer=value=>{const buffer=Buffer.alloc(4);buffer.writeUInt32LE(value);return buffer;};
 const string=value=>Buffer.concat([long(Buffer.byteLength(value)),Buffer.from(value)]);
-const fixture=Buffer.concat([Buffer.from('GGUF'),integer(3),long(0),long(5),string('general.architecture'),integer(8),string('qwen35'),
+const fixtureHeader=Buffer.concat([Buffer.from('GGUF'),integer(3),long(1),long(5),string('general.architecture'),integer(8),string('qwen35'),
   string('general.name'),integer(8),string('GGUF fixture'),
   string('qwen35.context_length'),integer(4),integer(8192),string('general.file_type'),integer(4),integer(141),
-  string('tokenizer.ggml.tokens'),integer(9),integer(8),long(1),string('fixture')]);
+  string('tokenizer.ggml.tokens'),integer(9),integer(8),long(1),string('fixture'),
+  string('weight'),integer(1),long(1),integer(0),long(0)]);
+const fixture=Buffer.concat([fixtureHeader,Buffer.alloc((32-fixtureHeader.length%32)%32+4)]);
 const dir=async t=>{
   const path=await mkdtemp(join(tmpdir(),'local-models-'));
   t.after(()=>rm(path,{recursive:true,force:true,maxRetries:3}));
@@ -39,6 +41,11 @@ test('GGUF metadata identifies the real format and rejects incomplete headers an
   assert.equal(model.context,8192);
   assert.equal(model.quantization,'PQ2_0');
   assert.equal(model.mtp,null);
+  assert.equal(decodeGguf(fixture,fixture.length).tensorDataVerified,true);
+  assert.throws(()=>decodeGguf(fixture,fixture.length-1),/пределы файла/);
+  const noTensors=Buffer.from(fixture);
+  noTensors.writeBigUInt64LE(0n,8);
+  assert.throws(()=>decodeGguf(noTensors,noTensors.length),/таблица тензоров/);
   assert.throws(()=>decodeGguf(fixture.subarray(0,40)),/заголовок/);
   assert.throws(()=>siblingsFor('x-00001-of-00002.gguf',['x-00001-of-00002.gguf']),/отсутствуют/);
   assert.deepEqual(siblingsFor('x-00002-of-00002.gguf'),['x-00001-of-00002.gguf','x-00002-of-00002.gguf']);

@@ -14,9 +14,15 @@ import {localModelManager} from '../src/local-model-manager.mjs';
 const windows=process.platform==='win32';
 const number=(n,wide=false)=>{const bytes=Buffer.alloc(wide?8:4);if(wide)bytes.writeBigUInt64LE(BigInt(n));else bytes.writeUInt32LE(n);return bytes;};
 const str=s=>Buffer.concat([number(Buffer.byteLength(s),true),Buffer.from(s)]);
-const gguf=(architecture='qwen35')=>Buffer.concat([Buffer.from('GGUF'),number(3),number(0,true),number(3,true),
-  str('general.name'),number(8),str('Тестовая модель'),str('general.architecture'),number(8),str(architecture),
-  str('general.file_type'),number(4),number(141)]);
+const gguf=(architecture='qwen35',part)=>{
+  const split=part===undefined?[]:['split.no',part,'split.count',2,'split.tensors.count',2];
+  const metadata=[];
+  for(let i=0;i<split.length;i+=2)metadata.push(str(split[i]),number(4),number(split[i+1]));
+  const header=Buffer.concat([Buffer.from('GGUF'),number(3),number(1,true),number(3+metadata.length/3,true),
+    str('general.name'),number(8),str('Тестовая модель'),str('general.architecture'),number(8),str(architecture),
+    str('general.file_type'),number(4),number(141),...metadata,str('weight'),number(1),number(1,true),number(0),number(0,true)]);
+  return Buffer.concat([header,Buffer.alloc((32-header.length%32)%32+4)]);
+};
 const header=gguf();
 const tmp=async t=>{
   const root=await mkdtemp(join(tmpdir(),'dd-discovery-'));
@@ -94,7 +100,8 @@ test('directory discovery counts files, skips missing roots and cycles, and repo
 
 test('directory discovery groups GGUF shards and offers the adjacent mmproj',async t=>{
   const root=await tmp(t);
-  for(const name of ['model-00001-of-00002.gguf','model-00002-of-00002.gguf','mmproj-invalid.gguf'])await writeFile(join(root,name),header);
+  for(const part of [0,1])await writeFile(join(root,`model-0000${part+1}-of-00002.gguf`),gguf('qwen35',part));
+  await writeFile(join(root,'mmproj-invalid.gguf'),header);
   await writeFile(join(root,'mmproj-vision.gguf'),gguf('clip'));
   const discovery=createModelDiscovery();
   discovery.start([{path:root,source:'folder'}]);
@@ -102,6 +109,23 @@ test('directory discovery groups GGUF shards and offers the adjacent mmproj',asy
   assert.equal(result.results.length,1);
   assert.deepEqual(result.results[0].files.map(path=>basename(path)),['model-00001-of-00002.gguf','model-00002-of-00002.gguf']);
   assert.deepEqual(result.results[0].projectorPaths.map(path=>basename(path)),['mmproj-vision.gguf']);
+});
+
+test('the scan continues from its current directory after reaching its batch limit',async t=>{
+  const root=await tmp(t);
+  for(const file of ['one','two','three','four'])await writeFile(join(root,file+'.gguf'),header);
+  const discovery=createModelDiscovery({maxFiles:2});
+  t.after(()=>discovery.stop(discovery.view(false)?.id));
+  const {id}=discovery.start([{path:root,source:'fixture'}]);
+  const paused=await finished(()=>discovery.view());
+  assert.equal(paused.state,'limited');
+  assert.equal(paused.files,2);
+  discovery.resume(id);
+  const result=await finished(()=>discovery.view());
+  assert.equal(result.state,'done');
+  assert.equal(result.files,4);
+  assert.equal(result.directories,1);
+  assert.equal(result.results.length,4);
 });
 
 test('cancelled scanning stops work without blocking unrelated work',async t=>{

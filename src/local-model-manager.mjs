@@ -11,7 +11,7 @@ import {cleanLaunchProfile,createEngineRuntime,detectEnginePaths,engineNetwork,l
 import {downloadJobs,engineDownload,ensureDirectory,hfDownload,hfSelection,huggingFaceFiles,releaseAssets,reserveSpace} from './local-downloads.mjs';
 import {resourceSampler} from './local-resources.mjs';
 import {adaptiveProfile,createResourceGuard,forecastModel,guardSettings} from './resource-guard.mjs';
-import {checkedPath,ggufMetadata,insidePath,localError,ollamaFiles,samePath,
+import {checkedPath,ggufMetadata,ggufSet,insidePath,localError,ollamaFiles,samePath,
   scanGguf,sha256File,siblingsFor} from './local-weights.mjs';
 
 import {createModelDiscovery,createOllamaStorageResolver,localModelDrives,nativeModelPicker,quickModelRoots,inspectDiscoveredFile} from './local-discovery.mjs';
@@ -262,17 +262,18 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
     if(row.status==='invalid')return row;
     const existing=Object.values(data.models).find(model=>model.files.some(file=>samePath(file,row.path))||
       row.hash&&model.hash===row.hash);
-    const comparable=[...Object.values(data.models),...seen];
-    const similar=comparable.some(item=>item.bytes===row.bytes&&item.meta?.architecture&&
-      item.meta.architecture===row.meta.architecture&&item.meta.name&&item.meta.name===row.meta.name);
+    const copies=seen.filter(item=>item.bytes===row.bytes&&(row.identity&&item.identity===row.identity||
+      row.contentHash&&item.contentHash===row.contentHash));
+    const locations=[...new Set([row.alias,row.path,...copies.flatMap(item=>item.locations||[item.alias||item.path])].filter(Boolean))];
+    for (const item of copies)item.locations=locations;
     const compatibility=modelCompatibility(row.meta,{...discoveredEngines,...data.engines},existing?.observed,existing?.loadFailures,
       !!row.ollamaId&&Object.hasOwn(data.ollamaFailures,row.ollamaId));
     const suggested=chooseEngine(row.meta);
     const ready=compatibility.find(engine=>engine.id===suggested);
-    const status=existing?'added':similar?'duplicate':!ready.installed?'engine':ready.compatible===true||ready.recommended?
+    const status=existing?'added':copies.length?'duplicate':!ready.installed?'engine':ready.compatible===true&&row.meta.tensorDataVerified?
       'ready':'unknown';
     const estimate=forecastModel({bytes:row.bytes,meta:row.meta,engine:suggested},null,{gpus:[{free:1}]});
-    return {...row,status,existingId:existing?.id,compatibility,suggested,estimate};
+    return {...row,status,existingId:existing?.id,compatibility,suggested,estimate,locations};
   }
   const discovery=createModelDiscovery({decorate:discoveryRow});
 
@@ -323,23 +324,27 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
 
   async function startDiscovery(body) {
     if(discovery.active())throw localError('Поиск уже выполняется.',409);
+    const excluded=new Set((Array.isArray(body.exclude)?body.exclude:[]).slice(0,100)
+      .filter(value=>typeof value==='string'&&value.length<=255).map(value=>value.trim().toLowerCase()).filter(Boolean));
+    const known=quickModelRoots(directory,data.directories,data.recentDirectories);
     if(body.mode==='quick') {
-      return discovery.start(quickModelRoots(directory,data.directories,data.recentDirectories),async signal=>{
+      return discovery.start(known.map(root=>({...root,quick:true})),async signal=>{
         const storage=await ollamaLocation(true);
         return (await ollamaDisk(storage,signal)).map(row=>({...row,root:storage.path,ollamaId:row.id,source:'Ollama'}));
-      });
+      },excluded);
     }
     if(body.mode==='folder') {
       const folder=await checkedPath(body.path,true);
       await change(next=>rememberDirectory(next,folder.path));
-      return discovery.start([{path:folder.path,source:'Выбранная папка'}]);
+      return discovery.start([{path:folder.path,source:'Выбранная папка'}],undefined,excluded);
     }
     if(body.mode!=='disks'||body.confirm!==true||!Array.isArray(body.drives)||!body.drives.length||body.drives.length>26||
       body.drives.some(path=>typeof path!=='string'))throw localError('Выберите диски и подтвердите полный поиск.');
     const drives=await listDrives();
     const roots=[...new Set(body.drives)].map(path=>drives.find(drive=>drive.available&&samePath(drive.path,path)));
     if(roots.some(root=>!root))throw localError('Выбранный накопитель недоступен.');
-    return discovery.start(roots.map(root=>({path:root.path,source:'Полный поиск'})));
+    return discovery.start([...known.filter(root=>roots.some(drive=>insidePath(drive.path,root.path))),
+      ...roots.map(root=>({path:root.path,source:'Полный поиск'}))],undefined,excluded);
   }
 
   async function importDiscovered(body) {
@@ -582,8 +587,7 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
     const main=await checkedPath(origin?.path||raw);
     if (!origin&&!cacheAlias&&!/\.gguf$/iu.test(main.path))throw localError('Выберите GGUF-файл.');
     const files=await Promise.all((origin||cacheAlias?[main.path]:siblingsFor(main.path)).map(async path=>(await checkedPath(path)).path));
-    const meta=await ggufMetadata(files[0]);
-    if(meta.shards>1&&files.length!==meta.shards)throw localError('В заголовке GGUF указаны отсутствующие части.');
+    const meta=await ggufSet(files);
     let vision=null;
     if(projector) {
       const info=await checkedPath(projector);
@@ -781,6 +785,8 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
     if(action==='catalog-refresh')return snapshot({refresh:true});
     if(action==='scan-start')return startDiscovery(body);
     if(action==='scan-stop'){discovery.stop(body.id);return {stopped:true};}
+    if(action==='scan-pause'){discovery.pause(body.id);return {paused:true};}
+    if(action==='scan-resume'){discovery.resume(body.id);return {resumed:true};}
     if(action==='scan-import')return serialize(()=>importDiscovered(body));
     if(action==='ollama-storage') {
       const value=body.path?(await checkedPath(body.path,true)).path:null;
@@ -956,7 +962,7 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
       const root=await managedRoot(body.root);
       return hfDownload(jobs,root,catalog,selection,token,({staging,names})=>serialize(async()=>{
         const files=names.map(name=>join(staging,name)), projector=selection.projector?files.pop():null;
-        const meta=await ggufMetadata(files[0]);
+        const meta=await ggufSet(files);
         const id='local-'+randomUUID(), destination=join(root,componentOf(id));
         if(projector)await ggufMetadata(projector);
         const bytes=await sizeOf([...files,...(projector?[projector]:[])]);
