@@ -3211,6 +3211,39 @@ async function route(req, res) {
     const labels=new Map(projects.map(project=>[project.id,project.name]));
     return httpJson(res,200,{...snapshot,entries:snapshot.entries.map(item=>({...item,projectName:labels.get(item.projectId)}))});
   }
+  if(path==='/api/execution'&&['GET','PUT'].includes(req.method)){
+    if(req.method==='PUT'){
+      const input=await requestJson(req,1024);
+      if(typeof input.enabled!=='boolean')throw err('Укажите разрешение на выполнение Python.');
+      await saveConfigSection('execution',()=>({enabled:input.enabled}));
+      if(!input.enabled)await sandbox.close();
+    }
+    return httpJson(res,200,await sandbox.status());
+  }
+  if(req.method==='GET'&&path==='/api/tool-settings'){
+    const runtime=await sandbox.status(), memory=personalMemory?.snapshot().preferences;
+    const web=searchHealth(config.search).status;
+    const skills=Object.values(config.skills?.grants||{}).filter(rule=>rule.enabled).length;
+    const image=config.images?.provider;
+    return httpJson(res,200,{tools:[
+      ['Поиск','search',config.search.enabled?web==='failed'?'Есть ошибка подключения':'Включён':'Выключен'],
+      ['Память','memory',memory?[memory.enabled?'Чтение':null,memory.manual?'Сохранение по просьбе':null,
+        memory.automatic?'Автосохранение':null,memory.shareWithApi?'Доступ API':null].filter(Boolean).join(' · ')||'Разрешения выключены':'Хранилище недоступно'],
+      ['Python','execution',runtime.python==='ready'?runtime.enabled?'Готов':'Требуется разрешение':'Требуется локальная среда'],
+      ['CMD и PowerShell','execution','Требуется Windows-изоляция'],
+      ['Workspace','workspace',unavailableStores.has('projects')?'Хранилище недоступно':'Доступен из чата'],
+      ['Agent Skills','skills',skills?'Разрешено: '+skills:'Выберите навыки'],
+      ['Изображения','images',image&&image!=='off'?(image==='comfyui'?'ComfyUI':'OpenAI Images')+' · настроено':'Выключены']
+    ]});
+  }
+  if(req.method==='GET'&&sandboxFilePath.test(path)){
+    const file=await sandbox.file(path);
+    if(!file)throw err('Выгруженный файл не найден.',404);
+    res.writeHead(200,{'Content-Type':'application/octet-stream','Content-Length':file.size,
+      'Content-Disposition':"attachment; filename*=UTF-8''"+encodeURIComponent(file.name).replace(/['()*]/g,s=>'%'+s.charCodeAt(0).toString(16)),
+      'X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'none'",'Cache-Control':'private, no-store'});
+    return res.end(file.bytes);
+  }
   if (req.method==='POST' && path==='/api/local-folder') {
     if (!folderClient(req)) throw err('Папка доступна только из интерфейса DD.',403);
     const input = await requestJson(req,16384);
