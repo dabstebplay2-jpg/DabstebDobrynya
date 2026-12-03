@@ -95,3 +95,20 @@ export function provisionalAgentAnswer(draft,evidence,language='ru',technical=fa
     'Preliminary answer. These details still need confirmation from sources.');
   return '> '+note+'\n\n'+text;
 }
+
+export function retainedAgentText(units,accepted,rejected){
+  const checked=new Set(accepted.map(block=>block.id));
+  const headings=new Set(accepted.filter(block=>block.heading).map(block=>block.heading));
+  const retained=[];
+  for(const [index,unit] of units.entries()){
+    if(checked.has(unit.id)||rejected.has(unit.id))continue;
+    // A standalone introduction loses its list when the following block is excluded.
+    if(rejected.has(units[index+1]?.id)&&/^[^\n]+[:：]$/u.test(unit.markdown.trim()))continue;
+    if(!unit.heading||headings.has(unit.heading))retained.push(unit.markdown);
+    else {
+      headings.add(unit.heading);
+      retained.push(unit.heading+'\n\n'+unit.markdown);
+    }
+  }
+  return retained.join('\n\n');
+}

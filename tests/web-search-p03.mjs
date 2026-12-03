@@ -10,7 +10,14 @@ import {Readable} from 'node:stream';
 import {setTimeout as wait} from 'node:timers/promises';
 import {gzipSync} from 'node:zlib';
 import {createSearchService, publicResultUrl} from '../src/search.mjs';
-import {bareAgentToolCall,provisionalAgentAnswer,visibleAgentAnswer} from '../src/agentic-search.mjs';
+import {bareAgentToolCall,provisionalAgentAnswer,retainedAgentText,visibleAgentAnswer} from '../src/agentic-search.mjs';
+
+test('dropping contradicted news also removes the now-unfounded introduction',()=>{
+  const units=[{id:1,markdown:'Найдено два свежих объявления:'},
+    {id:2,markdown:'Первое объявление.'},{id:3,markdown:'Второе объявление.'},
+    {id:4,heading:'## Контекст',markdown:'Общее описание программы.'}];
+  assert.equal(retainedAgentText(units,[],new Set([2,3])),'## Контекст\n\nОбщее описание программы.');
+});
 import {createPublicPageFetcher, isPublicAddress} from '../src/public-page.mjs';
 import {extractArticleText, readSearchPagesFast} from '../src/reader.mjs';
 import {storedSources, validateCitations} from '../src/evidence.mjs';

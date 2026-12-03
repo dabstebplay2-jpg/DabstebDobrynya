@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { searchHealth, searchOutcome, readPriority, sourceDomains, requestedSource, sourceWeight, searchTerms, rankResults, resultUrlKey } from './src/search.mjs';
 import { eventEvidence, eventRequest, researchClock } from './src/event-research.mjs';
-import {agentAnswerDraft,agentPageUrl,agentWebInstructions,bareAgentToolCall,modelSearchQueries,provisionalAgentAnswer,publicQueryText,visibleAgentAnswer} from './src/agentic-search.mjs';
+import {agentAnswerDraft,agentPageUrl,agentWebInstructions,bareAgentToolCall,modelSearchQueries,provisionalAgentAnswer,publicQueryText,retainedAgentText,visibleAgentAnswer} from './src/agentic-search.mjs';
 import {canFinalizeProviderFailure,useSavedEvidenceOnly} from './src/agent-turn.mjs';
 import {createDiagnostics,diagnosticFailure,components as diagnosticComponents} from './src/diagnostics.mjs';
 import { cleanAgentEvent, cleanWorkEvent, publicFolderQueries, workJournal } from './src/work-events.mjs';
@@ -1868,26 +1868,25 @@ async function chatStream(req, res) {
       const technical=failure||issues.some(issue=>issue.status==='unchecked');
       const rejected=new Set(audited.issues.filter(issue=>!repairedIds.has(issue.id)&&
         (issue.status==='contradicted'||issue.status==='conflicting')).map(issue=>issue.id));
-      const checkedIds=new Set(accepted.map(block=>block.id));
-      const headings=new Set(accepted.filter(block=>block.heading).map(block=>block.heading));
-      const preserved=units.filter(unit=>!checkedIds.has(unit.id)&&!rejected.has(unit.id))
-        .map(unit=>{
-          if(!unit.heading||headings.has(unit.heading))return unit.markdown;
-          headings.add(unit.heading);
-          return unit.heading+'\n\n'+unit.markdown;
-        }).join('\n\n');
+      const preserved=retainedAgentText(units,accepted,rejected);
       if(!accepted.length||preserved){
         const qualified=provisionalAgentAnswer(!accepted.length&&!rejected.size?modelDraft:preserved,
           evidence,answerIntent.language,technical);
-        if(qualified){
+        if(!accepted.length&&rejected.size){
+          const text=answerIntent.language==='ru'?'Прочитанные источники не подтвердили заявленные сведения.':
+            'The sources read did not substantiate the claims.';
+          result.sections=[{text,references:[]}];
+          if(qualified)result.sections.push({text:qualified,references:[]});
+        }else if(qualified){
           if(accepted.length)result.sections.push({text:qualified,references:[]});
           else result.sections=[{text:qualified,references:[]}];
         }
       }
     }
     const status=failure?'failed':!accepted.length?'unverified':result.partial?'partial':'verified';
-    generation.search({verification:status,answerStatus:answerStatus||(modelAnswer||accepted.length?'completed':'partial')});
     const rejected=issues.filter(issue=>issue.status==='contradicted'||issue.status==='conflicting').length;
+    generation.search({verification:status,answerStatus:rejected&&!accepted.length?'partial':
+      answerStatus||(modelAnswer||accepted.length?'completed':'partial')});
     Object.assign(managedCounts,{verified:accepted.length,rejected,unverified:issues.length-rejected,repaired:repaired.length,publishedBlocks:0});
     journal.record('research-blocks','search_verdict',status==='verified'?'completed':'partial',
       {code:'EVIDENCE_'+status.toUpperCase(),items:[...issues.map(issue=>'Блок '+issue.id+' · '+[issue.status,issue.reason].filter(Boolean).join(' · ')),
