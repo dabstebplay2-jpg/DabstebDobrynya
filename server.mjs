@@ -72,7 +72,7 @@ let projects = [], workspaceWrite = Promise.resolve();
 let tasks, extensions, localManager, personalMemory;
 const imageRuntime=imageService({directory:join(DATA_DIR,'image-results'),guard:()=>localManager?.guardStatus().level==='critical'});
 const sandbox=executionSandbox(join(DATA_DIR,'execution-results'),{enabled:()=>config.execution?.enabled===true});
-const skillRuntime=skillService({defaultRoot:join(DATA_DIR,'skills'),current:()=>config.skills});
+const skillRuntime=skillService({defaultRoot:join(DATA_DIR,'skills'),builtinRoot:join(ROOT,'skills'),current:()=>config.skills});
 let diagnostics=createDiagnostics();
 const unavailableStores=new Map();
 const storeMessages={
@@ -2153,20 +2153,28 @@ async function chatStream(req, res) {
     (customSettings.contextWindow || (kind==='ollama'?8192:selected.contextWindow||16000))*2));
   let workspaceFailure;
   const workspaceEntries = [];
-  const skillEntries=selectedSkills.length?['skill_read','skill_run'].map(name=>{
+  const skillEntries=selectedSkills.length?['skill_read','skill_run',...(executionAllowed?['skill_python']:[])].map(name=>{
     const scripts=name==='skill_run';
-    const permits=row=>skillRuntime.authorized(row,{external:externalModel,scripts});
+    const python=name==='skill_python';
+    const permits=row=>(!python||config.execution?.enabled===true)&&skillRuntime.authorized(row,{external:externalModel,scripts,python});
     return {name,permission:'skills.chat',available:()=>selectedSkills.some(permits),
       describe:()=>({type:'function',function:{name,description:scripts?
-        'Run an approved skill WebAssembly module with a bounded int32 argument.':'Read instructions or a text resource for one of the selected skills.',
+        'Run an approved skill WebAssembly module with a bounded int32 argument.':python?
+          'Run an approved Python script from the skill scripts/ directory inside the DD sandbox.':'Read instructions or a text resource for one of the selected skills.',
       parameters:{type:'object',properties:{skill:{type:'string',enum:[...skillsByName.keys()]},path:{type:'string',maxLength:320},
         ...(scripts?{input:{type:'integer',minimum:-2147483648,maximum:2147483647}}:{})},
-        required:scripts?['skill','path','input']:['skill'],additionalProperties:false}}}),
-      async run(args){
+        required:scripts?['skill','path','input']:python?['skill','path']:['skill'],additionalProperties:false}}}),
+      async run(args,call){
         const row=skillsByName.get(args.skill);
         if(!row||!permits(row))throw toolProblem('SKILL_PERMISSION_DENIED','skill','enabled skill','unavailable','Навык недоступен для этой операции.',false);
-        try{return await (scripts?skillRuntime.run(row,args.path,args.input,requestSignal,externalModel):
-          skillRuntime.read(row,args.path,externalModel));}
+        try{
+          if(python){
+            const code=await skillRuntime.python(row,args.path,externalModel);
+            requestSignal.throwIfAborted();
+            return await executionEntries[0].run({code},call);
+          }
+          return await (scripts?skillRuntime.run(row,args.path,args.input,requestSignal,externalModel):skillRuntime.read(row,args.path,externalModel));
+        }
         catch(error){requestSignal.throwIfAborted();throw toolProblem('SKILL_OPERATION_FAILED','path','available skill resource','unavailable',
           error.status?error.message:'Операция навыка не завершилась.',false);}
       }
@@ -2440,6 +2448,7 @@ async function chatStream(req, res) {
   const mutations=new Set([...workspaceEntries,...customTools,...memoryEntries].filter(entry=>entry.mutates).map(entry=>entry.name));
   if(artifactAllowed)mutations.add('artifact_create');
   if(executionAllowed){mutations.add('python_execute');mutations.add('execution_files');}
+  if(executionAllowed)mutations.add('skill_python');
   async function invokeTool(call,offered) {
     requestSignal.throwIfAborted();
     folderSignal?.throwIfAborted();
@@ -3166,10 +3175,13 @@ async function route(req, res) {
   }
   if (req.method === 'GET' && path === '/api/config') return httpJson(res, 200, visibleConfig());
   if(path==='/api/skills'){
-    if(req.method==='GET')return httpJson(res,200,await skillRuntime.list(true));
+    if(req.method==='GET')return httpJson(res,200,url.searchParams.has('name')?
+      await skillRuntime.inspect(url.searchParams.get('name')):await skillRuntime.list(true));
     if(req.method==='POST'){
-      const input=await requestJson(req,8000);
-      await saveConfigSection('skills',previous=>skillRuntime.settings(input,previous));
+      const input=await requestJson(req,2_801_000);
+      if(input.action==='import')await skillRuntime.importArchive(input.data);
+      else if(input.action==='source')await skillRuntime.saveSource(input.name,input.content);
+      else await saveConfigSection('skills',previous=>skillRuntime.settings(input,previous));
       return httpJson(res,200,await skillRuntime.list(true));
     }
   }

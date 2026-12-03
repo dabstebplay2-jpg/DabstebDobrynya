@@ -4,6 +4,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
 import {executeSkillModule,parseSkill,skillService} from '../src/agent-skills.mjs';
+import {zipSync,strToU8} from '../vendor/fflate.mjs';
 
 const wasm=Buffer.from('0061736d0100000001060160017f017f030201000707010372756e00000a09010700200041016a0b','hex');
 const loop=Buffer.from('0061736d0100000001060160017f017f030201000707010372756e00000a0b01090003400c000b41000b','hex');
@@ -47,4 +48,21 @@ test('skill WebAssembly rejects imports and an infinite loop is terminated',asyn
   const withImports=Buffer.from('0061736d01000000020701016d01660000','hex');
   await assert.rejects(executeSkillModule(withImports,0),/импорты/);
   await assert.rejects(executeSkillModule(loop,0),/тайм-аут/);
+});
+
+test('ZIP skill import validates relative names and keeps script permissions disabled',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'dd-skill-import-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const content='---\nname: csv-check\ndescription: Check CSV headers.\n---\nCheck the header.';
+  const skill=skillService({defaultRoot:root,current:()=>({})});
+  const zip=entries=>Buffer.from(zipSync(Object.fromEntries(Object.entries(entries).map(([path,data])=>[path,strToU8(data)])))).toString('base64');
+  await assert.rejects(skill.importArchive(zip({'csv-check/SKILL.md':content,'csv-check/../escaped.txt':'blocked'})),/относительные пути/u);
+  await skill.importArchive(zip({'csv-check/SKILL.md':content,'csv-check/scripts/check.py':'print("ok")'}));
+  const [row]=(await skill.list()).skills;
+  assert.equal(row.name,'csv-check');
+  assert.equal(row.resources.scripts,true);
+  assert.deepEqual(row.permissions,{});
+  assert.deepEqual(await skill.select('Check the CSV headers.'),[]);
+  await skill.saveSource('csv-check',content.replace('Check the header.', 'Check columns.'));
+  assert.match((await skill.inspect('csv-check')).content,/Check columns/u);
 });

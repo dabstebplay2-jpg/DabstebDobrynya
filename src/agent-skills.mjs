@@ -1,7 +1,7 @@
-import {lstat,open,readdir} from 'node:fs/promises';
+import {lstat,mkdir,mkdtemp,open,readdir,rename,rm,writeFile} from 'node:fs/promises';
 import {isAbsolute,join} from 'node:path';
 import {Worker} from 'node:worker_threads';
-import {checkedPath} from './local-weights.mjs';
+import {checkedPath,safeComponent} from './local-weights.mjs';
 import {matchesTerm,searchTerms} from './search.mjs';
 
 const skillName=/^(?=.{1,64}$)[a-z0-9]+(?:-[a-z0-9]+)*$/u;
@@ -129,32 +129,38 @@ export async function executeSkillModule(bytes,input,signal) {
 }
 
 const permission=(state,name)=>Object.hasOwn(state?.grants||{},name)?state.grants[name]:{};
-export function skillService({defaultRoot,current}) {
+export function skillService({defaultRoot,current,builtinRoot}) {
   let cache,pending,activeRuns=0;
   const root=()=>current()?.root||defaultRoot;
-  const authorized=(row,{external=false,scripts=false}={})=>{
+  const authorized=(row,{external=false,scripts=false,python=false}={})=>{
     const rule=permission(current(),row.name);
-    return row.policyRoot===root()&&rule.enabled===true&&(!external||rule.external===true)&&(!scripts||rule.scripts===true);
+    return row.policyRoot===root()&&rule.enabled===true&&(!external||rule.external===true)&&
+      (!scripts||rule.scripts===true)&&(!python||rule.python===true);
   };
   async function scan(force=false) {
     const path=root();
     if(!force&&cache?.path===path&&Date.now()<cache.expires)return cache.rows;
     if(!force&&pending?.path===path)return pending.run;
     const run=(async()=>{
-      const checked=await checkedPath(path,true).catch(()=>null);
-      if(!checked)return [];
-      const directories=await readdir(checked.path,{withFileTypes:true});
-      const rows=await Promise.all(directories.filter(entry=>entry.isDirectory()&&skillName.test(entry.name)).slice(0,100).map(async entry=>{
-        const location=join(checked.path,entry.name);
+      const directories=new Map();
+      for (const [location,builtin] of [[builtinRoot,true],[path,false]]){
+        if(!location)continue;
+        const checked=await checkedPath(location,true).catch(()=>null);
+        if(!checked)continue;
+        for(const entry of (await readdir(checked.path,{withFileTypes:true})).filter(entry=>entry.isDirectory()&&skillName.test(entry.name)).slice(0,100)){
+          directories.set(entry.name,{location:join(checked.path,entry.name),builtin});
+        }
+      }
+      const rows=await Promise.all([...directories].map(async([name,{location,builtin}])=>{
         try {
-          const parsed=parseSkill((await localResource(location,'SKILL.md',48_000)).toString('utf8'),entry.name);
+          const parsed=parseSkill((await localResource(location,'SKILL.md',48_000)).toString('utf8'),name);
           const {body,...details}=parsed;
           const resources=Object.fromEntries(await Promise.all(['scripts','references','assets'].map(async key=>{
             const stat=await lstat(join(location,key)).catch(()=>null);
             return [key,!!stat?.isDirectory()&&!stat.isSymbolicLink()];
           })));
-          return {...details,location,resources,policyRoot:path};
-        }catch(error){return {name:entry.name,error:error.status?error.message:'Не удалось прочитать SKILL.md.'};}
+          return {...details,location,resources,policyRoot:path,builtin};
+        }catch(error){return {name,error:error.status?error.message:'Не удалось прочитать SKILL.md.'};}
       }));
       cache={path,rows,expires:Date.now()+5000};
       return rows;
@@ -173,8 +179,76 @@ export function skillService({defaultRoot,current}) {
       return {row,score};
     }).filter(row=>row.score>0).sort((a,b)=>b.score-a.score).slice(0,3).map(({row})=>row);
   }
+  async function importArchive(base64){
+    const destinationRoot=root();
+    if(typeof base64!=='string'||base64.length>2_800_000||!/^[a-z0-9+/]+={0,2}$/iu.test(base64))throw problem('Укажите ZIP-архив до 2 МБ.');
+    const {unzipSync}=await import('../vendor/fflate.mjs');
+    const declared=new Set(),sizes=new Map();
+    let total=0, skill;
+    let files;
+    try{
+      files=unzipSync(Buffer.from(base64,'base64'),{filter(entry){
+        const path=entry.name, directory=path.endsWith('/');
+        const [rootName,...parts]=path.replace(/\/$/u,'').split('/');
+        if(!skillName.test(rootName)||skill&&skill!==rootName||parts.length>5||
+          parts.some(part=>!resourcePart.test(part)||!safeComponent(part))){
+          throw problem('Архив должен содержать один навык и относительные пути.');
+        }
+        skill=rootName;
+        const key=path.replace(/\/$/u,'').toLowerCase();
+        if(declared.has(key)||declared.size>=64)throw problem('Повторяющийся путь или слишком много файлов в архиве.');
+        declared.add(key);
+        if(directory)return false;
+        if(parts.join('/')!=='SKILL.md'&&!(parts.length>=2&&['scripts','references','assets'].includes(parts[0])))throw problem('Файл находится вне структуры навыка.');
+        total+=entry.originalSize;
+        if(!Number.isSafeInteger(entry.originalSize)||entry.originalSize<0||entry.originalSize>262_144||total>2_000_000){
+          throw problem('Распакованный архив превышает допустимый размер.');
+        }
+        sizes.set(path,entry.originalSize);
+        return true;
+      }});
+    }catch(error){if(error.status)throw error;throw problem('Не удалось прочитать ZIP-архив.');}
+    const main=files[skill+'/SKILL.md'];
+    if(!main||main.length>48_000)throw problem('Архив должен содержать SKILL.md.');
+    parseSkill(Buffer.from(main).toString('utf8'),skill);
+    if((await scan(true)).some(row=>row.name===skill))throw problem('Навык с таким именем уже существует.',409);
+    if(destinationRoot!==root())throw problem('Каталог навыков изменился. Повторите импорт.',409);
+    if(destinationRoot===defaultRoot)await mkdir(defaultRoot,{recursive:true});
+    const {path}=await checkedPath(destinationRoot,true);
+    const staging=await mkdtemp(join(path,'.dd-import-'));
+    try{
+      for(const [entry,data] of Object.entries(files)){
+        if(data.length!==sizes.get(entry))throw problem('Размер файла в архиве не совпадает с заявленным.');
+        const parts=entry.split('/').slice(1), filename=parts.pop();
+        const folder=join(staging,...parts);
+        await mkdir(folder,{recursive:true});
+        await writeFile(join(folder,filename),data,{flag:'wx'});
+      }
+      await rename(staging,join(path,skill));
+    } finally {await rm(staging,{recursive:true,force:true});}
+    cache=null;
+    return skill;
+  }
   return {
     async list(force=false){return {root:root(),skills:(await scan(force)).map(({location,policyRoot,...row})=>({...row,permissions:permission(current(),row.name)}))};},
+    importArchive,
+    async inspect(name){
+      const row=(await scan()).find(item=>item.name===name&&!item.error);
+      if(!row)throw problem('Навык не найден.',404);
+      return {name,content:(await localResource(row.location,'SKILL.md',48_000)).toString('utf8')};
+    },
+    async saveSource(name,content){
+      if(typeof content!=='string'||Buffer.byteLength(content)>48_000)throw problem('Сохраните SKILL.md размером до 48 КБ.');
+      const row=(await scan(true)).find(item=>item.name===name&&!item.error&&!item.builtin);
+      if(!row||row.policyRoot!==root())throw problem('Пользовательский навык не найден.',404);
+      parseSkill(content,name);
+      const {path}=await checkedPath(join(row.location,'SKILL.md'));
+      const temporary=join(row.location,'.dd-skill-'+Date.now()+'.tmp');
+      await writeFile(temporary,content,{flag:'wx'});
+      try{await rename(temporary,path);}
+      finally{await rm(temporary,{force:true});}
+      cache=null;
+    },
     async settings(input,previous){
       if(input.action==='root'){
         const requested=typeof input.root==='string'?input.root.trim():'';
@@ -187,7 +261,8 @@ export function skillService({defaultRoot,current}) {
         throw problem('Навык не найден или содержит ошибки.');
       }
       const enabled=input.enabled===true;
-      return {...previous,grants:{...previous?.grants,[input.name]:{enabled,external:enabled&&input.external===true,scripts:enabled&&input.scripts===true}}};
+      return {...previous,grants:{...previous?.grants,[input.name]:{enabled,external:enabled&&input.external===true,
+        scripts:enabled&&input.scripts===true,...(enabled&&input.python===true?{python:true}:{})}}};
     },
     select,authorized,
     async read(row,path='SKILL.md',external=false){
@@ -206,6 +281,11 @@ export function skillService({defaultRoot,current}) {
       activeRuns++;
       try{return await executeSkillModule(await localResource(row.location,path,131_072),input,signal);}
       finally{activeRuns--;}
+    },
+    async python(row,path,external=false){
+      if(!authorized(row,{external,python:true}))throw problem('Python-скрипты этого навыка отключены.',403);
+      if(!/^scripts\/.+\.py$/u.test(path))throw problem('Укажите Python-скрипт из scripts/.');
+      return (await localResource(row.location,path,20_000)).toString('utf8');
     }
   };
 }

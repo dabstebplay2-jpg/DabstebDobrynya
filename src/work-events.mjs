@@ -12,6 +12,7 @@ const labels = {
   memory_context: 'Использую память', memory_list: 'Просматриваю память', memory_search: 'Ищу в памяти',
   memory_add: 'Сохраняю запись памяти', memory_update: 'Обновляю запись памяти', memory_delete: 'Удаляю запись памяти',
   python_execute: 'Выполняю Python', execution_files: 'Передаю файлы сессии', execution_status: 'Проверяю среду исполнения',
+  skill_python: 'Выполняю Python-скрипт навыка',
   artifact_create: 'Создаю файл',
   folder_list: 'Просматриваю папку', folder_read: 'Читаю файл', folder_search: 'Ищу по файлам',
   workspace_create: 'Создаю проект', workspace_list: 'Просматриваю проект', workspace_read: 'Читаю файл',
