@@ -183,7 +183,7 @@ test('event verification respects the supplied time zone and checks matching str
 });
 
 test('personal memory is opt-in, scoped, bounded, and respects temporary and external model choices',async()=>{
-  assert.deepEqual(rememberCommand('Запомни, что я предпочитаю бесплатные митапы'),{scope:'user',text:'я предпочитаю бесплатные митапы'});
+  assert.equal(rememberCommand('Запомни, что я предпочитаю бесплатные митапы'),null);
   assert.deepEqual(rememberCommand('/remember-project Conference context'),{scope:'project',text:'Conference context'});
   assert.equal(rememberCommand('Can you remember what we discussed?'),null);
   let saved;
@@ -229,6 +229,50 @@ test('saved memory reaches the chosen local model selectively and never enters a
   ]})});
   assert.equal(response.status,400);
   assert.equal((await fetch(dd.base+'/api/chats').then(r=>r.json())).chats.length,0);
+});
+
+test('natural requests use memory tools across chats and never offer them to a temporary chat',async t=>{
+  let savedId;
+  const dd=await fixture(t,(request,res)=>{
+    const latest=request.messages.at(-1);
+    if(latest.role==='tool'){
+      const result=JSON.parse(latest.content);
+      assert.equal(result.ok,true);
+      savedId=result.entries?.[0]?.id||savedId;
+      plain(res,result.operation||result.entries.map(entry=>entry.text).join(', '));
+      return;
+    }
+    const offered=request.tools?.map(row=>row.function.name)||[];
+    const send=(name,args)=>{
+      assert.ok(offered.includes(name));
+      toolCall(res,'memory_test',name,JSON.stringify(args));
+    };
+    if(latest.content==='А ещё я люблю Genshin')send('memory_add',{scope:'user',text:'Люблю Genshin',mode:'requested'});
+    else if(latest.content==='Что ты знаешь обо мне?'){
+      if(offered.includes('memory_list'))send('memory_list',{});
+      else plain(res,'Память недоступна.');
+    }else if(latest.content==='Я передумал')send('memory_update',{id:savedId,text:'Люблю настольные игры'});
+    else send('memory_delete',{id:savedId});
+  });
+  const memory=body=>fetch(dd.base+'/api/memory',{method:body?'POST':'GET',body:body?JSON.stringify(body):undefined}).then(r=>r.json());
+  await memory({action:'preferences',enabled:true,manual:true});
+  const turn=(question,chatId,temporary)=>collect(dd.chat(question,{searchMode:'off',chatId,temporary}));
+  const saved=await turn('А ещё я люблю Genshin','first-chat');
+  assert.ok(saved.some(event=>event.type==='work_event'&&event.event.kind==='memory_add'&&event.event.state==='completed'));
+  const read=await turn('Что ты знаешь обо мне?','second-chat');
+  assert.match(read.filter(event=>event.type==='delta').map(event=>event.text).join(''),/Genshin/);
+  assert.ok(!JSON.stringify(read.filter(event=>event.type==='work_event')).includes('Genshin'));
+  await turn('Я передумал','second-chat');
+  const [entry]=(await memory()).entries;
+  assert.equal(entry.id,savedId);
+  assert.equal(entry.text,'Люблю настольные игры');
+  assert.equal(entry.source.chatId,'second-chat');
+  assert.ok(entry.createdAt<=entry.updatedAt);
+  await turn('Что ты знаешь обо мне?','private-chat',true);
+  assert.ok(!JSON.stringify(dd.requests.at(-1)).includes('memory_list'));
+  assert.ok(!JSON.stringify(dd.requests.at(-1)).includes('Люблю настольные игры'));
+  await turn('Забудь эту информацию','second-chat');
+  assert.deepEqual((await memory()).entries,[]);
 });
 
 test('configured ComfyUI returns a downloadable image directly and through a text model tool',async t=>{

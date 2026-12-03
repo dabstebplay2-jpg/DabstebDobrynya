@@ -9,6 +9,8 @@ const labels = {
   search_evidence:'Сопоставляю прочитанные фрагменты',search_verdict:'Результат проверки ответа',
   research_route:'Определяю тему и объём поиска',research_repair:'Перепроверяю исправленный текст',
   image_search: 'Ищу изображения', verify: 'Проверяю источники', publish_section: 'Проверяю часть ответа',
+  memory_context: 'Использую память', memory_list: 'Просматриваю память', memory_search: 'Ищу в памяти',
+  memory_add: 'Сохраняю запись памяти', memory_update: 'Обновляю запись памяти', memory_delete: 'Удаляю запись памяти',
   folder_list: 'Просматриваю папку', folder_read: 'Читаю файл', folder_search: 'Ищу по файлам',
   workspace_create: 'Создаю проект', workspace_list: 'Просматриваю проект', workspace_read: 'Читаю файл',
   workspace_write: 'Сохраняю изменения', workspace_patch: 'Правлю файл', workspace_remove: 'Перемещаю файл в корзину',

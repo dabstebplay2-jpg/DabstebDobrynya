@@ -385,6 +385,8 @@
           <h3>Память</h3>
           <form id="memorySettings">
             <label class="check-row"><input name="enabled" type="checkbox"><span>Использовать релевантные записи в ответах</span></label>
+            <label class="check-row"><input name="manual" type="checkbox"><span>Разрешить модели менять записи по моей просьбе</span></label>
+            <label class="check-row"><input name="automatic" type="checkbox"><span>Разрешить модели автоматически сохранять долгосрочные сведения</span></label>
             <label class="check-row"><input name="shareWithApi" type="checkbox"><span>Разрешить передачу выбранных записей внешней модели</span></label>
             <button type="submit" class="button secondary">Сохранить настройки памяти</button>
           </form>
@@ -393,6 +395,7 @@
             <label class="field-label">Запись<textarea id="memoryText" required maxlength="800" rows="3"></textarea></label>
             <div class="horizontal-actions"><button type="submit" class="button primary" id="memorySave">Добавить запись</button><button type="button" class="button secondary" id="memoryCancel" hidden>Отменить правку</button></div>
           </form>
+          <label class="field-label">Поиск по памяти<input id="memoryQuery" type="search"></label>
           <p class="help" id="memoryStatus" role="status"></p>
           <div id="memoryEntries"></div>
         </section>

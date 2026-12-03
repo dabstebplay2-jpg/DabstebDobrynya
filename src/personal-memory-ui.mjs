@@ -1,5 +1,5 @@
 export function rememberCommand(input) {
-  const command=/^\s*(?:(\/remember(?:-project)?)(?:\s+|$)|запомни(?:,?\s+что)?[\s:]+|remember that\s+)([\s\S]*)$/iu.exec(input);
+  const command=/^\s*(\/remember(?:-project)?)(?:\s+|$)([\s\S]*)$/iu.exec(input);
   return command?{scope:command[1]?.toLowerCase()==='/remember-project'?'project':'user',text:command[2].trim()}:null;
 }
 
@@ -7,7 +7,9 @@ export function personalMemoryUI(root,{api,jsonOpts,context,toast}) {
   const find=id=>root.querySelector('#'+id);
   const form=find('memoryForm'), prefs=find('memorySettings'), list=find('memoryEntries');
   const scope=find('memoryScope'), text=find('memoryText'), status=find('memoryStatus');
+  const query=find('memoryQuery');
   let editing='', refreshId=0, busy=false;
+  let entries=[];
   const operation=body=>api('/api/memory',jsonOpts('POST',body));
   function reset() {
     editing='';
@@ -18,24 +20,29 @@ export function personalMemoryUI(root,{api,jsonOpts,context,toast}) {
     scope.querySelector('[value=project]').disabled=!context().projectId||context().temporary;
   }
   function render(snapshot) {
-    prefs.elements.enabled.checked=snapshot.preferences.enabled;
-    prefs.elements.shareWithApi.checked=snapshot.preferences.shareWithApi;
-    prefs.elements.shareWithApi.disabled=!snapshot.preferences.enabled;
+    for (const key of ['enabled','manual','automatic','shareWithApi'])prefs.elements[key].checked=snapshot.preferences[key];
+    entries=snapshot.entries;
+    renderEntries();
+  }
+  function renderEntries(){
     list.replaceChildren();
-    for (const entry of snapshot.entries) {
+    const filter=query.value.trim().toLocaleLowerCase();
+    const visible=entries.filter(entry=>!filter||[entry.text,entry.projectName].some(value=>value?.toLocaleLowerCase().includes(filter)));
+    for (const entry of visible) {
       const card=document.createElement('article');
       card.className='provider-card';
       const label=document.createElement('strong');
       label.textContent=entry.scope==='project'?'Проект · '+(entry.projectName||'Недоступен'):'Личная память';
       const content=document.createElement('p');
       content.textContent=entry.text;
+      const time=document.createElement('small');
+      time.textContent='Обновлено '+new Date(entry.updatedAt).toLocaleDateString('ru-RU');
       const actions=document.createElement('div');
       actions.className='horizontal-actions';
       for (const [title,handler] of [
         ['Изменить',()=>{
           editing=entry.id;
           scope.value=entry.scope;
-          scope.disabled=true;
           text.value=entry.text;
           find('memorySave').textContent='Сохранить запись';
           find('memoryCancel').hidden=false;
@@ -50,10 +57,10 @@ export function personalMemoryUI(root,{api,jsonOpts,context,toast}) {
         button.onclick=handler;
         actions.append(button);
       }
-      card.append(label,content,actions);
+      card.append(label,content,time,actions);
       list.append(card);
     }
-    status.textContent=snapshot.entries.length?'':'Записей пока нет.';
+    status.textContent=visible.length?'':entries.length?'По запросу ничего не найдено.':'Записей пока нет.';
   }
   async function save(body) {
     if(busy)return;
@@ -69,10 +76,11 @@ export function personalMemoryUI(root,{api,jsonOpts,context,toast}) {
     void save({action:'save',...(editing?{id:editing}:{}),scope:scope.value,text:text.value,
       chatId:active.chatId,projectId:active.projectId});
   };
-  prefs.elements.enabled.onchange=()=>{prefs.elements.shareWithApi.disabled=!prefs.elements.enabled.checked;};
+  query.oninput=renderEntries;
   prefs.onsubmit=event=>{
     event.preventDefault();
-    void save({action:'preferences',enabled:prefs.elements.enabled.checked,shareWithApi:prefs.elements.shareWithApi.checked});
+    void save({action:'preferences',...Object.fromEntries(['enabled','manual','automatic','shareWithApi']
+      .map(key=>[key,prefs.elements[key].checked]))});
   };
   find('memoryCancel').onclick=reset;
   return {async refresh() {
