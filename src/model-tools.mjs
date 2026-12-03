@@ -1,6 +1,7 @@
 // The model chooses whether to search and what to search for. The server alone
 // enforces the per-answer query budget and executes the selected tool.
-export const queryLimit = value => Math.max(0, Math.min(10, Number.isFinite(Number(value)) ? Math.floor(Number(value)) : 3));
+export const MAX_SEARCH_QUERIES=20;
+export const queryLimit = value => Math.max(0, Math.min(MAX_SEARCH_QUERIES, Number.isFinite(Number(value)) ? Math.floor(Number(value)) : 3));
 
 export function searchTool(remaining, agentic=false) {
   return {

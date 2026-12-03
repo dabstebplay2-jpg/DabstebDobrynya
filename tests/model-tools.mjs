@@ -2,9 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { searchTool,queryLimit,reserveQueries,ToolCallCollector,toolCallingUnsupported,extractPlannerJson } from '../src/model-tools.mjs';
 
-test('query limit clamps to 0–10, including zero',()=>{
+test('query limit clamps to 0–20, including zero',()=>{
  assert.equal(queryLimit(0),0);assert.equal(queryLimit(10),10);
- assert.equal(queryLimit(99),10);assert.equal(queryLimit(-1),0);
+ assert.equal(queryLimit(99),20);assert.equal(queryLimit(-1),0);
  assert.equal(searchTool(1).function.parameters.properties.queries.maxItems,10);
  assert.match(searchTool(1).function.description,/Up to 1 distinct queries remain/);
 });

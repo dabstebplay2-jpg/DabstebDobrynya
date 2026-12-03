@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { publicResultUrl } from './search.mjs';
 
-export const MAX_SOURCES = 40;
+export const MAX_SOURCES = 50;
 
 export function storedSources(values) {
   if (!Array.isArray(values)) return [];

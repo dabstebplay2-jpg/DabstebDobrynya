@@ -20,7 +20,7 @@ import { compactResearchSources, createResearchMetrics, evidenceMessage, factLed
 import { pageExcerpt, readSearchPagesFast } from './src/reader.mjs';
 import {answerMaterials, answerSections, adjudicateMarkdown, markdownAnswerSchema, markdownReviewSchema,
   markdownSynthesisInstruction, markdownVerificationInstruction, parseMarkdownAnswer, publishVerifiedSections, reviewInputs, verificationUnits} from './src/research-answer.mjs';
-import { searchTool, imageSearchTool, readSourcesTool, publishSectionTool, queryLimit, reserveQueries, ToolCallCollector, toolCallingUnsupported, extractPlannerJson, strictPlannerJson } from './src/model-tools.mjs';
+import { MAX_SEARCH_QUERIES, searchTool, imageSearchTool, readSourcesTool, publishSectionTool, queryLimit, reserveQueries, ToolCallCollector, toolCallingUnsupported, extractPlannerJson, strictPlannerJson } from './src/model-tools.mjs';
 import { searchImage } from './src/media.mjs';
 import { fileAsText, isImage, isPdf } from './src/attachments.mjs';
 import { MAX_SOURCES, storedSources, recentSources, evidenceForModel, sanitizeResearchDraft, validateCitations, referencedPages, sourceLink } from './src/evidence.mjs';
@@ -223,7 +223,7 @@ function normalizeChat(c) {
       ...(m.role==='assistant'&&Array.isArray(m.agentTrace)?{agentTrace:m.agentTrace.slice(-256)
         .map(event=>cleanAgentEvent(event,value=>safeDiagnostic(value,config.providers.map(p=>p.apiKey)))).filter(Boolean)}:{}),
       reasoningTokens:Number.isSafeInteger(m.reasoningTokens)&&m.reasoningTokens>=0?m.reasoningTokens:undefined,
-      activity: m.activity && typeof m.activity === 'object' ? { searchRequested: !!m.activity.searchRequested, searchReason: safeText(m.activity.searchReason,200), searchQuery: safeText(m.activity.searchQuery, 350), searchQueries: (Array.isArray(m.activity.searchQueries) ? m.activity.searchQueries : []).slice(0,10).map(q=>safeText(q,350)), queryLimit: queryLimit(m.activity.queryLimit), queriesUsed:queryLimit(m.activity.queriesUsed), fromContext: !!m.activity.fromContext, searchCount: Math.max(0,Number(m.activity.searchCount)||0), readCount: m.activity.readCount == null ? null : Math.max(0,Number(m.activity.readCount)||0), searchError: safeText(m.activity.searchError, 500), searchComplete: !!m.activity.searchComplete,
+      activity: m.activity && typeof m.activity === 'object' ? { searchRequested: !!m.activity.searchRequested, searchReason: safeText(m.activity.searchReason,200), searchQuery: safeText(m.activity.searchQuery, 350), searchQueries: (Array.isArray(m.activity.searchQueries) ? m.activity.searchQueries : []).slice(0,MAX_SEARCH_QUERIES).map(q=>safeText(q,350)), queryLimit: queryLimit(m.activity.queryLimit), queriesUsed:queryLimit(m.activity.queriesUsed), fromContext: !!m.activity.fromContext, searchCount: Math.max(0,Number(m.activity.searchCount)||0), readCount: m.activity.readCount == null ? null : Math.max(0,Number(m.activity.readCount)||0), searchError: safeText(m.activity.searchError, 500), searchComplete: !!m.activity.searchComplete,
         stages:(Array.isArray(m.activity.stages)?m.activity.stages:[]).slice(0,30)
           .filter(step=>['search','read','verify','answer'].includes(step?.type)).map(step=>({
             type:step.type,items:(Array.isArray(step.items)?step.items:[]).slice(0,30).map(item=>safeText(item,750)),
