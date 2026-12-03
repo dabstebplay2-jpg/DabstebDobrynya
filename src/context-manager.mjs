@@ -5,6 +5,7 @@ export const taskError = (reason,message)=>Object.assign(new Error(message),{tas
 export const taskFields = [
   {key:'taskContinuation',label:'Продолжение по лимиту',choices:['manual','auto'],defaultValue:'manual'},
   {key:'taskMaxSteps',label:'Запросов за запуск задачи',min:1,max:32,step:1},
+  {key:'taskMaxTools',label:'Вызовов инструментов за запуск',min:1,max:96,step:1},
   {key:'taskSeconds',label:'Время запуска, с',min:5,max:1800,step:1},
   {key:'taskContext',label:'Бюджет контекста, токенов',min:128,max:2000000,step:1},
   {key:'taskOutput',label:'Вывод за запрос, токенов',min:16,max:262144,step:1}
@@ -34,7 +35,7 @@ export function resolveLimits({local,runtimeWindow,serverWindow,modelWindow,prof
   return {window,windowSource:local?(serverWindow&&window!==configured?'llamacpp':configured?'configured':runtimeWindow?'ollama':'local-default'):
       configured?'policy':modelWindow?'metadata':'estimate',
     output,outputEnforced:!!canLimitOutput,auto:prefs.taskContinuation==='auto',
-    maxSteps:prefs.taskMaxSteps||8,seconds:prefs.taskSeconds||300,
+    maxSteps:prefs.taskMaxSteps||8,maxTools:prefs.taskMaxTools||24,seconds:prefs.taskSeconds||300,
     budget:local?undefined:prefs.taskBudget,inputPrice:local?undefined:profile.inputPrice,
     outputPrice:local?undefined:profile.outputPrice};
 }

@@ -8,9 +8,9 @@ const phases = Object.keys(phaseLabels);
 const roles = ['answer','plan','verify','recovery'];
 const statuses = ['running','completed','partial','failed','cancelled','paused'];
 const counts = ['input','output','total','reasoning'];
-const timings = ['loadMs','promptMs','decodeMs','promptEvaluated','decodeTokens','generationRate'];
+const timings = ['loadMs','promptMs','decodeMs','promptEvaluated','decodeTokens','generationRate','cachedInput','visibleThoughtMs','visibleAnswerMs'];
 const reasons = ['length','steps','context','budget','pricing','timeout','stopped','interrupted','provider',
-  'network','protocol','server','internal','storage','reasoning','ollama','gpu','tool','unknown','tool_budget','no_progress','tool_unavailable','folder_revoked','evidence_partial'];
+  'network','protocol','server','internal','storage','reasoning','ollama','gpu','tool','unknown','tool_budget','no_progress','tool_unavailable','tool_protocol','folder_revoked','evidence_partial'];
 const issueNames = ['SEARCH_FAILED','SEARCH_PROVIDER_UNAVAILABLE','SEARCH_NETWORK','SEARCH_ACCESS_DENIED','SEARCH_RATE_LIMIT',
   'SEARCH_TIMEOUT','SEARCH_HTTP_ERROR','SEARCH_INVALID_RESPONSE','TOOL_ERROR','INVALID_TOOL_ARGUMENTS','INVALID_TOOL_JSON','TOOL_NOT_AVAILABLE',
   'TOOL_EXECUTION_FAILED','TOOL_RETRY_LIMIT','TOOL_OUTCOME_UNKNOWN','DUPLICATE_TOOL_ARGUMENTS','AGENT_TOOL_BUDGET','AGENT_NO_PROGRESS',
@@ -19,6 +19,7 @@ const issueNames = ['SEARCH_FAILED','SEARCH_PROVIDER_UNAVAILABLE','SEARCH_NETWOR
   'VERIFICATION_SOURCE_MISSING','VERIFICATION_INTERNAL_ERROR','VERIFICATION_ABORTED','VERIFICATION_OUTPUT_LIMIT'];
 const number = (value,max=1e12) => typeof value==='number'&&Number.isFinite(value)&&value>=0&&value<=max?value:null;
 const count = value => Number.isSafeInteger(value)&&value>=0?value:null;
+const approximate = ['input','output','answer','tool'];
 const ms = value => Math.round(Math.max(0,value));
 const label = (value,length) => typeof value==='string'?value.replace(/[\x00-\x1f\x7f]/g,'').slice(0,length):'';
 const id = value => typeof value==='string'&&/^[\w-]{1,80}$/u.test(value)?value:'';
@@ -43,14 +44,15 @@ export function providerTimings(packet,adapter) {
     const timing=packet.timings;
     return pick({promptMs:timing?.prompt_ms,decodeMs:timing?.predicted_ms,
       promptEvaluated:timing?.prompt_n,decodeTokens:timing?.predicted_n,
-      generationRate:timing?.predicted_per_second},timings,number);
+      generationRate:timing?.predicted_per_second,cachedInput:packet.usage?.prompt_tokens_details?.cached_tokens},timings,number);
   }
-  if (adapter!=='ollama') return {};
+  if (adapter!=='ollama') return pick({cachedInput:packet.usage?.prompt_tokens_details?.cached_tokens??
+    packet.message?.usage?.cache_read_input_tokens??packet.usage?.cache_read_input_tokens??packet.usageMetadata?.cachedContentTokenCount},timings,number);
   const result=Object.fromEntries(Object.entries({loadMs:packet.load_duration,promptMs:packet.prompt_eval_duration,
     decodeMs:packet.eval_duration}).filter(([,value])=>number(value,1e15)!==null)
     .map(([key,value])=>[key,value/1e6]));
   const total=count(packet.prompt_eval_count), cached=count(packet.prompt_eval_cached_count);
-  if (total!==null&&cached!==null&&total>=cached) result.promptEvaluated=total-cached;
+  if (total!==null&&cached!==null&&total>=cached){result.promptEvaluated=total-cached;result.cachedInput=cached;}
   return result;
 }
 
@@ -94,16 +96,43 @@ export function createGenerationStats(start,clock=()=>performance.now()) {
     }
     if (record.retry>0) tools.retries++;
   }
-  async function model(role,retry,run,progress) {
+  async function model(role,retry,run,progress,{input,window,inputPrice,outputPrice}={}) {
     const from=elapsed();
-    const call={role,retry:!!retry,offsetMs:ms(from),firstFragmentMs:null,usage:{},timing:{},status:'running'};
+    const call={role,retry:!!retry,offsetMs:ms(from),firstFragmentMs:null,usage:{},timing:{},estimated:pick({input},['input'],count),
+      ...(count(window)!==null?{window}:{}),status:'running'};
+    const bytes={answer:0,thought:0,tool:0}, first={}, last={};
+    let updated=from;
+    const refresh=()=>{
+      const now=elapsed();
+      if(now-updated>=400){updated=now;progress?.();}
+    };
+    function observe(type,text){
+      if(typeof text!=='string'||!text)return;
+      bytes[type]+=Buffer.byteLength(text);
+      call.estimated.output=Math.ceil((bytes.answer+bytes.thought+bytes.tool)/3);
+      if(type!=='thought')call.estimated[type]=Math.ceil(bytes[type]/3);
+      if(type!=='tool'&&text.trim()){
+        last[type]=elapsed();first[type]??=last[type];
+        call.timing[type==='answer'?'visibleAnswerMs':'visibleThoughtMs']=ms(last[type]-first[type]);
+      }
+      refresh();
+    }
+    const cost=()=>{
+      const input=call.usage.input??call.estimated.input,output=call.usage.output??call.estimated.output;
+      if([input,output,inputPrice,outputPrice].every(value=>number(value)!==null)){
+        call.costUsd=(input*inputPrice+output*outputPrice)/1e6;
+      }
+    };
     calls.push(call);
     progress?.();
     try {
       const result=await run({
-        text() {
+        text(text) {
+          observe('answer',text);
           if(role==='answer'&&firstAnswerMs===null){firstAnswerMs=ms(elapsed());progress?.();}
         },
+        thought(text){observe('thought',text);},
+        tool(text){observe('tool',text);},
         fragment() {
           if (call.firstFragmentMs!==null) return;
           const at=elapsed();
@@ -113,7 +142,7 @@ export function createGenerationStats(start,clock=()=>performance.now()) {
             progress?.();
           }
         },
-        usage(value) {Object.assign(call.usage,pick(value,counts,count));},
+        usage(value) {Object.assign(call.usage,pick(value,counts,count));cost();refresh();},
         timing(value) {Object.assign(call.timing,value);}
       });
       call.status='completed';
@@ -124,6 +153,7 @@ export function createGenerationStats(start,clock=()=>performance.now()) {
       call.status=['AbortError','ClientDisconnected'].includes(error.name)?'cancelled':'failed';
       throw error;
     } finally {
+      cost();
       call.durationMs=ms(elapsed()-from);
       span(role,from);
       if (call.usage.total===undefined&&call.usage.input!==undefined&&call.usage.output!==undefined) {
@@ -152,7 +182,8 @@ export function cleanGenerationStats(raw) {
     role:call.role,retry:call.retry===true,status:['running','completed','cancelled'].includes(call.status)?call.status:'failed',
     ...(finishCode(call.finishReason)?{finishReason:call.finishReason}:{}),
     ...(call.totalCalculated===true?{totalCalculated:true}:{}),
-    ...pick(call,['offsetMs','durationMs','firstFragmentMs'],number),usage:pick(call.usage,counts,count),
+    ...pick(call,['offsetMs','durationMs','firstFragmentMs','costUsd','window'],number),usage:pick(call.usage,counts,count),
+    ...(call.estimated?{estimated:pick(call.estimated,approximate,count)}:{}),
     timing:pick(call.timing,timings,number)
   }));
   return {version:1,status:raw.status,...(reasons.includes(raw.reason)?{reason:raw.reason}:{}),
@@ -174,9 +205,21 @@ export function cleanGenerationStats(raw) {
 export function summarizeGeneration(stats) {
   const calls=stats?.calls||[];
   const tokens=Object.fromEntries(counts.map(key=>{
-    const known=calls.filter(call=>count(call.usage[key])!==null);
-    return [key,{value:known.length?known.reduce((sum,call)=>sum+call.usage[key],0):null,
-      partial:known.length>0&&(known.length<calls.length||known.some(call=>call.status!=='completed'))}];
+    let sum=0,known=0,estimated=false,partial=false;
+    for (const call of calls) {
+      const exact=call.usage[key];
+      const input=call.usage.input??call.estimated?.input,output=call.usage.output??call.estimated?.output;
+      const fallback=key==='total'&&input!==undefined&&output!==undefined?input+output:call.estimated?.[key];
+      const value=exact??fallback;
+      if(count(value)===null)continue;
+      sum+=value;known++;estimated ||= exact===undefined;partial ||= call.status!=='completed';
+    }
+    return [key,{value:known?sum:null,partial:known>0&&(known<calls.length||partial),...(estimated?{estimated:true}:{})}];
+  }));
+  const amounts=calls.flatMap(call=>number(call.costUsd)===null?[]:[call.costUsd]);
+  const streamed=Object.fromEntries(['answer','tool'].map(key=>{
+    const values=calls.flatMap(call=>count(call.estimated?.[key])===null?[]:[call.estimated[key]]);
+    return [key,{value:values.length?values.reduce((sum,value)=>sum+value,0):null,estimated:true}];
   }));
   const rate=(tokenCount,timeKey)=>{
     const known=calls.filter(call=>count(tokenCount(call))>0&&call.timing[timeKey]>0);
@@ -192,7 +235,9 @@ export function summarizeGeneration(stats) {
     generation.value=nativeRates[0].timing.generationRate;
     generation.partial=calls.length>1;
   }
-  return {tokens,generation,generationNative,totalCalculated:calls.some(call=>call.totalCalculated),
+  return {tokens,streamed,cost:{value:amounts.length?amounts.reduce((sum,value)=>sum+value,0):null,
+    partial:amounts.length!==calls.length||calls.some(call=>call.status!=='completed')},
+    generation,generationNative,totalCalculated:calls.some(call=>call.totalCalculated),
     prompt:rate(call=>call.timing.promptEvaluated,'promptMs'),
     loadMs:load.length?load.reduce((sum,call)=>sum+call.timing.loadMs,0):null,
     loadPartial:load.length>0&&load.length<calls.length,modelRetries:calls.filter(call=>call.retry).length};

@@ -1332,7 +1332,7 @@ function renderCurrentSettings() {
   const statsStatus = {running:'Выполняется',completed:'Готово',partial:'Частичный результат',failed:'Ошибка',paused:'Приостановлено',cancelled:'Остановлено'};
   const statsReasons={length:'Лимит вывода',steps:'Лимит раундов',context:'Лимит контекста',timeout:'Тайм-аут',
     budget:'Бюджет расходов',pricing:'Требуются тарифы',stopped:'Остановка пользователем',interrupted:'Поток прерван',
-    tool:'Ошибка инструмента',provider:'Ошибка провайдера',network:'Ошибка сети',server:'Ошибка сервера',
+    tool:'Ошибка инструмента',tool_protocol:'Незавершённый вызов инструмента',provider:'Ошибка провайдера',network:'Ошибка сети',server:'Ошибка сервера',
     internal:'Внутренняя ошибка',storage:'Ошибка сохранения',reasoning:'Ошибка настроек рассуждения',
     ollama:'Ошибка Ollama',gpu:'Ошибка GPU'};
   function updateStatsClock(article, message) {
@@ -1354,7 +1354,10 @@ function renderCurrentSettings() {
     panel.record=stats;
     panel.querySelector('[data-stats-status]').textContent=stats.status==='running'&&!responseClocks.has(message)?'Прервано':generationStatusLabel(stats);
     const summary=summarizeGeneration(stats);
-    const amount=({value,partial},suffix='')=>value==null?'Нет данных':statsNumber.format(value)+suffix+(partial?' · частично':'');
+    const amount=({value,partial,estimated},suffix='')=>value==null?'Нет данных':(estimated?'≈ ':'')+statsNumber.format(value)+suffix+(partial?' · частично':'');
+    const usd=new Intl.NumberFormat('ru-RU',{style:'currency',currency:'USD',maximumFractionDigits:6});
+    const current=stats.calls?.at(-1);
+    const currentInput=current?.usage.input??current?.estimated?.input;
     const rows=[
       ['Модель',stats.modelName||stats.modelId||message.model],
       ['ID модели',stats.modelName&&stats.modelName!==stats.modelId?stats.modelId:null],
@@ -1372,6 +1375,14 @@ function renderCurrentSettings() {
       ['От получения до показа',formatDuration(stats.renderLagMs)],
       ['Входные токены',amount(summary.tokens.input)],['Выходные токены',amount(summary.tokens.output)],
       ['Всего токенов'+(summary.totalCalculated?' · сумма':''),amount(summary.tokens.total)],['Токены рассуждений',summary.tokens.reasoning.value==null?null:amount(summary.tokens.reasoning)],
+      ['Текст ответа',summary.streamed.answer.value==null?null:amount(summary.streamed.answer)],
+      ['Аргументы инструментов',summary.streamed.tool.value==null?null:amount(summary.streamed.tool)],
+      ['Вход текущего вызова',currentInput==null?null:amount({value:currentInput,estimated:current.usage.input==null})+
+        (current.window?' / '+statsNumber.format(current.window):'')],
+      ['Из KV-кэша в последнем вызове',current?.timing.cachedInput],
+      ['Видимые рассуждения',formatDuration(current?.timing.visibleThoughtMs)],
+      ['Видимый текст',formatDuration(current?.timing.visibleAnswerMs)],
+      ['Стоимость по настроенным тарифам',summary.cost.value==null?null:'≈ '+usd.format(summary.cost.value)+(summary.cost.partial?' · частично':'')],
       ['Скорость генерации'+(summary.generation.value!=null&&!summary.generationNative?' · расчёт':''),amount(summary.generation,' ток/с')],
       ['Скорость входного контекста · расчёт',summary.prompt.value==null?null:amount(summary.prompt,' ток/с')],
       ['Генерация по данным провайдера',summary.generation.ms==null?null:formatDuration(summary.generation.ms)+(summary.generation.partial?' · частично':'')],
@@ -1403,7 +1414,8 @@ function renderCurrentSettings() {
       call.retry?'повтор':null,
       call.finishReason||null,
       call.usage.input==null?null:statsNumber.format(call.usage.input)+' вх.',
-      call.usage.output==null?null:statsNumber.format(call.usage.output)+' вых.'
+      call.usage.output==null?null:statsNumber.format(call.usage.output)+' вых.',
+      call.costUsd==null?null:'≈ '+usd.format(call.costUsd)
     ].filter(Boolean).join(' · ')]);
     panel.querySelector('[data-stats-body]').innerHTML=list(rows)+
       (phases.length?`<h4>Этапы</h4>${list(phases)}`:'')+

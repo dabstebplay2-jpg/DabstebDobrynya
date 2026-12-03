@@ -91,3 +91,23 @@ test('native adapter token categories preserve cache and reasoning semantics',()
   assert.deepEqual(providerUsage({usage:{prompt_tokens:80,completion_tokens:30,completion_tokens_details:{reasoning_tokens:12}}},
     'openai'),{input:80,output:30,reasoning:12});
 });
+
+test('streamed estimates are visible mid-call and provider totals replace them exactly once',async()=>{
+  let time=0,updates=0;
+  const stats=createGenerationStats(0,()=>time);
+  await stats.model('answer',false,async wire=>{
+    time=900;
+    wire.text('Fragment one');
+    wire.tool('{"count":1}');
+    const live=summarizeGeneration(cleanGenerationStats(stats.snapshot()));
+    assert.ok(updates>=2);
+    assert.equal(live.tokens.input.value,160);
+    assert.equal(live.tokens.output.estimated,true);
+    assert.equal(live.tokens.reasoning.value,null);
+    wire.usage({input:180,output:40,reasoning:20});
+  },()=>updates++,{input:160,window:4096,inputPrice:2,outputPrice:8});
+  const summary=summarizeGeneration(cleanGenerationStats(stats.snapshot({},'completed')));
+  assert.deepEqual(summary.tokens.total,{value:220,partial:false});
+  assert.equal(summary.tokens.reasoning.value,20);
+  assert.equal(summary.cost.value,0.00068);
+});

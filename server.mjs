@@ -505,8 +505,8 @@ async function modelRound({payload, target, kind, provider, signal, onContent, o
   const asksMarkup=typeof latest==='string'&&/\b(?:JSON|XML|code|example)\b|код|пример/iu.test(latest);
   const toolNames=[...new Set([...(payload.tools||[]).map(tool=>tool.function.name),
     ...(!asksMarkup?['web_search','read_sources','image_search','publish_section']:[])])];
-  const visible = toolMarkupFilter(text=>{content+=text;if(text.trim())telemetry?.text();onContent?.(text);},{toolNames});
-  const reasoning = toolMarkupFilter(text=>{thought+=text;onThought?.(text);});
+  const visible = toolMarkupFilter(text=>{content+=text;if(text.trim())telemetry?.text(text);onContent?.(text);},{toolNames});
+  const reasoning = toolMarkupFilter(text=>{thought+=text;telemetry?.thought(text);onThought?.(text);});
   const usage={};
   const handle = packet => {
     if (adapter==='llamacpp' && !validLlamaChatPacket(packet)) throw Error('Некорректный пакет Chat Completions llama-server.');
@@ -515,13 +515,23 @@ async function modelRound({payload, target, kind, provider, signal, onContent, o
     }
     onUsage?.(usage);
     telemetry?.usage({...usage,total:packet.usage?.total_tokens??packet.usageMetadata?.totalTokenCount});
-    if (telemetry && ['ollama','llamacpp'].includes(adapter)) telemetry.timing(providerTimings(packet,adapter));
+    telemetry?.timing(providerTimings(packet,adapter));
     if (packet.error) {
       const message = safeText(packet.error?.message || packet.error,600);
       throw Object.assign(new Error(message), {upstreamStatus:200,
         unsupportedTools:!!payload.tools&&!content&&!thought&&toolCallingUnsupported(message,400)});
     }
     const part = native ? native.consume(packet) : extractChatPacket(packet);
+    if(telemetry){
+      for(const call of Array.isArray(part.calls)?part.calls:[]){
+        const argument=call.function?.arguments;
+        if(argument!==undefined)telemetry.tool(typeof argument==='string'?argument:JSON.stringify(argument));
+      }
+      if(typeof packet.delta?.partial_json==='string')telemetry.tool(packet.delta.partial_json);
+      for(const block of packet.candidates?.[0]?.content?.parts||[]){
+        if(block?.functionCall?.args)telemetry.tool(JSON.stringify(block.functionCall.args));
+      }
+    }
     if (telemetry && (part.content?.trim()||part.thought?.trim()||
         (Array.isArray(part.calls)&&part.calls.some(call=>call?.function?.name||call?.function?.arguments))||
         packet.content_block?.type==='tool_use'||
@@ -794,7 +804,8 @@ async function chatStream(req, res) {
   const statsIdentity={requestId:randomUUID(),taskId:task?.id,modelId:redact(input.model),
     modelName:redact(selected.name||input.model),provider:kind==='ollama'?'Ollama':redact(
       engine==='llamacpp'&&!provider.name.toLowerCase().startsWith('llama.cpp')?'llama.cpp · '+provider.name:provider.name)};
-  const execution=createAgentExecution(packet=>emit(res,{...packet,requestId:statsIdentity.requestId,taskId:task?.id}));
+  const execution=createAgentExecution(packet=>emit(res,{...packet,requestId:statsIdentity.requestId,taskId:task?.id}),
+    {limits:{...agentLimits,toolCalls:turnLimits.maxTools}});
   const sendStats=(status,reason)=>emit(res,{type:'metrics',...generation.snapshot(statsIdentity,status,reason),execution:execution.snapshot()});
   function taskPacket() {
     if (!task) return;
@@ -925,7 +936,8 @@ async function chatStream(req, res) {
     const result=await generation.model('answer',modelFailures.size>0,telemetry=>
       withGenerationTimeout(requestSignal,generationTimeoutSeconds,streamIdleSeconds,({signal,dispatcher,onData})=>
         modelRound({payload,target,kind,provider,signal,dispatcher,onData,telemetry,
-          onContent:streamText,onThought:text=>emit(res,{type:'reasoning',text})})),()=>sendStats());
+          onContent:streamText,onThought:text=>emit(res,{type:'reasoning',text})})),()=>sendStats(),
+      {...turnLimits,input:context.estimate,window:turnLimits.window});
     if(!outputStarted&&result.content.trim())streamText(visibleAgentAnswer(result.content));
     if(!outputStarted)throw err('Модель не вернула текст в минимальном режиме.',502);
     hasPartial=true;
@@ -1236,7 +1248,7 @@ async function chatStream(req, res) {
             if(usage.input!==undefined){count=usage.input;source='provider';}
             if(usage.output!==undefined){generated=usage.output;generatedExact=true;}
             options.onUsage?.(usage);
-          }}))),()=>sendStats());
+          }}))),()=>sendStats(),{...turnLimits,input:count??fit?.estimate??estimateTokens(round.messages),window});
       researchMetrics.usage(answer.usage);
       cumulativeInput+=count??fit?.estimate??estimateTokens(round.messages);
       cumulativeInputEstimated||=count==null;
