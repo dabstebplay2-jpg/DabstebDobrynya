@@ -21,6 +21,7 @@ export function personalMemoryUI(root,{api,jsonOpts,context,toast}) {
   }
   function render(snapshot) {
     for (const key of ['enabled','manual','automatic','shareWithApi'])prefs.elements[key].checked=snapshot.preferences[key];
+    prefs.elements.embeddingModel.value=snapshot.preferences.embeddingModel||'';
     entries=snapshot.entries;
     renderEntries();
   }
@@ -79,7 +80,7 @@ export function personalMemoryUI(root,{api,jsonOpts,context,toast}) {
   query.oninput=renderEntries;
   prefs.onsubmit=event=>{
     event.preventDefault();
-    void save({action:'preferences',...Object.fromEntries(['enabled','manual','automatic','shareWithApi']
+    void save({action:'preferences',embeddingModel:prefs.elements.embeddingModel.value.trim(),...Object.fromEntries(['enabled','manual','automatic','shareWithApi']
       .map(key=>[key,prefs.elements[key].checked]))});
   };
   find('memoryCancel').onclick=reset;

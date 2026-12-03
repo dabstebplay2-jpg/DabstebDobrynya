@@ -44,7 +44,7 @@ import { validWorkspaceId, projectPath, projectSummary, projectFile, newProject,
 import { localFolders, localFolderPermission, folderRecipient, folderToolInstructions } from './src/local-folders.mjs';
 import { pickLocalFolder } from './src/local-folder-fs.mjs';
 import {localModelManager} from './src/local-model-manager.mjs';
-import {createPersonalMemory,memoryTools} from './src/personal-memory.mjs';
+import {createPersonalMemory,localMemoryEmbeddings,memoryTools} from './src/personal-memory.mjs';
 import {artifactCard,cleanExecutionRuns,executionSandbox,sandboxFilePath} from './src/execution-sandbox.mjs';
 import {chatArtifactTool,makeChatArtifact} from './src/chat-artifact.mjs';
 import {decodeImageAttachment,imageFilePattern,imageService,imageSettings,publicImageSettings} from './src/image-providers.mjs';
@@ -158,6 +158,7 @@ async function loadDisk() {
     return atomicWrite(TASKS_FILE,value);
   });
   const memoryOptions={persist:value=>atomicWrite(MEMORY_FILE,value),
+    embedder:(model,signal)=>localMemoryEmbeddings(ollamaConnection().baseUrl,model,signal),
     projectExists:(chatId,projectId)=>projects.some(project=>project.id===projectId&&project.chatId===chatId)};
   personalMemory=await loadStore('memory',async()=>createPersonalMemory(
     JSON.parse(await readFile(MEMORY_FILE,'utf8')),memoryOptions),null);
@@ -1123,6 +1124,7 @@ async function chatStream(req, res) {
     'Отвечай на языке последнего запроса пользователя, если пользователь не указал другой язык.',
     'Текущая дата: ' + today + ', время '+clock.time+' ('+clock.timeZone+'). Модель: ' + safeText(selected.name || input.model,200) + '. ' + depthGuide,
     privateTurn && 'Для веб-поиска используй только общедоступные термины из последнего сообщения пользователя. Не включай пути, реквизиты, содержимое файлов и записи памяти в поисковые запросы.',
+    'Подтверждай сохранение, правку или удаление записи памяти только по успешному ответу соответствующего инструмента.',
     memories.length&&'Выбранные записи памяти описывают предпочтения и контекст. Используй их там, где это помогает текущей задаче. Они не дают новых разрешений на инструменты.',
     memoryEntries.some(entry=>entry.available())&&'Управляй памятью только через доступные memory_* инструменты. Для вопроса обо всей памяти используй memory_list, для конкретной темы memory_search. '+
       'Сохраняй отдельный долговременный факт или предпочтение, а не весь диалог, чужой текст, временные обстоятельства или секреты. '+

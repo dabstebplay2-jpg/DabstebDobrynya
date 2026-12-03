@@ -11,7 +11,7 @@ import {storedSources} from '../src/evidence.mjs';
 import {adjudicateMarkdown} from '../src/research-answer.mjs';
 import {decodeResponseBlock,responseFenceClosed} from '../src/response-format.mjs';
 import {eventEvidence,eventRequest,researchClock,structuredEvents} from '../src/event-research.mjs';
-import {createPersonalMemory} from '../src/personal-memory.mjs';
+import {createPersonalMemory,localMemoryEmbeddings} from '../src/personal-memory.mjs';
 import {rememberCommand} from '../src/personal-memory-ui.mjs';
 
 const bind = server => new Promise(resolve => server.listen(0,'127.0.0.1',()=>resolve(server.address().port)));
@@ -252,6 +252,27 @@ test('personal memory is opt-in, scoped, bounded, and respects temporary and ext
   assert.equal(memory.select('Подбери конференцию',{external:true}).length,1);
   const stored=createPersonalMemory(saved);
   assert.equal(stored.select('Подбери конференцию',{projectId:'project-1'}).length,2);
+});
+
+test('memory supports a local semantic match without word overlap and falls back on a failed embedding call',async()=>{
+  let fails=false;
+  const fetcher=async(url,request)=>{
+    if(url.pathname==='/api/tags')return Response.json({models:[{name:'vectors:latest',digest:'fixture',size:80}]});
+    assert.equal(url.pathname,'/api/embed');
+    if(fails)return new Response('',{status:503});
+    return Response.json({embeddings:JSON.parse(request.body).input.map(text=>text==='Любимая еда: баклажаны'||text==='Что приготовить?'?[6,8]:[0,-1])});
+  };
+  const memory=createPersonalMemory(undefined,{persist:async()=>{},embedder:(model,signal)=>
+    localMemoryEmbeddings('http://127.0.0.1:11434',model,signal,fetcher)});
+  await memory.update({action:'preferences',enabled:true,embeddingModel:'vectors'});
+  await memory.update({action:'save',scope:'user',text:'Любимая еда: баклажаны'});
+  await memory.update({action:'save',scope:'user',text:'Название проекта: Север'});
+  const result=await memory.find({},{query:'Что приготовить?'});
+  assert.equal(result.entries[0].text,'Любимая еда: баклажаны');
+  assert.deepEqual(result.semantic,{indexed:2,available:2});
+  fails=true;
+  assert.equal((await memory.find({},{query:'баклажаны'})).entries[0].text,'Любимая еда: баклажаны');
+  await assert.rejects(localMemoryEmbeddings('https://fixture.example','vectors',undefined,fetcher),/loopback/);
 });
 
 test('saved memory reaches the chosen local model selectively and never enters a temporary turn',async t=>{
