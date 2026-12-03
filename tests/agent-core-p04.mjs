@@ -396,6 +396,38 @@ test('P04 handles malformed arguments and recovers from a fifth-call gateway fai
   assert.ok(events.some(row=>row.type==='done'&&row.partial));
 });
 
+test('Polza DSML split across model deltas preserves text and reports the unfinished call',async t=>{
+  const dd=await fixture(t,(_request,res)=>{
+    start(res);
+    packet(res,{content:'Полезный префикс. <｜DS'});
+    packet(res,{content:'ML｜ calls><｜DSML｜ invoke name="workspace_read">'});
+    packet(res,{content:'<｜DSML｜ parameter name="path" string="true">index.html</｜DSML｜ parameter>'});
+    packet(res,{content:'</｜DSML｜ invoke></｜DSML｜ calls><｜end▁of▁sentence｜>'});
+    end(res);
+  },{provider:{adapter:'polza',apiKey:'fixture-key'}});
+  const events=await collect(dd.chat('Объясни структуру файла.',{searchMode:'off'}));
+  const output=events.filter(event=>['delta','validated_output'].includes(event.type)).map(event=>event.text).join('');
+  assert.equal(output.trim(),'Полезный префикс.');
+  assert.equal(dd.requests.length,1);
+  assert.equal(events.at(-1).reason,'tool_protocol');
+  assert.equal(events.at(-1).partial,true);
+  assert.ok(!events.some(event=>event.type==='workspace'));
+});
+
+test('a DSML-only turn gets one structured retry without executing the text',async t=>{
+  let rounds=0;
+  const dd=await fixture(t,(_request,res)=>{
+    rounds++;
+    plain(res,'<|DSML|tool_calls><|DSML|invoke name="web_search">unfinished');
+  },{provider:{adapter:'polza',apiKey:'fixture-key'}});
+  const events=await collect(dd.chat('Find release information.',{searchMode:'on'}));
+  assert.equal(rounds,2);
+  assert.ok(dd.requests[1].tools.some(tool=>tool.function.name==='web_search'));
+  assert.match(dd.requests[1].messages[0].content,/не выполнен/u);
+  assert.deepEqual(dd.queries,[]);
+  assert.equal(events.at(-1).reason,'tool_protocol');
+});
+
 const priorSource=storedSources([{url:'https://fixture.example/archive',title:'An earlier release note',readStatus:'read',
   excerpt:'The Atlas package introduced the Archive Mode for managed projects. The archive retains project notes for later review.'}])[0];
 const history=[

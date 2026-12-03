@@ -94,6 +94,7 @@ export function toolRegistry(entries, permissions, {chatId=null,provider,model,l
     const repeated=skip?.(call);
     if(repeated)return reject(repeated,'duplicate');
     const execute=async()=>{
+      if(signal?.aborted)return {ok:false,error:{...fixedError('TOOL_CANCELLED','Операция отменена.'),tool}};
       call.state='running';call.dispatched=true;
       observe({id:call.id,tool,phase:'running',args:call.arguments});
       notify({phase:'running',tool});

@@ -7,6 +7,12 @@ const budgetTokens = { minimal:1024, low:2048, medium:4096, high:8192, xhigh:163
 const list = value => Array.isArray(value) ? value : [];
 const dataUrl = value => typeof value==='string' && value.match(/^data:([^;,]+);base64,(.+)$/s);
 const finishReason = reason => ['max_tokens','MAX_TOKENS','length'].includes(reason) ? 'length' : reason;
+const dsmlStarts = Object.fromEntries(['｜DSML｜','|DSML|'].flatMap(prefix=>
+  ['',' '].flatMap(space=>['calls','tool_calls','function_calls','invoke','parameter'].map(tag=>{
+    const name=prefix+space+tag;
+    return ['<'+name+(['invoke','parameter'].includes(tag)?' ':'>'),'</'+name+'>'];
+  }))));
+const dsmlEndToken='<｜end▁of▁sentence｜>';
 
 // Reserved call markers can leak into text fields even when the transport supports
 // tool_calls. Drop their spans before forwarding text. Only structured calls may run.
@@ -14,10 +20,10 @@ export function toolMarkupFilter(emit,{toolNames=[]}={}) {
   const starts={'<|tool_call_start|>':'<|tool_call_end|>','<tool_call>':'</tool_call>',
     '<tool_calls>':'</tool_calls>','<function_call>':'</function_call>'};
   const thoughtStarts={'<think>':'</think>','<thinking>':'</thinking>'};
-  const hidden={...starts,...thoughtStarts};
-  const endings=Object.values(hidden);
+  const hidden={...starts,...thoughtStarts,...dsmlStarts};
+  const endings=[...Object.values(hidden),dsmlEndToken];
   const fences=['```','~~~'];
-  let pending='', closing='', seen=false, fence='', first=true, possibleJson='', discardJson=false;
+  let pending='', closing='', seen=false, dsml=false, fence='', first=true, possibleJson='', discardJson=false;
   const names=new Set(toolNames);
   const namedCall = value => {
     const match=value.match(/^\s*\{\s*(?:"function"\s*:\s*\{\s*)?"(?:name|tool)"\s*:\s*"([^"]*)"(?:\s*,\s*"arguments"\s*:\s*)?/u);
@@ -33,7 +39,8 @@ export function toolMarkupFilter(emit,{toolNames=[]}={}) {
         if(!closing&&next.at>0)visible+=pending.slice(0,next.at);
         if(fences.includes(next.marker)){visible+=next.marker;fence=fence?'':next.marker;}
         else {
-          if(!Object.hasOwn(thoughtStarts,next.marker)&&!Object.values(thoughtStarts).includes(next.marker))seen=true;
+          if(next.marker.includes('DSML'))dsml=true;
+          if(next.marker!==dsmlEndToken&&!Object.hasOwn(thoughtStarts,next.marker)&&!Object.values(thoughtStarts).includes(next.marker))seen=true;
           closing=hidden[next.marker]||'';
         }
         pending=pending.slice(next.at+next.marker.length);
@@ -72,12 +79,15 @@ export function toolMarkupFilter(emit,{toolNames=[]}={}) {
       if(internal)seen=true;else text(possibleJson);
       possibleJson='';
     }
-    if (!fence&&pending.startsWith('<')&&[...Object.keys(hidden),...endings].some(marker=>marker.startsWith(pending))) seen = true;
+    if (!fence&&pending.startsWith('<')&&[...Object.keys(hidden),...endings].some(marker=>marker.startsWith(pending))) {
+      seen=true;
+      if(pending.includes('DSML'))dsml=true;
+    }
     else if (!closing && pending) emit(pending);
     pending = '';
     return seen;
   }
-  return {push,finish};
+  return {push,finish,get dsml(){return dsml;}};
 }
 
 export function reasoningParameters(control, mode) {

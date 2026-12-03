@@ -560,16 +560,18 @@ async function modelRound({payload, target, kind, provider, signal, onContent, o
     }
   } catch (error) {
     if (signal.aborted || error.upstreamStatus) throw error;
+    visible.finish();
+    reasoning.finish();
     if (error instanceof TypeError) throw Object.assign(new Error('Поток провайдера прервался.'),{type:'interrupted',detail:error.cause?.message||error.message});
     throw Object.assign(new Error('Провайдер вернул некорректный ответ.'),{type:'protocol',upstreamStatus:response.status,detail:error.message});
   }
+  const rawContentCall = visible.finish(), rawThoughtCall = reasoning.finish();
   if (!completed) throw Object.assign(new Error('Провайдер прервал поток ответа.'),{type:'interrupted'});
   if (adapter==='llamacpp' && !finishReason) {
     throw Object.assign(new Error('llama-server не передал причину завершения ответа.'),{upstreamStatus:response.status});
   }
-  const rawContentCall = visible.finish(), rawThoughtCall = reasoning.finish();
   return {content,thought,...(reasoningField?{replayThought}:{}),reasoningField,reasoningTokens:usage.reasoning??reasoningTokens,finishReason,usage,
-    rawToolMarkup:rawContentCall||rawThoughtCall,
+    rawToolMarkup:rawContentCall||rawThoughtCall,rawDsml:visible.dsml||reasoning.dsml,
     ...(native ? native.finish() : {calls:collector.finish(kind)})};
 }
 
@@ -2408,7 +2410,8 @@ async function chatStream(req, res) {
         '- '+sourceLink(source)+'\n  '+source.excerpt.replace(/\s+/gu,' ').slice(0,230))].join('\n\n');
     };
     let retryModel=false;
-    let workspaceRecoveryAttempted = false, sawToolCalls = false;
+    let workspaceRecoveryAttempted = false, sawToolCalls = false, protocolRetry = false, rawCallUnresolved = false;
+    const invalidCalls=new Set();
     let folderRetried = false, folderResults = 0, folderFailures = 0, folderFailure;
     const folderFailureText = () => folderFailure ?
       (folderResults?'Последняя операция с папкой не завершилась. ':'Не удалось получить данные подключённой папки. ')+folderFailure.message :
@@ -2490,6 +2493,10 @@ async function chatStream(req, res) {
       const tools = [...offered.values()];
       const hasTools = tools.length > 0;
       const request={...payload,messages, ...(hasTools?{tools}:{})};
+      if(protocolRetry&&rawCallUnresolved){
+        request.messages=[{...messages[0],content:messages[0].content+'\nПредыдущий вызов пришёл в текстовом поле и не выполнен. '+
+          'Если для задачи требуется инструмент, отправь один структурированный API-вызов. Не утверждай, что операция выполнена, пока нет подтверждения.'},...messages.slice(1)];
+      }
       if(modelDriven&&hasTools&&available&&!explicitPrimary&&effectiveMode==='auto'&&engine==='llamacpp') {
         request.reasoning_effort='none';
         request.messages=[{...messages[0],content:messages[0].content+' Для выбора действия используй короткий инструментальный вызов либо сразу дай ответ.'},...messages.slice(1)];
@@ -2601,6 +2608,24 @@ async function chatStream(req, res) {
         }
         if (signal.aborted) throw signal.reason;
         throw e;
+      }
+      if(!answer.calls.length&&(answer.rawDsml||answer.finishReason==='tool_calls'||hasTools&&answer.rawToolMarkup)&&
+        answer.finishReason!=='length'){
+        rawCallUnresolved=true;
+        const message='Провайдер передал некорректный вызов инструмента. Операция не выполнена.';
+        reportTurn({component:'agent',operation:'tool_protocol',code:'TOOL_CALL_UNRESOLVED',severity:'warning'});
+        if(!protocolRetry&&hasTools&&round<agentLimits.answerRounds-1&&!answer.content.trim()&&!count){
+          protocolRetry=true;
+          retryModel=true;
+          emit(res,{type:'status',text:'Запрашиваю корректный вызов инструмента…'});
+          continue;
+        }
+        emit(res,{type:'warning',text:message});
+        if(!roundText&&answer.content.trim())publishOutput(answer.content);
+        if(!count)publishOutput(message);
+        hasPartial=true;
+        completionReason='tool_protocol';
+        break;
       }
       if(finalization&&modelDriven&&nativeSearch&&!answer.calls.length&&answer.content.trim()){
         agentStats.termination=finalization;
@@ -2811,6 +2836,12 @@ async function chatStream(req, res) {
         if (call.name==='web_search' && !exchange.result.ok &&
           ['SEARCH_LIMIT','SEARCH_PRIVATE_QUERY','TOOL_NOT_AVAILABLE'].includes(exchange.result.error?.code)) webRetries++;
         exchanges.push({...exchange,nativeId:call.nativeId});
+        if(exchange.result.ok){
+          invalidCalls.delete(call.name);
+          rawCallUnresolved=false;
+        }else if(['INVALID_TOOL_CALL','INVALID_TOOL_JSON','INVALID_TOOL_ARGUMENTS','TOOL_NORMALIZATION_FAILED'].includes(exchange.result.error?.code)){
+          invalidCalls.add(call.name);
+        }
         if (folder && (call.name?.startsWith('folder_') || (!offered.has(call.name) &&
             !['web_search','image_search','read_sources','publish_section'].includes(call.name)))) {
           if (exchange.result.ok) {
@@ -2859,6 +2890,11 @@ async function chatStream(req, res) {
         (folder&&(folderFailure||(folderNeedsEvidence&&!folderResults))))) completionReason='tool';
     if(!completionReason&&count&&searchUnavailable&&searchReports.length){
       hasPartial=true;completionReason='tool_unavailable';
+    }
+    if(!completionReason&&(rawCallUnresolved||invalidCalls.size)){
+      hasPartial=true;
+      completionReason='tool_protocol';
+      emit(res,{type:'warning',text:'Один из вызовов инструмента не удалось восстановить.'});
     }
     if (legacySearch && available && (queriesUsed||researchActive)) emit(res,{type:'research_metrics',...researchMetrics.snapshot({
       searchQueries:queriesUsed,found:allSources.length,read:allSources.filter(source=>source.readStatus==='read').length
