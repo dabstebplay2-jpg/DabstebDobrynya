@@ -82,7 +82,7 @@ export function agentAnswerDraft(draft,materials,evidence,{events=false}={}) {
     const selected=scored.filter(item=>explicit.length||item.score>=2).slice(0,explicit.length?5:2);
     rows.push({markdown:[heading,markdown].filter(Boolean).join('\n\n'),refs:selected.map(({record})=>record.ref)});
     heading='';
-    if(rows.length===(events?14:8))break;
+    if(rows.length===14)break;
   }
   return JSON.stringify({blocks:rows});
 }

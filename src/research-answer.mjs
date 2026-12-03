@@ -83,7 +83,7 @@ function unknownNumber(markdown, refs) {
   return [...numbers(markdown)].some(number=>!allowed.has(number));
 }
 
-export function parseMarkdownAnswer(content, materials, maximumBlocks=8) {
+export function parseMarkdownAnswer(content, materials, maximumBlocks=8,{allowUnreferenced=false}={}) {
   const rows=strictPlannerJson(content)?.blocks;
   if(!Array.isArray(rows)||rows.length>maximumBlocks)return {blocks:[],issues:[{id:0,reason:'format'}]};
   const byRef=new Map(materials.map(record=>[record.ref,record]));
@@ -91,7 +91,7 @@ export function parseMarkdownAnswer(content, materials, maximumBlocks=8) {
   rows.forEach((row,index)=>{
     const id=index+1;
     const refs=Array.isArray(row?.refs)&&row.refs.length<=8?[...new Set(row.refs)].map(ref=>byRef.get(ref)):[];
-    if(!refs.length||refs.some(ref=>!ref)){
+    if((!allowUnreferenced&&!refs.length)||refs.some(ref=>!ref)){
       issues.push({id,reason:'source'});return;
     }
     const markdown=safeMarkdown(row.markdown);
@@ -219,12 +219,15 @@ export function answerSections(blocks, bundle, issues) {
     const group=block.group||block.id;
     if(!groups.has(group))groups.set(group,{heading:block.heading,parts:[],sources:new Map()});
     const section=groups.get(group);
-    section.parts.push(block.markdown);
-    for(const {row} of block.refs)section.sources.set(row.sourceId,row);
+    const links=[];
+    for(const {row} of block.refs){
+      if(!section.sources.has(row.sourceId))links.push(sourceLink(row));
+      section.sources.set(row.sourceId,row);
+    }
+    section.parts.push(block.markdown+(links.length?(block.markdown.includes('\n')?'\n\n':' ')+links.join(' · '):''));
   }
   for(const {heading,parts,sources} of groups.values()){
-    sections.push({text:(heading?heading+'\n\n':'')+parts.join(' ')+'\n\n'+
-      [...sources.values()].map(row=>sourceLink(row)).join(' · '),references:[...sources.keys()]});
+    sections.push({text:(heading?heading+'\n\n':'')+parts.join(' '),references:[...sources.keys()]});
   }
   const ambiguous=bundle.entities.find(entity=>entity.status==='ambiguous');
   const gaps=bundle.gaps.filter(facet=>!['core','identity'].includes(facet.id));

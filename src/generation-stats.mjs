@@ -165,7 +165,7 @@ export function cleanGenerationStats(raw) {
     issues:pick(raw.issues,issueNames,count),search:{
       ...pick(raw.search,['searchQueries','found','read','used','reused','retries','webRequests','foundRaw','filtered',
         'failedReads','searchCacheHits','pageCacheHits','evidence','verified','rejected','firstSearchMs','firstToolMs',
-        'iterations','resultBytes','publishedBlocks','repaired'],count),
+        'iterations','resultBytes','publishedBlocks','repaired','direct','unavailable','unverified'],count),
       ...(verificationStates.includes(raw.search?.verification)?{verification:raw.search.verification}:{}),
       ...(['completed','partial','failed'].includes(raw.search?.answerStatus)?{answerStatus:raw.search.answerStatus}:{})
     }};

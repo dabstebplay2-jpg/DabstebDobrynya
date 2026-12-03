@@ -1379,6 +1379,9 @@ function renderCurrentSettings() {
       ['Кеш выдачи',stats.search?.searchCacheHits],['Кеш страниц',stats.search?.pageCacheHits],
       ['Фрагменты доказательств',stats.search?.evidence],['Подтверждённые утверждения',stats.search?.verified],
       ['Исключённые утверждения',stats.search?.rejected],
+      ['Неподтверждённые утверждения',stats.search?.unverified],
+      ['URL, запрошенные моделью',stats.search?.direct],
+      ['Недоступные страницы',stats.search?.unavailable],
       ['Найдено источников',stats.search?.found],['Прочитано источников',stats.search?.read],
       ['Использовано источников',stats.search?.used],['Из предыдущего хода',stats.search?.reused||null],
       ['Проверка сведений',verificationLabel[stats.search?.verification]]

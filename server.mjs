@@ -1038,9 +1038,9 @@ async function chatStream(req, res) {
   const blockedReason = savedOnly?'Запрошен ответ по уже собранным материалам':!extensions.enabled('web_search')?'Веб-поиск отключён в инструментах':!searchSettings.enabled ? 'Поиск отключён в настройках' :
     selectedMode === 'off' ? 'Поиск выключен в чате' : budget===0 ? 'Лимит поиска равен 0' : '';
   const allSources = [], seenQueries = new Set(), seenImageQueries = new Set(), byUrl = new Map(), byCanonicalUrl=new Map();
-  const previousResearch=modelDriven&&!privateTurn&&!intent.greeting?
-    input.messages.findLast(message=>message.role==='assistant'):null;
-  const previousSources=previousResearch?recentSources([previousResearch]).slice(0,6).map(source=>({...source,used:false,fromContext:true})):[];
+  const lastAnswer=input.messages.findLast(message=>message.role==='assistant');
+  const previousSources=modelDriven&&!privateTurn&&!intent.greeting?
+    recentSources(savedOnly?[lastAnswer].filter(Boolean):input.messages).map(source=>({...source,used:false,fromContext:true})):[];
   const archivedEvidence=new Map(previousSources.map(source=>[source.reference,source]));
   const contextSources = (modelDriven?savedOnly?previousSources:[]:folder||intent.greeting||localWorkspaceTask||
     answerMarkdown&&managedIntent?.immediate&&!managedIntent.context.length?[]:recentSources(input.messages))
@@ -1303,7 +1303,9 @@ async function chatStream(req, res) {
   function emitSources(extra = []) {
     const items=[...allSources,...extra];
     if(items.length)generation.search({
-      found:allSources.length,read:items.filter(source=>source.readStatus==='read'&&source.excerpt).length,
+      found:allSources.filter(source=>!source.direct||source.foundBySearch).length,direct:allSources.filter(source=>source.direct).length,
+      unavailable:items.filter(source=>['unavailable','error','timeout','short'].includes(source.readStatus)).length,
+      read:items.filter(source=>source.readStatus==='read'&&source.excerpt).length,
       used:items.filter(source=>source.used===true).length,reused:extra.filter(source=>source.fromContext).length
     });
     emit(res, { type: 'sources', items });
@@ -1450,7 +1452,10 @@ async function chatStream(req, res) {
           candidateQueries.set(item.url, query);
           fresh.push(source);
         }
-        if (source) localSources.add(source);
+        if (source) {
+          source.foundBySearch=true;
+          localSources.add(source);
+        }
       }
     }
     for (const source of allSources) source.preferred = requestedSource(source.url,sourcePolicy());
@@ -1784,7 +1789,7 @@ async function chatStream(req, res) {
     };
     try {
       if(materials.length&&!bundle.entities.some(row=>row.status==='ambiguous')){
-        if(modelAnswer)draft=parseMarkdownAnswer(agentAnswerDraft(modelDraft,materials,evidence,{events:!!events}),materials,events?14:8);
+        if(modelAnswer)draft=parseMarkdownAnswer(agentAnswerDraft(modelDraft,materials,evidence,{events:!!events}),materials,14,{allowUnreferenced:true});
         else {
           const brief=managedIntent.facets.length<=1&&['fact','recommendation'].includes(managedIntent.category);
           const output=Math.min(window>=16000?2200:1800,brief?850:2200);
@@ -1796,9 +1801,10 @@ async function chatStream(req, res) {
         }
         units=verificationUnits(draft.blocks);
         if(events?.upcoming)units=units.map(unit=>({...unit,eventConflict:eventEvidence(unit.markdown,materials,today)}));
-        if(units.length){
-          const review=await check(units);
-          audited=adjudicateMarkdown(units,review.content);
+        const checkable=units.filter(unit=>unit.refs.length);
+        if(checkable.length){
+          const review=await check(checkable);
+          audited=adjudicateMarkdown(checkable,review.content);
           if(audited.repairs.length && (!task||task.steps-task.fromStep<task.limits.maxSteps)){
             const checked=await check(audited.repairs.slice(0,3),true);
             repaired=adjudicateMarkdown(audited.repairs,checked.content,{allowRepair:false}).accepted;
@@ -1810,16 +1816,23 @@ async function chatStream(req, res) {
       failure=true;
     }
     const repairedIds=new Set(repaired.map(block=>block.id));
-    const issues=[...draft.issues,...audited.issues.filter(issue=>!repairedIds.has(issue.id))];
+    const issues=[...draft.issues,...audited.issues.filter(issue=>!repairedIds.has(issue.id)),
+      ...units.filter(unit=>!unit.refs.length).map(unit=>({id:unit.id,status:'unverified',reason:'source'}))];
     const accepted=[...audited.accepted,...repaired];
     const result=answerSections(accepted,bundle,issues);
     if(modelAnswer){
       const technical=failure||issues.some(issue=>issue.status==='unchecked');
-      const rejected=new Set(issues.filter(issue=>issue.status==='contradicted'||issue.status==='conflicting').map(issue=>issue.id));
+      const rejected=new Set(audited.issues.filter(issue=>!repairedIds.has(issue.id)&&
+        (issue.status==='contradicted'||issue.status==='conflicting')).map(issue=>issue.id));
       const checkedIds=new Set(accepted.map(block=>block.id));
+      const headings=new Set(accepted.filter(block=>block.heading).map(block=>block.heading));
       const preserved=units.filter(unit=>!checkedIds.has(unit.id)&&!rejected.has(unit.id))
-        .map(unit=>[unit.heading,unit.markdown].filter(Boolean).join('\n\n')).join('\n\n');
-      if(!accepted.length||technical&&preserved){
+        .map(unit=>{
+          if(!unit.heading||headings.has(unit.heading))return unit.markdown;
+          headings.add(unit.heading);
+          return unit.heading+'\n\n'+unit.markdown;
+        }).join('\n\n');
+      if(!accepted.length||preserved){
         const qualified=provisionalAgentAnswer(!accepted.length&&!rejected.size?modelDraft:preserved,
           evidence,answerIntent.language,technical);
         if(qualified){
@@ -1830,7 +1843,8 @@ async function chatStream(req, res) {
     }
     const status=failure?'failed':!accepted.length?'unverified':result.partial?'partial':'verified';
     generation.search({verification:status,answerStatus:answerStatus||(modelAnswer||accepted.length?'completed':'partial')});
-    Object.assign(managedCounts,{verified:accepted.length,rejected:issues.length,repaired:repaired.length,publishedBlocks:0});
+    const rejected=issues.filter(issue=>issue.status==='contradicted'||issue.status==='conflicting').length;
+    Object.assign(managedCounts,{verified:accepted.length,rejected,unverified:issues.length-rejected,repaired:repaired.length,publishedBlocks:0});
     journal.record('research-blocks','search_verdict',status==='verified'?'completed':'partial',
       {code:'EVIDENCE_'+status.toUpperCase(),items:[...issues.map(issue=>'Блок '+issue.id+' · '+[issue.status,issue.reason].filter(Boolean).join(' · ')),
         ...(repaired.length?['Исправлено и повторно проверено: '+repaired.length]:[]),
@@ -2217,13 +2231,18 @@ async function chatStream(req, res) {
             }
             const url=!sensitiveTurn()&&agentPageUrl(value,text=>redact(text)===text);
             if(!url){rejected.push({index,code:'PAGE_REFERENCE_NOT_ALLOWED'});continue;}
-            let source=byUrl.get(url);
+            const key=resultUrlKey(url);
+            let source=byCanonicalUrl.get(key);
             if(!source&&allSources.length<MAX_SOURCES) {
               source={...storedSources([{url,direct:true}])[0],number:allSources.length+1,direct:true};
               allSources.push(source);byUrl.set(url,source);
+              byCanonicalUrl.set(key,source);
               candidateQueries.set(url,args.focus||latestRequest);
             }
-            if(source&&!candidates.includes(source))candidates.push(source);
+            if(source){
+              source.direct=true;
+              if(!candidates.includes(source))candidates.push(source);
+            }
           }
           emit(res,{type:'web_action',tool:'read_sources',origin:'model',references:candidates.map(source=>source.reference),rejected});
         }
@@ -2246,8 +2265,8 @@ async function chatStream(req, res) {
         const details=modelDriven?{rejected,sourceOrigin:'untrusted_public_web'}:{};
         if(!candidates.length||!candidates.some(source=>source.excerpt))return {ok:false,sources,...details,status:'failed',error:{
           code:'PAGE_CONTENT_UNAVAILABLE',message:'По указанным ссылкам не получен пригодный текст.',retryable:false}};
-        if(modelDriven&&!reused&&!expanded&&!freshReads.some(source=>source.excerpt))return {ok:false,sources,...details,error:{
-          code:'PAGE_NO_NEW_PASSAGE',message:'Этот материал уже доступен. Используйте имеющиеся фрагменты, смените запрос или завершите ответ.',retryable:false}};
+        if(modelDriven&&!reused&&!expanded&&!freshReads.some(source=>source.excerpt))return {sources,...details,
+          status:'already_available',message:'Этот материал уже доступен. Используйте имеющиеся фрагменты или уточните запрос.'};
         return {sources,...details,readingAvailable:reading.available,...(candidates.some(source=>!source.excerpt)?{warning:{
           code:'PAGE_CONTENT_PARTIAL',message:'Пригодный текст получен только для части ссылок.'}}:{})};
       }},
@@ -2629,6 +2648,7 @@ async function chatStream(req, res) {
         rawCallUnresolved=true;
         const message='Провайдер передал некорректный вызов инструмента. Операция не выполнена.';
         reportTurn({component:'agent',operation:'tool_protocol',code:'TOOL_CALL_UNRESOLVED',severity:'warning'});
+        if(!answer.content.trim()&&!count&&useful()&&startFinal('tool_protocol',round))continue;
         if(!protocolRetry&&hasTools&&round<agentLimits.answerRounds-1&&!answer.content.trim()&&!count){
           protocolRetry=true;
           retryModel=true;
