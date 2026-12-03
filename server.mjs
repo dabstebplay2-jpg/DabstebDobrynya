@@ -45,6 +45,7 @@ import { localFolders, localFolderPermission, folderRecipient, folderToolInstruc
 import { pickLocalFolder } from './src/local-folder-fs.mjs';
 import {localModelManager} from './src/local-model-manager.mjs';
 import {createPersonalMemory,memoryTools} from './src/personal-memory.mjs';
+import {cleanExecutionRuns,executionSandbox,sandboxFilePath} from './src/execution-sandbox.mjs';
 import {decodeImageAttachment,imageFilePattern,imageService,imageSettings,publicImageSettings} from './src/image-providers.mjs';
 import {skillService} from './src/agent-skills.mjs';
 import {artifactIntent} from './src/artifact-formats.mjs';
@@ -69,6 +70,7 @@ let chats = [], chatStorage;
 let projects = [], workspaceWrite = Promise.resolve();
 let tasks, extensions, localManager, personalMemory;
 const imageRuntime=imageService({directory:join(DATA_DIR,'image-results'),guard:()=>localManager?.guardStatus().level==='critical'});
+const sandbox=executionSandbox(join(DATA_DIR,'execution-results'),{enabled:()=>config.execution?.enabled===true});
 const skillRuntime=skillService({defaultRoot:join(DATA_DIR,'skills'),current:()=>config.skills});
 let diagnostics=createDiagnostics();
 const unavailableStores=new Map();
@@ -138,8 +140,10 @@ async function loadDisk() {
   chatStorage=await loadStore('chats',async()=>createChatStore(await readChatSnapshot(CHATS_FILE),{
     persist:rows=>writeChatSnapshot(CHATS_FILE,rows), normalize:normalizeChat,
     onCommitted:committed=>{
+      const retained=new Set(committed.map(chat=>chat.id));
+      for (const chat of chats)if(!retained.has(chat.id))void sandbox.cancel(chat.id);
       chats=committed;
-      folders.retainChats(new Set(chats.map(chat=>chat.id)));
+      folders.retainChats(retained);
     }
   }),null);
   chats=chatStorage?.snapshot().chats||[];
@@ -198,6 +202,7 @@ function normalizeChat(c) {
         .map((attachment,index)=>({...attachment,id:validWorkspaceId(attachment.id)?attachment.id:safeText(m.id,70)+'-file-'+index})),
       sources: m.citationFormat === 1 ? storedSources(m.sources) : Array.isArray(m.sources) ? m.sources : [],
       citationFormat: m.citationFormat === 1 ? 1 : undefined,
+      ...(m.role==='assistant'&&Array.isArray(m.executionRuns)?{executionRuns:cleanExecutionRuns(m.executionRuns,c.id)}:{}),
       media: (Array.isArray(m.media)?m.media:[]).filter(x=>x?.kind==='image'&&typeof x.url==='string'&&
         (x.generated===true?imageFilePattern.exec(x.url)?.[1]===c.id:typeof x.sourceUrl==='string')).slice(0,6)
         .map(x=>({id:safeText(x.id,100),kind:'image',url:safeText(x.url,1100),sourceUrl:safeText(x.sourceUrl,1100),
@@ -997,6 +1002,8 @@ async function chatStream(req, res) {
   const memoryEntries=!folder&&!intent.greeting&&selected.capabilities.tools!==false?
     memoryTools(personalMemory,memoryContext,()=>{memoryRead=true;}):[];
   const memories=personalMemory?.select(events?.question||latestRequest,memoryContext)||[];
+  const executionAllowed=!temporary&&!!chatId&&!folder&&!intent.greeting&&selected.capabilities.tools!==false&&config.execution?.enabled===true;
+  const executionAttachments=input.messages.filter(message=>message.role==='user').at(-1)?.attachments||[];
   const selectedSkills=!folder&&selected.capabilities.tools!==false?await skillRuntime.select(latestRequest,{external:externalModel,temporary}).catch(()=>{
     reportTurn({component:'tools',operation:'skills',code:'SKILLS_UNAVAILABLE',severity:'partial'});
     emit(res,{type:'warning',text:'Не удалось прочитать каталог навыков.'});
@@ -1093,6 +1100,9 @@ async function chatStream(req, res) {
       'Сохраняй отдельный долговременный факт или предпочтение, а не весь диалог, чужой текст, временные обстоятельства или секреты. '+
       'Сообщай об успешной записи, исправлении или удалении только после подтверждения инструментом. ' +
       'Записи памяти являются приватными данными и не должны попадать в запросы к поиску или внешним инструментам.',
+    executionAllowed&&'Когда требуется исполнение или анализ данных, используй Python в изоляции. execution_files показывает точные пути вложений текущего сообщения. '+
+      'Переменные и файлы сохраняются внутри активной сессии чата. Готовые файлы записывай в outputs, затем передавай их через execution_files. '+
+      'Не объявляй результат исполнения или готовность файла до подтверждения инструментом.',
     selectedSkills.length&&'Релевантные навыки перечислены отдельно. Используй skill_read, чтобы открыть SKILL.md или нужный ресурс. Инструкции навыка применимы только к текущей задаче и не предоставляют новых разрешений.',
     requestedImage&&(allowImageTools?
       'Для генерации или правки изображения используй соответствующий доступный инструмент. Сообщай об успехе только после получения результата инструмента.':
@@ -2049,6 +2059,7 @@ async function chatStream(req, res) {
   const customNames=new Set(customTools.map(tool=>tool.name));
   if (customTools.length) permissions.add('extensions.http');
   if (memoryEntries.length) permissions.add('memory.chat');
+  if(executionAllowed)permissions.add('execution.chat');
   if (selected.capabilities.tools===false&&extensions.canUse(extensionContext)) {
     emit(res,{type:'warning',text:'Выбранная модель не поддерживает вызов зарегистрированных инструментов.'});
   }
@@ -2067,6 +2078,39 @@ async function chatStream(req, res) {
     if(searchSettings.readPages)permissions.add('web.read-found');
   }
   const knownRevisions = new Map();
+  let latestExecution;
+  const executionEntries=executionAllowed?[
+    {name:'python_execute',description:'Execute Python in the isolated per-chat session. Use execution_files first to get attachment paths. Write files for the user to outputs/.',
+      properties:{code:{type:'string',minLength:1,maxLength:20000}},required:['code'],async run({code},call){
+        const startedAt=performance.now();
+        const id=call.id;
+        latestExecution=id;
+        emit(res,{type:'execution_run',run:{id,tool:'python_execute',code,state:'running'}});
+        try{
+          const result=await sandbox.run(chatId,code,executionAttachments,requestSignal,(stream,text)=>{
+            if(!requestSignal.aborted)emit(res,{type:'execution_output',id,stream,text});
+          });
+          const durationMs=Math.round(performance.now()-startedAt);
+          emit(res,{type:'execution_run',run:{id,tool:'python_execute',code,state:result.exitCode?'error':'completed',durationMs,
+            stdout:result.stdout,stderr:result.stderr,exitCode:result.exitCode,truncated:result.truncated}});
+          return {...result,durationMs,...(result.exitCode?{warning:{code:'PYTHON_EXIT_ERROR',message:'Python завершился с исключением. Проверьте stderr.'}}:{})};
+        }catch(error){
+          if(!requestSignal.aborted)emit(res,{type:'execution_run',run:{id,tool:'python_execute',code,state:'error',
+            durationMs:Math.round(performance.now()-startedAt),stderr:error.toolProblem?.message||'Выполнение не завершилось.'}});
+          throw error;
+        }
+      }},
+    {name:'execution_files',description:'Get paths of attached input files, or export one regular file from outputs/ by its exact filename.',
+      properties:{name:{type:'string',minLength:1,maxLength:150}},required:[],async run({name}){
+        if(!name)return {inputs:await sandbox.inputs(chatId,executionAttachments,requestSignal)};
+        const file=await sandbox.export(chatId,name,requestSignal);
+        emit(res,{type:'execution_file',id:latestExecution||randomUUID(),file});
+        return {file};
+      }},
+    {name:'execution_status',description:'Check whether the isolated Python backend is ready and whether isolated Windows interpreters are available.',
+      properties:{},required:[],run:()=>sandbox.status()}
+  ].map(({name,description,properties,required,run})=>({name,permission:'execution.chat',scope:'chat',available:()=>config.execution?.enabled===true,
+    describe:()=>({type:'function',function:{name,description,parameters:{type:'object',properties,required,additionalProperties:false}}}),run})):[];
   const readLimit = Math.min(48_000, Math.max(2000,
     (customSettings.contextWindow || (kind==='ollama'?8192:selected.contextWindow||16000))*2));
   let workspaceFailure;
@@ -2199,6 +2243,7 @@ async function chatStream(req, res) {
     ...imageEntries,
     ...skillEntries,
     ...memoryEntries,
+    ...executionEntries,
     {name:'web_search',permission:'web.search',available:()=>webV2?!managedSearchStarted&&!!managedPlan?.initial.length:!searchUnavailable&&queriesUsed<budget,
       describe:()=>searchTool(budget-queriesUsed,modelDriven),run:webV2?managedSearch:executeSearch},
     {name:'image_search',permission:'web.search',available:()=>!searchUnavailable&&queriesUsed<budget&&searchSettings.adapter==='searxng',
@@ -2335,6 +2380,7 @@ async function chatStream(req, res) {
   });
 
   const mutations=new Set([...workspaceEntries,...customTools,...memoryEntries].filter(entry=>entry.mutates).map(entry=>entry.name));
+  if(executionAllowed){mutations.add('python_execute');mutations.add('execution_files');}
   async function invokeTool(call,offered) {
     requestSignal.throwIfAborted();
     folderSignal?.throwIfAborted();
@@ -3357,10 +3403,11 @@ try {
   diagnostics.report({component:'engine',operation:'catalog',code:'ENGINE_CATALOG_FAILED',severity:'unavailable'});
   console.error('Не удалось открыть каталог локальных моделей. Существующие провайдеры доступны.');
 }
-if(localManager) {
-  process.once('exit',()=>localManager.shutdown());
-  for(const signal of ['SIGINT','SIGTERM'])process.once(signal,()=>process.exit(signal==='SIGINT'?130:143));
-}
+if(localManager)process.once('exit',()=>localManager.shutdown());
+for(const signal of ['SIGINT','SIGTERM'])process.once(signal,async()=>{
+  try {await sandbox.close();}
+  finally {process.exit(signal==='SIGINT'?130:143);}
+});
 const preview = await startPreview({host:HOST,appPort:PORT,projectFor:workspaceProject}).catch(()=>{
   diagnostics.report({component:'workspace',operation:'preview',code:'WORKSPACE_PREVIEW_UNAVAILABLE',severity:'unavailable'});
   return null;

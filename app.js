@@ -1275,6 +1275,7 @@ function renderCurrentSettings() {
         <details class="model-thought" data-keep="thought" ${openDetails.has(m.id+':thought')?'open':''} hidden>
           <summary>${icon('brain')} Рассуждения модели ${icon('chevron-down')}</summary><pre aria-label="Рассуждения модели" tabindex="0"></pre>
         </details>
+        <div data-execution-runs></div>
         <div class="message-content" data-live-content><div data-stream-text></div><div data-stream-media></div></div>
         <details class="response-sources" data-keep="sources" ${openDetails.has(m.id+':sources')?'open':''} hidden>
           <summary><span></span>${icon('chevron-down')}</summary><div data-source-groups></div>
@@ -1472,6 +1473,7 @@ function renderCurrentSettings() {
       if (!live && chat) void saveNow(chat.id).catch(()=>{});
     }
     updateGenerationStats(article,message);
+    updateExecutionRuns(article,message,live);
     const media = article.querySelector('[data-stream-media]');
     if (media.items !== message.media) {
       media.innerHTML = message.localFolderAnswer ? '' : (message.media || []).map(mediaMarkup).join('');
@@ -1528,6 +1530,33 @@ function renderCurrentSettings() {
     }
     if (stick) scrollToEnd();
     else showJump();
+  }
+  function updateExecutionRuns(article,message,live){
+    const root=article.querySelector('[data-execution-runs]');
+    if(root.runs===message.executionRuns&&root.live===live)return;
+    const opened=new Set([...root.querySelectorAll('details[open]')].map(node=>node.dataset.run));
+    root.runs=message.executionRuns;
+    root.live=live;
+    const states={running:'выполняется',completed:'завершено',error:'ошибка',cancelled:'остановлено'};
+    root.innerHTML=(message.executionRuns||[]).map(run=>{
+      const state=run.state==='running'&&!live?'cancelled':run.state;
+      const label=run.code?'Выполнение Python':'Файлы Python';
+      const downloads=(run.files||[]).filter(file=>/^\/api\/execution\/files\/[\w-]{1,80}\/[a-f\d-]{36}$/u.test(file.href));
+      const streams=[['STDOUT',run.stdout],['STDERR',run.stderr]].filter(([,text])=>text);
+      const metadata=[states[state],Number.isInteger(run.exitCode)?'код '+run.exitCode:null,
+        run.durationMs>=0?(run.durationMs/1000).toLocaleString('ru-RU',{maximumFractionDigits:2})+' с':null].filter(Boolean).join(' · ');
+      return `<details class="model-thought execution-run" data-run="${esc(run.id)}" ${opened.has(run.id)?'open':''}>
+        <summary>${icon('code')} ${label}<small>${esc(metadata)}</small>${icon('chevron-down')}</summary>
+        ${run.code?`<button class="button secondary small" type="button" data-copy-execution="${esc(run.id)}">Копировать код</button><pre tabindex="0">${esc(run.code)}</pre>`:''}
+        ${streams.map(([name,text])=>`<div class="execution-output"><strong>${name}</strong><pre tabindex="0">${esc(text)}</pre></div>`).join('')}
+        ${run.truncated?'<p class="help">Вывод сокращён.</p>':''}</details>
+        ${downloads.length?`<div class="msg-files">${downloads.map(file=>`<a class="file-tile" href="${esc(file.href)}" download>${icon('file')}
+          <span title="${esc(file.name)}">${esc(file.name)} <small>· ${new Intl.NumberFormat('ru-RU').format(file.size)} Б · Скачать</small></span></a>`).join('')}</div>`:''}`;
+    }).join('');
+    for(const button of root.querySelectorAll('[data-copy-execution]'))button.onclick=()=>{
+      const run=message.executionRuns.find(item=>item.id===button.dataset.copyExecution);
+      if(run?.code)void copy(run.code);
+    };
   }
   function requestRender() {
     if (renderPending) return;
@@ -1741,6 +1770,24 @@ function renderCurrentSettings() {
             if (stats) assistant.generationStats=stats;
             break;
           }
+          case 'execution_run': {
+            const previous=assistant.executionRuns||[];
+            const run={...previous.find(item=>item.id===packet.run.id),...packet.run};
+            assistant.executionRuns=[...previous.filter(item=>item.id!==run.id),run].slice(-8);
+            if(run.state!=='running')void saveNow(c.id).catch(()=>{});
+            break;
+          }
+          case 'execution_output':
+            if(['stdout','stderr'].includes(packet.stream))assistant.executionRuns=assistant.executionRuns?.map(run=>run.id===packet.id?
+              {...run,[packet.stream]:((run[packet.stream]||'')+packet.text).slice(0,12000)}:run);
+            break;
+          case 'execution_file': {
+            const previous=assistant.executionRuns||[];
+            const run=previous.find(item=>item.id===packet.id)||{id:packet.id,tool:'python_execute',state:'completed'};
+            assistant.executionRuns=[...previous.filter(item=>item.id!==run.id),{...run,files:[...(run.files||[]),packet.file].slice(-8)}].slice(-8);
+            void saveNow(c.id).catch(()=>{});
+            break;
+          }
           case 'research_metrics':
             assistant.generationStats=cleanGenerationStats({...assistant.generationStats,search:{...assistant.generationStats.search,...packet}});
             break;
@@ -1787,6 +1834,8 @@ function renderCurrentSettings() {
       }
     } finally{
       clearInterval(timer);
+      if(assistant.executionRuns)assistant.executionRuns=assistant.executionRuns.map(run=>run.state==='running'?
+        {...run,state:controller.signal.aborted?'cancelled':'error'}:run);
       const connection=state.config?.providers.find(provider=>provider.id===payload.providerId);
       if (connection?.adapter==='llamacpp' && !state.catalogStatus.get(connection.id)?.busy) {
         if (assistant.errorType==='network') {
@@ -1831,9 +1880,25 @@ function renderCurrentSettings() {
     if(state.config)state.config.images={provider:data.provider,ratio:data.ratio};
   }});
   const skillsSetup=agentSkillsUI($('skillsPane'),{api,jsonOpts});
+  async function refreshExecution(enabled){
+    const form=$('executionSettings'), status=$('executionStatus');
+    if(form.inert)return;
+    form.inert=true;
+    status.textContent='Проверяю локальную среду…';
+    try{
+      const data=await api('/api/execution',typeof enabled==='boolean'?jsonOpts('PUT',{enabled}):undefined);
+      form.elements.enabled.checked=data.enabled;
+      status.textContent=data.python==='ready'?(data.enabled?'Python готов к исполнению.':'Python доступен. Для работы включите разрешение.'):
+        'Python недоступен. Проверьте Docker Desktop и образ DD Execution.';
+    }catch(error){status.textContent=error.message;}
+    finally{form.inert=false;}
+  }
+  $('executionSettings').onsubmit=event=>{event.preventDefault();void refreshExecution(event.currentTarget.elements.enabled.checked);};
+  $('executionCheck').onclick=()=>void refreshExecution();
   function openSettings(tab='general'){closePopups();const d=$('settingsModal');if(!d.open)d.showModal();chooseTab(tab);fillSettings();}
   function chooseTab(tab){if(tab!=='extensions'&&$('extensionsPane').classList.contains('hidden')===false&&!extensionSettings.canLeave())return;
     if(tab==='extensions')void extensionSettings.refresh();
+    if(tab==='execution')void refreshExecution();
     if(tab==='memory')void personalMemory.refresh();
     if(tab==='images')void imageSetup.refresh();
     if(tab==='skills')void skillsSetup.refresh();

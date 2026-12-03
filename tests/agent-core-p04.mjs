@@ -98,6 +98,32 @@ async function* packets(response) {
   if(buffer.trim())yield JSON.parse(buffer);
 }
 
+test('HTTP tool loop returns a real Python artifact and downloads its persisted bytes',{
+  skip:process.env.DD_TEST_EXECUTION!=='1',timeout:20000
+},async t=>{
+  const dd=await fixture(t,(request,res)=>{
+    const calls=request.messages.filter(row=>row.role==='tool').map(row=>JSON.parse(row.content));
+    if(!calls.length){
+      assert.ok(request.tools?.some(row=>row.function.name==='python_execute'));
+      const code='print("строка вывода")\n(outputs / "итог.txt").write_text("проверено")';
+      return toolCall(res,'python_test','python_execute',JSON.stringify({code}));
+    }
+    assert.ok(calls.every(call=>call.ok));
+    if(calls.length===1)return toolCall(res,'file_test','execution_files',JSON.stringify({name:'итог.txt'}));
+    plain(res,'Файл готов.');
+  },{execution:{enabled:true}});
+  const events=await collect(dd.chat('Вычисли результат и дай файл.',{chatId:'execution-fixture',searchMode:'off'}));
+  assert.ok(events.some(event=>event.type==='execution_output'&&event.text.includes('строка вывода')));
+  const run=events.findLast(event=>event.type==='execution_run').run;
+  assert.equal(run.exitCode,0,run.stderr);
+  const file=events.find(event=>event.type==='execution_file').file;
+  const downloaded=await fetch(dd.base+file.href);
+  assert.equal(await downloaded.text(),'проверено');
+  assert.match(downloaded.headers.get('content-disposition'),/^attachment;/);
+  await fetch(dd.base+'/api/execution',{method:'PUT',body:'{"enabled":false}'});
+  assert.equal(await fetch(dd.base+file.href).then(response=>response.text()),'проверено');
+});
+
 test('damaged optional stores leave the selected LLM usable and preserve the original files', async t=>{
   const stores={chats:'{"version":1',projects:'{}',tasks:'[{"id":"invalid"}]',diagnostics:'[',extensions:'{',
     'local-models':'{'};

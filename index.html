@@ -336,6 +336,7 @@
         <button class="settings-tab" data-tab="memory" title="Память"><span data-icon="brain"></span> Память</button>
         <button class="settings-tab" data-tab="images" title="Изображения"><span data-icon="image"></span> Изображения</button>
         <button class="settings-tab" data-tab="extensions" title="Инструменты"><span data-icon="code"></span> Инструменты</button>
+        <button class="settings-tab" data-tab="execution" title="Исполнение"><span data-icon="code"></span> Исполнение</button>
         <button class="settings-tab" data-tab="skills" title="Навыки"><span data-icon="layers"></span> Навыки</button>
         <button class="settings-tab" data-tab="workspace" title="Workspace и доступ"><span data-icon="folder"></span> Workspace и доступ</button>
         <button class="settings-tab" data-tab="diagnostics" title="Диагностика"><span data-icon="activity"></span> Диагностика</button>
@@ -371,6 +372,18 @@
           <div class="diagnostic-list" id="diagnosticHistory"></div>
         </section>
         <section class="settings-pane hidden" data-pane="extensions" id="extensionsPane"></section>
+        <section class="settings-pane hidden" data-pane="execution" id="executionPane">
+          <h3>Исполнение кода</h3>
+          <form id="executionSettings" class="provider-card">
+            <label class="check-row"><input name="enabled" type="checkbox"><span>Разрешить Python в изоляции для обычных чатов</span></label>
+            <p id="executionStatus" class="help" role="status"></p>
+            <p class="help">Для CMD и PowerShell требуется изолированная Windows-среда.</p>
+            <details><summary>Подключение среды</summary><p>Запустите Docker Desktop с движком Linux. В каталоге DD соберите локальный образ:</p>
+              <pre><code>docker build --tag dd-execution:1 execution</code></pre></details>
+            <div class="horizontal-actions"><button type="submit" class="button primary">Сохранить</button>
+              <button type="button" class="button secondary" id="executionCheck">Проверить</button></div>
+          </form>
+        </section>
         <section class="settings-pane hidden" data-pane="skills" id="skillsPane">
           <h3>Навыки</h3>
           <form>
