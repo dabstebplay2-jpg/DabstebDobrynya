@@ -40,7 +40,7 @@ import { settingsKey, modelSettingsSchema, cleanModelSettings, applyModelSetting
 import { withGenerationTimeout } from './src/model-timeout.mjs';
 import {cleanChatReasoning,cleanReasoningChoice,currentReasoning,validReasoningChoice,resolveReasoning,resolvedParameters,capabilityControlsFor} from './src/model-control.mjs';
 import { validWorkspaceId, projectPath, projectSummary, projectFile, newProject, writeProjectFiles, patchProjectFile,
-  removeProjectFile, restoreProjectFile, workspaceTools, validateWorkspaceArguments } from './src/workspace.mjs';
+  removeProjectFile, restoreProjectFile, restoreProjectVersion, workspaceTools, validateWorkspaceArguments } from './src/workspace.mjs';
 import { localFolders, localFolderPermission, folderRecipient, folderToolInstructions } from './src/local-folders.mjs';
 import { pickLocalFolder } from './src/local-folder-fs.mjs';
 import {localModelManager} from './src/local-model-manager.mjs';
@@ -255,6 +255,7 @@ function changeWorkspace(chatId, input, receipt) {
         case 'patch': project=patchProjectFile(previous,input,input.read);break;
         case 'remove': project=removeProjectFile(previous,input.path,input.revision);break;
         case 'restore': project=restoreProjectFile(previous,input.path);break;
+        case 'restore-version': project=restoreProjectVersion(previous,input);break;
         default: throw err('Неизвестное действие с проектом.');
       }
       next = projects.map(item=>item===previous?project:item);
@@ -3282,7 +3283,8 @@ async function route(req, res) {
   }
   if (req.method==='GET' && path==='/api/workspace/file') {
     const project = workspaceProject(url.searchParams.get('chatId'),url.searchParams.get('projectId'));
-    return httpJson(res,200,projectFile(project,url.searchParams.get('path')));
+    const {versions,...file}=projectFile(project,url.searchParams.get('path'));
+    return httpJson(res,200,{...file,...(versions?.length?{versions:versions.map(({revision,time})=>({revision,time}))}:{})});
   }
   if(req.method==='GET'&&path==='/api/workspace/artifact'){
     const project=workspaceProject(url.searchParams.get('chatId'),url.searchParams.get('projectId'));

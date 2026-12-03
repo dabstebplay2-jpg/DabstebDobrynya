@@ -307,6 +307,23 @@ export function workspaceUI({root,api,jsonOpts,toast,chatId,ensureChat,esc,highl
     }));
     editor.append(overlay,textarea);
     body.append(editor,actions,artifactDetails(project,file));
+    if(file.versions?.length){
+      const history=document.createElement('details'), summary=document.createElement('summary');
+      summary.textContent='Предыдущие версии';
+      history.append(summary);
+      const date=new Intl.DateTimeFormat('ru-RU',{dateStyle:'short',timeStyle:'medium'});
+      for(const row of file.versions){
+        const restore=button('Восстановить '+date.format(row.time),async()=>{
+          if(drafts.has(key))return;
+          const result=await mutate({action:'restore-version',projectId:project.id,path:file.path,revision:file.revision,version:row.revision});
+          if(result){log('restore','Восстановлена версия '+file.path);await openFile(file.path);}
+        });
+        restore.disabled=!!savedDraft;
+        textarea.addEventListener('input',()=>{restore.disabled=true;});
+        history.append(restore);
+      }
+      body.append(history);
+    }
     return body;
   }
   function previewPanel(project) {
@@ -366,6 +383,13 @@ export function workspaceUI({root,api,jsonOpts,toast,chatId,ensureChat,esc,highl
       list.replaceChildren();
       details.hidden=true;
       frame.src=project.previewUrl;
+    }));
+    const html=document.createElement('a');
+    html.className='button secondary small';html.href=artifactUrl(project.id,project.entry,'source');
+    html.download=project.entry;html.textContent='Скачать HTML';
+    controls.append(html);
+    if(document.fullscreenEnabled)controls.append(button('На весь экран',()=>{
+      void scroller.requestFullscreen().catch(()=>toast('Используйте полноэкранный режим браузера.'));
     }));
     scroller.append(frame);
     body.append(controls,details,scroller);

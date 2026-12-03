@@ -4,6 +4,8 @@ import {toolProblem} from './tool-arguments.mjs';
 const invalid = (message,status=400) => Object.assign(new Error(message),{status});
 const MAX_FILES_PER_WRITE = 30;
 const MAX_FILE_BYTES = 250_000;
+const MAX_FILE_VERSIONS=4;
+const MAX_VERSION_BYTES=3_000_000;
 const MAX_PATH_LENGTH = 220;
 const revisionConflict = (field, message) => Object.assign(toolProblem('WORKSPACE_VERSION_CONFLICT',field,
   'current file revision','file changed',message,false),{status:409});
@@ -39,6 +41,18 @@ export function newProject(chatId,name) {
 function changed(project,patch) {
   return {...project,...patch,updatedAt:Date.now(),version:project.version+1};
 }
+function trimVersions(files){
+  const history=files.flatMap(file=>file.versions||[]).sort((a,b)=>b.time-a.time);
+  const kept=new Set();
+  let bytes=0;
+  for(const version of history){
+    const size=Buffer.byteLength(version.content);
+    if(bytes+size>MAX_VERSION_BYTES)continue;
+    bytes+=size;
+    kept.add(version.revision);
+  }
+  return files.map(file=>file.versions?{...file,versions:file.versions.filter(version=>kept.has(version.revision))}:file);
+}
 export function writeProjectFiles(project, edits, {checkRevision=false}={}) {
   if (!Array.isArray(edits)||!edits.length||edits.length>MAX_FILES_PER_WRITE) throw invalid('Передайте от 1 до 30 файлов.');
   const files = new Map(project.files.map(file=>[file.path,file]));
@@ -57,13 +71,16 @@ export function writeProjectFiles(project, edits, {checkRevision=false}={}) {
           'path collides with another file or folder','Путь конфликтует с существующим файлом или папкой.',false),{status:400});
       }
     }
-    files.set(path,{path,content:edit.content,revision:randomUUID()});
+    const updatedAt=Date.now();
+    const versions=previous?[{revision:previous.revision,content:previous.content,time:previous.updatedAt||project.updatedAt},
+      ...(previous.versions||[])].slice(0,MAX_FILE_VERSIONS):[];
+    files.set(path,{path,content:edit.content,revision:randomUUID(),updatedAt,...(versions.length?{versions}:{})});
   }
   const entries = [...files.values()].sort((a,b)=>a.path.localeCompare(b.path));
   if (entries.length>120 || entries.reduce((sum,file)=>sum+Buffer.byteLength(file.content),0)>3_000_000) {
     throw invalid('Проект ограничен 120 файлами и 3 МБ текста.');
   }
-  return changed(project,{files:entries});
+  return changed(project,{files:trimVersions(entries)});
 }
 export function patchProjectFile(project,{path,oldText,newText,offset},read) {
   const file = projectFile(project,path);
@@ -102,8 +119,18 @@ export function removeProjectFile(project,path,revision) {
 export function restoreProjectFile(project,path) {
   const file = project.trash.find(item=>item.path===projectPath(path));
   if (!file) throw invalid('Файл не найден в списке удалённых.',404);
-  return {...writeProjectFiles(project,[{path:file.path,content:file.content}],{checkRevision:true}),
+  const restored=writeProjectFiles(project,[{path:file.path,content:file.content}],{checkRevision:true});
+  const files=file.versions?.length?trimVersions(restored.files.map(row=>row.path===file.path?{...row,versions:file.versions}:row)):restored.files;
+  return {...restored,files,
     trash:project.trash.filter(item=>item!==file)};
+}
+
+export function restoreProjectVersion(project,{path,revision,version}) {
+  const file=projectFile(project,path);
+  if(file.revision!==revision)throw revisionConflict('revision','Файл изменился. Откройте текущую версию перед восстановлением.');
+  const snapshot=file.versions?.find(item=>item.revision===version);
+  if(!snapshot)throw invalid('Эта версия файла недоступна.',404);
+  return writeProjectFiles(project,[{path:file.path,revision,content:snapshot.content}],{checkRevision:true});
 }
 
 const contentTypes = {

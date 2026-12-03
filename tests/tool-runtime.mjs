@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {toolRegistry} from '../src/tool-registry.mjs';
 import {normalizeToolArguments} from '../src/tool-arguments.mjs';
-import {workspaceTools,validateWorkspaceArguments,newProject,writeProjectFiles} from '../src/workspace.mjs';
+import {workspaceTools,validateWorkspaceArguments,newProject,patchProjectFile,restoreProjectVersion,writeProjectFiles} from '../src/workspace.mjs';
 import {searchTool,ToolCallCollector,strictPlannerJson} from '../src/model-tools.mjs';
 import {createNativeDecoder,inboundToolCalls,prepareModelRequest,toolExchange} from '../src/model-protocol.mjs';
 
@@ -196,4 +196,16 @@ test('Workspace file batches stay atomic on version or path conflict',()=>{
     assert.deepEqual(project.files.map(({path,content})=>({path,content})),edits);
     assert.equal(project.version,1);
   }
+});
+
+test('Workspace restores a previous version using the current revision and retains the replaced text',()=>{
+  const path='index.html';
+  const original=writeProjectFiles(newProject('history','Fixture'),[{path,content:'before'}]);
+  const initial=original.files[0];
+  const edited=patchProjectFile(original,{path,oldText:'before',newText:'after',offset:0},{...initial,offset:0,end:6});
+  assert.throws(()=>restoreProjectVersion(edited,{path,revision:initial.revision,version:initial.revision}),{status:409});
+  const current=edited.files[0];
+  const restored=restoreProjectVersion(edited,{path,revision:current.revision,version:initial.revision}).files[0];
+  assert.equal(restored.content,'before');
+  assert.ok(restored.versions.some(version=>version.revision===current.revision&&version.content==='after'));
 });

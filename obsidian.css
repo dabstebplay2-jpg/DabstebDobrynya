@@ -281,6 +281,8 @@
 .file-artifact { min-width:0; max-width:100%; }
 .file-artifact > .button { margin-block-start:5px; }
 #skillsEntries pre { white-space:pre-wrap; overflow-wrap:anywhere; }
+.preview-scroller:fullscreen { display:flex; justify-content:center; border-radius:0; }
+.preview-scroller:fullscreen iframe { height:100%; }
 :is(.model-thought,.response-sources,.generation-stats)>summary { width:fit-content; padding-inline:9px; border:1px solid var(--line); }
 .response-sources .source-list { display:grid; gap:6px; }
 .response-sources li { overflow-wrap:anywhere; }
