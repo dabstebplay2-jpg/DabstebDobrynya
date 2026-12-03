@@ -341,8 +341,14 @@ test('managed chat accounts for every model call and always settles its task',{t
     const events=await f.events(new Response(tail,{status:response.status}));
     assert.equal(terminal(events).state,'cancelled');
     assert.ok(!events.some(e=>e.type==='done'));
-    assert.equal((await f.persisted('mutation')).mutationStarted,true);
+    const saved=await f.persisted('mutation');
+    assert.equal(saved.mutationStarted,false);
+    assert.equal(saved.actions.length,1);
+    assert.equal(terminal(events).resumable,true);
     assert.equal(f.rounds('mutation').length,1);
+    const resumed=await f.events(await f.ask('mutation',{resumeTaskId:id,managed:false}));
+    assert.equal(terminal(resumed).state,'completed');
+    assert.equal((await f.persisted('mutation')).actions.length,1);
     await followUp('mutation');
   });
 

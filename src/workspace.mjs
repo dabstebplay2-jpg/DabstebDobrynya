@@ -65,7 +65,7 @@ export function writeProjectFiles(project, edits, {checkRevision=false}={}) {
   }
   return changed(project,{files:entries});
 }
-export function patchProjectFile(project,{path,oldText,newText},read) {
+export function patchProjectFile(project,{path,oldText,newText,offset},read) {
   const file = projectFile(project,path);
   const readRequired = () => toolProblem('WORKSPACE_READ_REQUIRED','oldText','text from a range read in this turn',
     'unread span','Сначала прочитайте диапазон с исходным фрагментом через workspace_read.');
@@ -73,16 +73,18 @@ export function patchProjectFile(project,{path,oldText,newText},read) {
   if (file.revision!==read.revision) {
     throw revisionConflict('path','Файл изменился. Прочитайте текущую версию перед правкой.');
   }
-  const start = file.content.indexOf(oldText);
+  const start = offset??file.content.indexOf(oldText);
   if (start===-1) {
     throw toolProblem('WORKSPACE_PATCH_NOT_FOUND','oldText','one exact match','no match','Исходный фрагмент в файле не найден.');
   }
-  if (file.content.indexOf(oldText,start+1)!==-1) {
+  if (offset===undefined&&file.content.indexOf(oldText,start+1)!==-1) {
     throw toolProblem('WORKSPACE_PATCH_AMBIGUOUS','oldText','one exact match','multiple matches',
       'Исходный фрагмент повторяется. Укажите более точный фрагмент.');
   }
   const end = start+oldText.length;
   if (start<read.offset||end>read.end) throw readRequired();
+  if(file.content.slice(start,end)!==oldText)throw toolProblem('WORKSPACE_PATCH_NOT_FOUND','oldText',
+    'exact text at the supplied offset','different text','Исходный фрагмент на указанной позиции изменился.');
   const content = file.content.slice(0,start)+newText+file.content.slice(end);
   try {
     return writeProjectFiles(project,[{path,content,revision:read.revision}],{checkRevision:true});
@@ -131,7 +133,8 @@ export const workspaceTools = {
   write:workspaceTool('write','Save full files. Read each existing file before replacing it. Provide files as an array of {path, content}.',
     {files:editList},['files']),
   patch:workspaceTool('patch','Replace one exact, unique text span. Read its range first. Do not regenerate the whole file.',
-    {path:pathArg,oldText:{type:'string',minLength:1,maxLength:48000},newText:{type:'string',maxLength:48000}},
+    {path:pathArg,oldText:{type:'string',minLength:1,maxLength:48000},newText:{type:'string',maxLength:48000},
+      offset:{type:'integer',minimum:0,maximum:250000,description:'Exact absolute UTF-16 offset if the same text occurs more than once.'}},
     ['path','oldText','newText']),
   remove:workspaceTool('remove','Move an explicitly requested file to recoverable trash. Read it first and repeat its exact path in confirmPath.',
     {path:pathArg,confirmPath:pathArg},['path','confirmPath']),

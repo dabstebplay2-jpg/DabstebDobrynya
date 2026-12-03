@@ -270,6 +270,7 @@ import {agentSkillsUI} from './src/agent-skills-ui.mjs';
     workspace.chatChanged();
     localFolder.chatChanged();
     void loadModes();
+    void refreshTask(c);
   }
   const chatDate=new Intl.DateTimeFormat('ru-RU',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});
   function chatGroup(value) {
@@ -1241,7 +1242,9 @@ function renderCurrentSettings() {
     const button = (action, symbol, label) => `<button data-act="${action}" data-index="${index}" title="${label}" aria-label="${label}">${icon(symbol)}</button>`;
     return `<div class="msg-actions">${message.role === 'user'
       ? button('edit', 'edit', 'Изменить сообщение') + (message.content ? button('copy', 'copy', 'Копировать сообщение') : '')
-      : (message.content ? button('copy', 'copy', 'Копировать ответ') : '') + button('retry', 'retry', 'Повторить запрос')}</div>`;
+      : (message.content ? button('copy', 'copy', 'Копировать ответ') : '') + button('retry', 'retry', 'Повторить запрос')+
+        (message.task?.resumable?button('resume-task','play','Возобновить задачу'):
+          message.content&&['stopped','limit','interrupted'].includes(message.completion)?button('continue-answer','play','Продолжить ответ'):'' )}</div>`;
   }
   function renderConversation() {
     const root = $('conversation'), chat = getChat(), hasMessages = !!chat?.messages.length;
@@ -1658,12 +1661,29 @@ function renderCurrentSettings() {
     while (messages[0]?.role === 'assistant') messages.shift();
     return messages;
   }
-  async function sendMessage({retryIndex,edit}={}) {
+  async function refreshTask(chat,waitForStop=false){
+    if(!chat||chat.temporary||!chat.messages.some(message=>message.role==='assistant'))return;
+    try{
+      let result;
+      for(let attempt=0;attempt<(waitForStop?5:1);attempt++){
+        result=await api('/api/tasks?'+new URLSearchParams({chatId:chat.id}));
+        if(result.task?.state!=='running')break;
+        await new Promise(resolve=>setTimeout(resolve,200));
+      }
+      if(state.busy||!result?.task)return;
+      const {id,replyId,resumable}=result.task;
+      const message=chat.messages.find(item=>item.id===replyId);
+      if(message){message.task={id,resumable};if(state.chatId===chat.id)renderConversation();}
+    }catch{/* Tasks may be unavailable while chat history remains readable. */}
+  }
+  async function sendMessage({retryIndex,edit,resumeIndex,continueAnswer=false}={}) {
     if(!historyReady){toast('Дождитесь загрузки истории.');return;}
     if(state.busy)return;
-    const input=$('messageInput'),text=input.value.trim();
+    const input=$('messageInput'),text=continueAnswer?'Продолжи незавершённый ответ с места остановки.':input.value.trim();
     let c=getChat();
-    const command=!edit&&retryIndex===undefined&&/^\/(image(?:-edit|-agent)?)(?:\s+|$)([\s\S]*)$/u.exec(text);
+    const resume=c?.messages[resumeIndex];
+    if(resumeIndex!==undefined&&(!resume?.task?.resumable||c.messages.at(-1)!==resume))return;
+    const command=!resume&&!edit&&retryIndex===undefined&&/^\/(image(?:-edit|-agent)?)(?:\s+|$)([\s\S]*)$/u.exec(text);
     let imageAction,imageAuthorization=false;
     if(command){
       if(c?.temporary){toast('Генерация изображений доступна в обычном чате.');return;}
@@ -1680,7 +1700,7 @@ function renderCurrentSettings() {
         imageAction={kind:command[1]==='image-edit'?'edit':'generate',prompt,previous,approved:imageAuthorization};
       }
     }
-    const memory=!edit&&retryIndex===undefined&&rememberCommand(text);
+    const memory=!resume&&!edit&&retryIndex===undefined&&rememberCommand(text);
     if(memory) {
       if(c?.temporary){toast('Память доступна в обычном чате.');return;}
       if(state.attachments.length){toast('Команда памяти принимает только текст.');return;}
@@ -1691,11 +1711,13 @@ function renderCurrentSettings() {
       } catch(error) {toast(error.message);}
       return;
     }
-    if(!imageAction&&!state.selected){togglePopup('modelPopup');return;}
-    if(!imageAction&&memoryPending?.key===identity(state.selected)){toast('Дождитесь завершения операции с моделью.');return;}
-    if(!imageAction&&(state.modelInfo||state.models.find(entry=>sameModel(entry,state.selected))?.record)?.capabilities?.text===false){toast("Для этой модели нужен отдельный API. Выберите текстовую модель в поле ввода.");return;}
+    if(!resume&&!imageAction&&!state.selected){togglePopup('modelPopup');return;}
+    if(!resume&&!imageAction&&memoryPending?.key===identity(state.selected)){toast('Дождитесь завершения операции с моделью.');return;}
+    if(!resume&&!imageAction&&(state.modelInfo||state.models.find(entry=>sameModel(entry,state.selected))?.record)?.capabilities?.text===false){toast("Для этой модели нужен отдельный API. Выберите текстовую модель в поле ввода.");return;}
     if(c && historySaving.isDeleting(c.id)){toast('Дождитесь сохранения удаления диалога.');return;}
-    if (edit) {
+    if(resume){
+      resume.error='';resume.warning='';resume.completion=undefined;
+    } else if (edit) {
       const index=c?.messages.findIndex(m=>m.id===edit.id);
       if (!(index>=0)) return;
       if (!edit.text && !c.messages[index].attachments?.length) { toast('Введите сообщение.'); return; }
@@ -1711,8 +1733,8 @@ function renderCurrentSettings() {
       if (!text && !state.attachments.length) return;
       if(!c){c={id:newId(),title:'Новый чат',messages:[],createdAt:Date.now(),updatedAt:Date.now(),selection:state.selected,searchMode:state.searchMode,modelReasoning:pendingReasoning};state.chats.unshift(c);state.chatId=c.id;chatDrafts.delete(null);pendingReasoning={};}
       const m={id:newId(),role:'user',content:command?.[1]==='image-agent'?'Создай изображение: '+command[2].trim():text,
-        attachments:state.attachments.map(f=>({...f})),time:Date.now()};
-      c.messages.push(m);state.attachments=[];input.value='';renderAttachments();resizeInput();
+        attachments:continueAnswer?[]:state.attachments.map(f=>({...f})),time:Date.now()};
+      c.messages.push(m);if(!continueAnswer){state.attachments=[];input.value='';}renderAttachments();resizeInput();
       if(imageAction)selectedImageSource='';
       if(c.title==='Новый чат')c.title=(imageAction?.prompt||text||m.attachments[0]?.name||'Чат с файлом').replace(/\s+/g,' ').slice(0,52);
     }
@@ -1721,19 +1743,23 @@ function renderCurrentSettings() {
     c.updatedAt=Date.now();c.selection=state.selected;
     const messages=modelHistory(c.messages.slice(c.contextStart||0));
     const localFolderId=imageAction?null:localFolder.context();
-    const assistant={id:newId(),role:'assistant',content:'',reasoning:'',sources:[],citationFormat:1,media:[],time:Date.now(),
+    const assistant=resume||{id:newId(),role:'assistant',content:'',reasoning:'',sources:[],citationFormat:1,media:[],time:Date.now(),
       model:imageAction?(state.config.images.provider==='comfyui'?'ComfyUI':'OpenAI Images'):currentModel(),activity:{searchRequested:false,searchQueries:[],queriesUsed:0,queryLimit:0,searchError:'',stages:[]}};
     assistant.generationStats=cleanGenerationStats({version:1,status:'running',modelId:currentModel()});
     responseClocks.set(assistant,performance.now());
     if (localFolderId) assistant.localFolderAnswer=true;
-    c.messages.push(assistant);
-    void saveNow(c.id).catch(()=>{});
+    if(!resume)c.messages.push(assistant);
+    const prepared=saveNow(c.id);
+    void prepared.catch(()=>{});
     state.busy=true;state.streamingId=assistant.id;state.status='Ожидание ответа…';state.controller=new AbortController();contextWindow.schedule();updateSendButton();renderChats();renderConversation();
-    const payload=imageAction?{chatId:c.id,imageAction,messages:messages.slice(-1)}:{...state.selected,reasoningMode:modelProfile(state.selected).active.reasoningMode||'auto',
+    const activeWorkspace=workspace.context();
+    const managed=!resume&&!imageAction&&!continueAnswer&&!localFolderId&&!c.temporary&&activeWorkspace.enabled;
+    const sourceMessage=c.messages.findLast(message=>message.role==='user');
+    const payload=resume?{chatId:c.id,resumeTaskId:resume.task.id}:imageAction?{chatId:c.id,imageAction,messages:messages.slice(-1)}:{...state.selected,reasoningMode:modelProfile(state.selected).active.reasoningMode||'auto',
       reasoningChoice:chatReasoning()[identity(state.selected)]??null,searchMode:state.searchMode,searchProtocol:4,messages,
       timeZone:Intl.DateTimeFormat().resolvedOptions().timeZone,
       ...(imageAuthorization?{imageAuthorization:true}:{}),
-      ...(c.temporary?{temporary:true}:{chatId:c.id,workspace:workspace.context(),...(localFolderId?{localFolderId}:{})})};
+      ...(c.temporary?{temporary:true}:{chatId:c.id,workspace:activeWorkspace,...(localFolderId?{localFolderId}:{})})};
     const controller=state.controller;
     let savedContent='', checkpoint;
     const timer=setInterval(()=>{
@@ -1746,7 +1772,12 @@ function renderCurrentSettings() {
       }
     },1000);
     const approvals=new Map();
+    let resumeTextStarted=false;
     try {
+      if(managed){
+        try {await prepared;payload.task={userId:sourceMessage.id,replyId:assistant.id};}
+        catch {assistant.warning='Контрольная точка недоступна. Запрос продолжится в обычном режиме.';}
+      }
       const options=jsonOpts('POST',payload);
       if (localFolderId) options.headers['X-Dabi-Folder']='1';
       const response=await fetch('/api/chat',{...options,signal:controller.signal});
@@ -1808,7 +1839,9 @@ function renderCurrentSettings() {
           case 'research_metrics':
             assistant.generationStats=cleanGenerationStats({...assistant.generationStats,search:{...assistant.generationStats.search,...packet}});
             break;
-          case 'delta':assistant.content+=packet.text||'';assistant.provisionalAnswer=packet.provisional===true;assistant.workSignal={answer:true};state.status='Формирую ответ';stage(assistant,'answer');break;
+          case 'delta':
+            if(resume&&!resumeTextStarted){assistant.content='';resumeTextStarted=true;}
+            assistant.content+=packet.text||'';assistant.provisionalAnswer=packet.provisional===true;assistant.workSignal={answer:true};state.status='Формирую ответ';stage(assistant,'answer');break;
           case 'reset_output':assistant.content='';assistant.provisionalAnswer=false;break;
           case 'draft_answer':assistant.content=packet.text||'';assistant.provisionalAnswer=true;break;
           case 'validated_output':assistant.content=packet.text||'';assistant.provisionalAnswer=packet.provisional===true;if(assistant.content)stage(assistant,'answer');break;
@@ -1833,7 +1866,10 @@ function renderCurrentSettings() {
             if(packet.text)assistant.warning=[...new Set([...(assistant.warning?.split('\n')||[]),packet.text])].join('\n').slice(0,500);
             break;
           case 'error':assistant.error=packet.text;assistant.errorDetail=packet.detail;assistant.errorType=packet.category;completed=true;break;
-          case 'task':if(packet.task?.state!=='running')completed=true;break;
+          case 'task':
+            if(packet.task?.id)assistant.task={id:packet.task.id,resumable:packet.task.resumable===true};
+            if(packet.task?.state!=='running')completed=true;
+            break;
           case 'done':assistant.completion=packet.reason==='tool_unavailable'?'unavailable':
             ['length','context'].includes(packet.reason)?'limit':packet.partial?'partial':undefined;completed=true;break;
         }requestRender();};
@@ -1873,6 +1909,7 @@ function renderCurrentSettings() {
       for (const close of approvals.values()) close();
       settleWork(assistant);
       state.busy=false;state.streamingId=null;state.controller=null;state.status='';c.updatedAt=Date.now();contextWindow.finish();updateSendButton();renderChats();patchStreamingMessage(assistant,false);void saveNow(c.id).catch(()=>{});
+      if(controller.signal.aborted&&assistant.task)void refreshTask(c,true);
       void refreshModelMemory();
       if(payload.kind==='ollama')void refreshOllama();
       else if(state.config?.localModels?.some(model=>model.id===payload.providerId))void loadModes();
@@ -2032,6 +2069,7 @@ function renderCurrentSettings() {
       workspace.chatChanged();
       localFolder.chatChanged();
       void loadModes();
+      void refreshTask(getChat());
       const layout=localStorage.getItem('dd-context-layout')||(priorContext?'open':'hidden');
       if (!compactLayout.matches) {
         if (layout==='rail') setContext('',{rail:true,restoreFocus:false});
@@ -2227,7 +2265,11 @@ function renderCurrentSettings() {
       return;
     }
     const index=Number(b.dataset.index),m=getChat()?.messages[index];if(!m)return;
-    if(b.dataset.act==='copy')void copy(m.content);else if(b.dataset.act==='retry')void sendMessage({retryIndex:index});else if(b.dataset.act==='edit')editUser(index);
+    if(b.dataset.act==='copy')void copy(m.content);
+    else if(b.dataset.act==='retry')void sendMessage({retryIndex:index});
+    else if(b.dataset.act==='edit')editUser(index);
+    else if(b.dataset.act==='resume-task')void sendMessage({resumeIndex:index});
+    else if(b.dataset.act==='continue-answer')void sendMessage({continueAnswer:true});
   });
   // Настройки и провайдеры.
   $('saveGeneral').onclick=async()=>{try{

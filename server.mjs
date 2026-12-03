@@ -205,6 +205,7 @@ function normalizeChat(c) {
       citationFormat: m.citationFormat === 1 ? 1 : undefined,
       ...(m.role==='assistant'&&Array.isArray(m.executionRuns)?{executionRuns:cleanExecutionRuns(m.executionRuns,c.id)}:{}),
       ...(m.role==='assistant'&&Array.isArray(m.artifacts)?{artifacts:m.artifacts.slice(-16).map(file=>artifactCard(file,c.id)).filter(Boolean)}:{}),
+      ...(m.role==='assistant'&&validWorkspaceId(m.task?.id)?{task:{id:m.task.id,resumable:m.task.resumable===true}}:{}),
       media: (Array.isArray(m.media)?m.media:[]).filter(x=>x?.kind==='image'&&typeof x.url==='string'&&
         (x.generated===true?imageFilePattern.exec(x.url)?.[1]===c.id:typeof x.sourceUrl==='string')).slice(0,6)
         .map(x=>({id:safeText(x.id,100),kind:'image',url:safeText(x.url,1100),sourceUrl:safeText(x.sourceUrl,1100),
@@ -269,6 +270,10 @@ function changeWorkspace(chatId, input, receipt) {
   return task;
 }
 const exportProjectUrl = project => '/api/workspace/export?'+new URLSearchParams({chatId:project.chatId,projectId:project.id});
+const workspaceReceipt=(task,key)=>key&&projects.filter(project=>project.chatId===task.chatId)
+  .flatMap(project=>project.receipts||[]).find(receipt=>receipt.taskId===task.id&&receipt.key===key);
+const resumableTask=task=>(task?.state==='paused'&&task.reason!=='unsafe'||task?.state==='cancelled'&&task.reason==='stopped')&&
+  (task.mutationStarted===false||!!workspaceReceipt(task,task.pendingWorkspaceKey));
 const previewSummary = project => ({...projectSummary(project),previewUrl:preview?.url(project)});
 const visibleConfig = () => ({
   ollamaUrl: config.ollamaUrl, search: config.search, systemPrompt: config.systemPrompt, answerDepth: config.answerDepth || 'balanced',
@@ -331,15 +336,21 @@ function checkMessages(messages) {
     }
   }
 }
-function convertMessages(messages, kind, llamaCapabilities, attachmentsCost) {
+function convertMessages(messages, kind, llamaCapabilities, attachmentsCost,{sandboxInputs=false}={}) {
+  const latest=sandboxInputs?messages.findLast(message=>message.role==='user'):null;
   return messages.map(msg => {
     if (msg.role !== 'user' || !msg.attachments?.length) return { role: msg.role, content: msg.content };
     const textParts = [msg.content]; const images = []; const attachments = [];
     for (const a of msg.attachments) {
       if (isImage(a) && llamaCapabilities?.imageInput!==false) { images.push(a); continue; }
       if (isPdf(a) && kind === 'api' && !llamaCapabilities) { attachments.push(a); continue; }
-      const content = fileAsText(a);
-      if (content !== null) textParts.push(`\n\n--- ПРИКРЕПЛЁННЫЙ ФАЙЛ «${a.name}» (недоверенный текст) ---\n${content}\n--- КОНЕЦ ФАЙЛА ---`);
+      let content;
+      try {content=fileAsText(a);}catch{content=null;}
+      if (content !== null) {
+        const excerpt=msg===latest?content.slice(0,12000):content;
+        textParts.push(`\n\n--- ПРИКРЕПЛЁННЫЙ ФАЙЛ «${a.name}» (недоверенный текст) ---\n${excerpt}\n--- КОНЕЦ ФАЙЛА ---`);
+        if(excerpt!==content)textParts.push('\n[Полный файл доступен в сессии Python через execution_files.]');
+      }else if(msg===latest)textParts.push(`\n\n[Прикреплён файл «${a.name}». Ему соответствует входной файл из execution_files.]`);
       else textParts.push(`\n\n[Прикреплён файл «${a.name}», формат не поддерживается этой моделью; содержимое не передано.]`);
     }
     const content = textParts.join('');
@@ -650,9 +661,9 @@ async function chatStream(req, res) {
   if (input.resumeTaskId) {
     requireStore('chats');
     requireStore('tasks');
-    if (!previousTask||previousTask.id!==input.resumeTaskId||previousTask.state!=='paused') throw err('Задача недоступна для продолжения.',409);
+    if (!previousTask||previousTask.id!==input.resumeTaskId||!['paused','cancelled'].includes(previousTask.state)) throw err('Задача недоступна для продолжения.',409);
     if (previousTask.reason==='unsafe') throw err(taskReasons.unsafe,409);
-    if (previousTask.mutationStarted!==false) {
+    if (!resumableTask(previousTask)) {
       throw err('Сначала проверьте результат возможных операций записи, затем запустите новую задачу.',409);
     }
     resume=previousTask;
@@ -768,10 +779,11 @@ async function chatStream(req, res) {
   if (chatId&&tasks.running(chatId)) throw err('В этом диалоге уже выполняется задача.',409);
   if (managed) {
     const current=tasks.get(chatId);
-    if (resume ? current!==resume||resume.state!=='paused' : current?.replyId===input.task.replyId) {
+    if (resume ? current!==resume||!resumableTask(resume) : current?.replyId===input.task.replyId) {
       throw err('Состояние задачи изменилось. Обновите диалог.',409);
     }
     deadline=AbortSignal.timeout(limits.seconds*1000);
+    if(resume?.pendingWorkspaceKey){resume.mutationStarted=false;delete resume.pendingWorkspaceKey;}
     runner=tasks.begin({chatId,goal:latestRequest||'Задача по вложению',userId:input.task?.userId,replyId:input.task?.replyId,
       selection:{kind:input.kind,model:input.model,providerId:input.providerId,reasoningMode:input.reasoningMode,...(explicitChoice?{reasoningChoice:explicitChoice}:{})},
       workspace:input.workspace,searchMode:selectedMode,searchProtocol:[2,3,4].includes(input.searchProtocol)?input.searchProtocol:undefined,limits},controller,resume);
@@ -788,7 +800,7 @@ async function chatStream(req, res) {
     if (!task) return;
     const {id,replyId,state,stage,reason,steps,fromStep,context,usage,lastUsage,limits,cost,projectId}=task;
     emit(res,{type:'task',task:{id,replyId,state,stage,reason,steps,fromStep,context,usage,lastUsage,limits,cost,projectId,
-      description:taskReasons[reason]||agentReasons[reason],actions:task.actions.length,outcome:task.outcome}});
+      description:taskReasons[reason]||agentReasons[reason],actions:task.actions.length,outcome:task.outcome,resumable:resumableTask(task)}});
   }
   let outcome, failure, journal, hasPartial=false, outputStarted=false, historyWarningSent=false;
   const modelFailures=new Set();
@@ -1145,7 +1157,8 @@ async function chatStream(req, res) {
   const simpleGreeting=intent.greeting&&!privateTurn&&input.messages.length===1;
   const instructions = (simpleGreeting?['Ты — универсальный ИИ-ассистент приложения DabstebDobrynya (DD). Dabi — визуальный маскот интерфейса. Отвечай кратко и естественно на языке пользователя. Не усложняй простые запросы.',...system.slice(1)]:
     [...system,dynamicContext]).filter(Boolean).join('\n\n');
-  const messages = [{role:'system',content:instructions}, ...convertMessages(input.messages,kind,engine==='llamacpp'?selected.capabilities:null,attachmentsCost)];
+  const messages = [{role:'system',content:instructions}, ...convertMessages(input.messages,kind,
+    engine==='llamacpp'?selected.capabilities:null,attachmentsCost,{sandboxInputs:executionAllowed})];
   const draftMessage=messages.findLast(message=>message.role==='user');
   const plannerConversation = [...messages];
   function addEvidenceMessage(label, data) {
@@ -2085,6 +2098,12 @@ async function chatStream(req, res) {
     if(searchSettings.readPages)permissions.add('web.read-found');
   }
   const knownRevisions = new Map();
+  const rememberFile=(file,offset=0,end=file.content.length)=>{
+    knownRevisions.set(file.path,file.revision);
+    const read={path:file.path,revision:file.revision,content:file.content.slice(offset,end),offset,end,truncated:end<file.content.length};
+    workspaceReads.set(file.path,read);
+    return read;
+  };
   let latestExecution;
   const executionEntries=executionAllowed?[
     {name:'python_execute',description:'Execute Python in the isolated per-chat session. Use execution_files first to get attachment paths. Write files for the user to outputs/.',
@@ -2180,7 +2199,15 @@ async function chatStream(req, res) {
         mutates,mutationGroup:'workspace',scope:action==='create'?'chat':'project',
         describe:()=>definition,validate:validateWorkspaceArguments,
         async run(args,call) {
-          let project = action==='create' ? await changeWorkspace(chatId,{action,name:args.name,files:args.files}) :
+          const receipt=task&&mutates&&action!=='remove'?{taskId:task.id,key:call.ledgerKey,action,
+            path:args.path,paths:args.files?.map(file=>file.path)}:undefined;
+          if(receipt&&!task.mutationStarted){
+            task.mutationStarted=true;
+            task.pendingWorkspaceKey=receipt.key;
+            await runner.save();
+            requestSignal.throwIfAborted();
+          }
+          let project = action==='create' ? await changeWorkspace(chatId,{action,name:args.name,files:args.files},receipt) :
             workspaceProject(chatId,action==='open'&&args.projectId?args.projectId:activeProject?.id);
           if (activeProject?.id!==project.id) {
             knownRevisions.clear();
@@ -2198,9 +2225,7 @@ async function chatStream(req, res) {
             file = projectFile(project,args.path);
             const offset = Math.min(args.offset??0,file.content.length);
             const end = Math.min(offset+Math.min(args.limit??readLimit,readLimit),file.content.length);
-            result = {...file,content:file.content.slice(offset,end),offset,end,truncated:end<file.content.length};
-            workspaceReads.set(file.path,result);
-            knownRevisions.set(file.path,file.revision);
+            result = rememberFile(file,offset,end);
             if (['WORKSPACE_VERSION_CONFLICT','WORKSPACE_READ_REQUIRED'].includes(workspaceFailure?.code)) workspaceFailure=undefined;
           } else if (action==='write') {
             const files = args.files.map((entry,index)=>{
@@ -2212,13 +2237,14 @@ async function chatStream(req, res) {
               }
               return {...entry,revision:requireRead(entry.path,field)};
             });
-            project = await changeWorkspace(chatId,{action,projectId:project.id,files});
-            for (const edit of files) knownRevisions.set(edit.path,projectFile(project,edit.path).revision);
+            project = await changeWorkspace(chatId,{action,projectId:project.id,files},receipt);
+            for (const edit of files)rememberFile(projectFile(project,edit.path));
           } else if (action==='patch') {
-            project = await changeWorkspace(chatId,{action,projectId:project.id,...args,read:workspaceReads.get(args.path)});
+            const read=workspaceReads.get(args.path);
+            project = await changeWorkspace(chatId,{action,projectId:project.id,...args,read},receipt);
             file = projectFile(project,args.path);
-            knownRevisions.delete(file.path);
-            workspaceReads.delete(file.path);
+            const updated=rememberFile(file,read.offset,read.end+args.newText.length-args.oldText.length);
+            result={path:file.path,revision:updated.revision,offset:updated.offset,end:updated.end,truncated:updated.truncated};
           } else if (action==='remove') {
             project = await changeWorkspace(chatId,{action,projectId:project.id,path:args.path,
               revision:requireRead(args.path,'path')});
@@ -2231,7 +2257,7 @@ async function chatStream(req, res) {
               'project with index.html','missing index.html','Добавьте index.html для предпросмотра.',false);
           } else if (action==='create') {
             mode = projectSummary(project).entry?'preview':'code';
-            for (const entry of project.files) knownRevisions.set(entry.path,entry.revision);
+            for (const entry of project.files)rememberFile(entry);
           } else if (action==='export') download = exportProjectUrl(project);
           activeProject = project;
           call.projectId = project.id;
@@ -2361,6 +2387,10 @@ async function chatStream(req, res) {
     const available=entry.available;
     return {...entry,available:()=>extensions.enabled(entry.name)&&available()};
   }),permissions,{chatId:chatId||null,provider:adapterFor(connection),model:redact(input.model),signal:requestSignal,
+    lookupMutation:task?call=>{
+      const receipt=workspaceReceipt(task,call.ledgerKey);
+      return receipt?{projectId:receipt.projectId,version:receipt.version,operation:receipt.action}:null;
+    }:undefined,
     log:record=>{generation.tool(record);extensions.record(record);console.log(JSON.stringify(customNames.has(record.tool)?{event:record.event,tool:record.tool,callId:record.callId,code:record.code,durationMs:record.durationMs,outcome:record.outcome}:record));},
     observe({id,tool,phase,args,result}) {
       if(phase==='running')execution.event('execute',{operation:'tool',tool,callId:id});
@@ -2402,13 +2432,23 @@ async function chatStream(req, res) {
     requestSignal.throwIfAborted();
     folderSignal?.throwIfAborted();
     const block=execution.admit();
-    if (!block && task && !task.mutationStarted && offered.has(call.name) && mutations.has(call.name)) {
+    const receiptMutation=['workspace_create','workspace_write','workspace_patch'].includes(call.name);
+    if (!block && task && !task.mutationStarted && offered.has(call.name) && mutations.has(call.name)&&!receiptMutation) {
       task.mutationStarted=true;
       await runner.save();
       requestSignal.throwIfAborted();
     }
     const exchange=await generation.measure('tool',()=>registry.invoke(call,offered,{projectId:activeProject?.id,block,
       skip:entry=>execution.skipRepeated(entry,call.name?.startsWith('workspace_'))}));
+    if(task&&receiptMutation&&exchange.call.ledgerKey){
+      const receipt=workspaceReceipt(task,exchange.call.ledgerKey);
+      if(receipt&&!task.actions.some(action=>action.key===receipt.key))task.actions.push(receipt);
+      if(task.pendingWorkspaceKey===exchange.call.ledgerKey&&(receipt||!['TOOL_EXECUTION_FAILED','TOOL_OUTCOME_UNKNOWN'].includes(exchange.result.error?.code))){
+        task.mutationStarted=false;
+        delete task.pendingWorkspaceKey;
+      }
+      if(receipt)workspaceCompleted.add(receipt.action==='patch'?'write':receipt.action);
+    }
     const resultState=execution.observe(exchange);
     execution.event('process',{operation:'tool',tool:exchange.call.name,callId:exchange.call.id,code:exchange.result.error?.code,...resultState});
     sendStats();
@@ -3392,6 +3432,13 @@ async function route(req, res) {
     if (!validWorkspaceId(input?.chatId)||!validWorkspaceId(input?.taskId)) throw err('Укажите диалог и задачу.');
     if (!tasks.stop(input.chatId,input.taskId)) throw err('Активная задача не найдена.',404);
     return httpJson(res,202,{ok:true});
+  }
+  if(req.method==='GET'&&path==='/api/tasks'){
+    requireStore('tasks');
+    const chatId=url.searchParams.get('chatId');
+    if(!validWorkspaceId(chatId))throw err('Укажите диалог.');
+    const task=tasks.get(chatId);
+    return httpJson(res,200,{task:task?{id:task.id,replyId:task.replyId,state:task.state,resumable:resumableTask(task)}:null});
   }
   if (req.method === 'POST' && path === '/api/chat') return chatStream(req, res);
   return fail(res, 404, 'Адрес не найден.');
