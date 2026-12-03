@@ -37,8 +37,11 @@ export function diagnosticsUI({openHistory,copy}) {
   function render() {
     const status=online?snapshot.status:'unknown';
     button.dataset.level=status;
-    button.setAttribute('aria-label','Состояние приложения · '+labels[status]);
-    $('diagnosticLabel').textContent=status==='unknown'?'Состояние':labels[status];
+    const affected=online?snapshot.components.filter(row=>['warning','partial','error','unavailable'].includes(row.status)):[];
+    const title=status==='warning'&&affected.length===1?affected[0].name+' · '+labels[affected[0].status]:labels[status];
+    button.setAttribute('aria-label','Состояние приложения · '+title);
+    button.title=affected.length?affected.map(row=>row.name+' · '+labels[row.status]).join('\n'):title;
+    $('diagnosticLabel').textContent=status==='unknown'?'Состояние':status==='warning'?'Есть ограничения':labels[status];
     if(dialog.open){
       const rows=online?snapshot.components:[];
       const priority={unavailable:0,error:1,partial:2,warning:2,recovering:3,ok:4,unknown:5};

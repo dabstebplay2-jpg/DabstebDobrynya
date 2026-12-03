@@ -72,13 +72,18 @@ export function createDiagnostics(saved=[],{write}={}) {
   }
   function snapshot() {
     const weight={unknown:0,ok:1,recovering:2,cancelled:2,partial:3,warning:3,error:4,unavailable:5};
+    const operationOutcome=event=>/VERSION_CONFLICT|(?:^|_)BUDGET(?:_|$)|INVALID_(?:REQUEST|TOOL)|TOOL_NO_PROGRESS|TOOL_CALL_UNRESOLVED/u.test(event.code);
     const result=Object.entries(components).map(([id,name])=>{
-      const values=[...current.values()].filter(event=>event.component===id).map(event=>event.retryAt<=Date.now()&&event.severity==='unavailable'?
+      const values=[...current.values()].filter(event=>event.component===id&&!operationOutcome(event)).map(event=>event.retryAt<=Date.now()&&event.severity==='unavailable'?
         {...event,severity:'recovering',recovery:'checking'}:event);
       values.sort((a,b)=>weight[b.severity]-weight[a.severity]||b.time-a.time);
       return {id,name,status:values[0]?.severity||'unknown',event:values[0]};
     });
-    const status=result.reduce((top,item)=>weight[item.status]>weight[top]?item.status:top,'unknown');
+    const status=result.reduce((top,item)=>{
+      const critical=['backend','frontend'].includes(item.id);
+      const level=!critical&&weight[item.status]>=4?'warning':item.status;
+      return weight[level]>weight[top]?level:top;
+    },'unknown');
     return {status,components:result,history:history.slice()};
   }
   return {report,snapshot,flushed:()=>pending};

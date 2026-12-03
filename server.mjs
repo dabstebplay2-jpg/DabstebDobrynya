@@ -3196,6 +3196,9 @@ async function route(req, res) {
   if(req.method==='GET'&&path==='/api/images/catalog'){
     return httpJson(res,200,await imageRuntime.discover(config.images||{},AbortSignal.timeout(6000)));
   }
+  if(req.method==='GET'&&path==='/api/images/check'){
+    return httpJson(res,200,await imageRuntime.check(config.images||{},AbortSignal.timeout(6000)));
+  }
   if(req.method==='GET'&&path.startsWith('/api/images/files/')){
     const {type,content}=await imageRuntime.file(path);
     res.writeHead(200,{'Content-Type':type,'Content-Length':content.length,'Cache-Control':'private, max-age=3600',

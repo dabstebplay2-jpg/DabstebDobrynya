@@ -160,6 +160,19 @@ export function imageService({directory,guard=()=>false,fetcher=fetch,interval=9
   }
   return {
     file,
+    async check(settings,signal) {
+      if(settings.provider==='comfyui'&&settings.url){
+        const info=await http(fetcher,settings.url+'/system_stats',{},signal).then(response=>readJson(response));
+        if(!info?.system)throw problem('По этому адресу нет ответа ComfyUI.',502);
+        return {provider:'ComfyUI',generate:!!settings.generateWorkflow,edit:!!settings.editWorkflow};
+      }
+      if(settings.provider==='openai'&&settings.model&&settings.apiKey){
+        const model=await http(fetcher,'https://api.openai.com/v1/models/'+encodeURIComponent(settings.model),
+          {headers:{Authorization:'Bearer '+settings.apiKey}},signal).then(response=>readJson(response));
+        return {provider:'OpenAI Images',model:model.id};
+      }
+      throw problem('Сохраните настройки провайдера изображений.',400);
+    },
     async discover(settings,signal) {
       if(settings.provider!=='comfyui'||!settings.url)throw problem('Сначала настройте адрес ComfyUI.',503);
       const call=path=>http(fetcher,settings.url+path,{},signal).then(response=>readJson(response));

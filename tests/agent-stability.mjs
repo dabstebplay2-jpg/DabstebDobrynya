@@ -100,12 +100,16 @@ test('diagnostic history restores component recovery and strips raw upstream det
   const secret='secret-fixture-token';
   log.report({component:'search',operation:'query',code:'SEARCH_RATE_LIMIT',severity:'unavailable',httpStatus:429,
     providers:[{name:'Google CSE',code:'RATE_LIMIT'}],requestId:'req-1',chatId:'chat-2',error:Error(secret),raw:secret});
-  assert.equal(log.snapshot().status,'unavailable');
+  assert.equal(log.snapshot().status,'warning');
+  assert.equal(log.snapshot().components.find(item=>item.id==='search').status,'unavailable');
+  log.report({component:'workspace',operation:'patch',code:'WORKSPACE_VERSION_CONFLICT',severity:'error'});
+  assert.equal(log.snapshot().components.find(item=>item.id==='workspace').status,'unknown');
   log.report({component:'search',operation:'query',code:'SEARCH_RESPONDED',severity:'ok'});
   await log.flushed();
   const restored=createDiagnostics(saved).snapshot();
-  assert.equal(restored.status,'ok');assert.equal(restored.history[1].details.httpStatus,429);
-  assert.equal(restored.history[1].details.providers[0].name,'Google CSE');
+  const limited=restored.history.find(item=>item.code==='SEARCH_RATE_LIMIT');
+  assert.equal(restored.status,'ok');assert.equal(limited.details.httpStatus,429);
+  assert.equal(limited.details.providers[0].name,'Google CSE');
   assert.doesNotMatch(JSON.stringify(restored),new RegExp(secret));
   assert.equal(diagnosticFailure({type:'network'}).code,'CONNECTION_UNAVAILABLE');
   assert.deepEqual(diagnosticFailure({code:'ENOSPC'}),{code:'FILESYSTEM_FULL',reason:'ENOSPC',httpStatus:undefined,retryable:false});
@@ -236,5 +240,6 @@ test('chat sends the search failure to the model, preserves a final answer and e
   assert.ok((await fetch(origin+'/api/workspace?chatId=diagnostic-fixture')).ok);
   const afterPolling=await (await fetch(origin+'/api/diagnostics',{headers:{'X-Dabi-Diagnostics':'1'}})).json();
   const workspace=afterPolling.components.find(c=>c.id==='workspace');
-  assert.equal(workspace.status,'error');assert.equal(workspace.event.code,'INVALID_REQUEST');
+  assert.equal(workspace.status,'ok');
+  assert.ok(afterPolling.history.some(event=>event.component==='workspace'&&event.code==='INVALID_REQUEST'));
 });

@@ -147,7 +147,7 @@ test('a normal chat delivers the requested DOCX without asking the user to expor
 
 test('damaged optional stores leave the selected LLM usable and preserve the original files', async t=>{
   const stores={chats:'{"version":1',projects:'{}',tasks:'[{"id":"invalid"}]',diagnostics:'[',extensions:'{',
-    'local-models':'{'};
+    'local-models':'{',memory:'{'};
   const dd=await fixture(t,(_request,res)=>plain(res,'Here is an HTML draft you can use.'),{stores});
   const history=await fetch(dd.base+'/api/chats').then(response=>response.json());
   assert.match(history.storageWarning,/История недоступна/u);

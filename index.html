@@ -376,7 +376,10 @@
           </div>
           <div class="diagnostic-list" id="diagnosticHistory"></div>
         </section>
-        <section class="settings-pane hidden" data-pane="extensions" id="extensionsPane"></section>
+        <section class="settings-pane hidden" data-pane="extensions">
+          <div class="tool-settings-grid" id="toolSettingsOverview" role="group" aria-label="Состояние инструментов"></div>
+          <div id="extensionsPane"></div>
+        </section>
         <section class="settings-pane hidden" data-pane="execution" id="executionPane">
           <h3>Исполнение кода</h3>
           <form id="executionSettings" class="provider-card">
@@ -437,7 +440,8 @@
               <label class="check-row"><input name="clearKey" type="checkbox"><span>Удалить сохранённый ключ</span></label>
             </div>
             <div class="horizontal-actions"><button type="submit" class="button primary">Сохранить</button>
-              <button type="button" class="button secondary" id="imageCatalog" hidden>Обнаружить модели и workflows</button></div>
+              <button type="button" class="button secondary" id="imageCatalog" hidden>Обнаружить модели и workflows</button>
+              <button type="button" class="button secondary" id="imageCheck" hidden>Проверить подключение</button></div>
           </form>
           <p class="help" role="status"></p><p class="help" id="imageWorkflowNames"></p>
         </section>

@@ -76,12 +76,12 @@ function liveAction(message) {
 function result(message) {
   const agent=message.agentTrace?.findLast(event=>outcomes.has(event.state));
   if (message.completion==='stopped') return 'cancelled';
+  if (message.completion==='limit') return 'limited';
   if (message.generationStats?.reason==='evidence_partial'&&message.generationStats.search?.answerStatus==='completed') return 'completed';
   if (agent && agent.state!=='completed') return agent.state;
   if (message.error) return 'failed';
   if (agent) return agent.state;
   if (['partial','interrupted','unavailable'].includes(message.completion)||message.provisionalAnswer) return 'partial';
-  if (message.completion==='limit') return 'limited';
   const status=message.generationStats?.status;
   if (status==='running'||status==='cancelled') return 'cancelled';
   if (status==='failed') return 'failed';
@@ -94,6 +94,10 @@ function result(message) {
 
 function workResult(message,status) {
   const search=message.generationStats?.search;
+  const reason=message.generationStats?.reason;
+  if(reason==='tool_protocol')return 'Вызов инструмента не завершён';
+  if(status==='failed'&&['tool','tool_unavailable'].includes(reason))return 'Ошибка инструмента';
+  if(status==='failed'&&['provider','network','protocol','reasoning'].includes(reason))return 'Ошибка модели';
   return status==='completed'&&search?.answerStatus==='completed'?'Ответ готов':stageLabels[status];
 }
 

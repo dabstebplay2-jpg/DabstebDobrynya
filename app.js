@@ -45,6 +45,7 @@ import {agentSkillsUI} from './src/agent-skills-ui.mjs';
     image:'<rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m3 17 5-5 4 4 4-5 5 5"/>',
     stop:'<rect x="6" y="6" width="12" height="12" rx="2"/>',file:'<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6"/>',
     check:'<path d="M20 6 9 17l-5-5"/>', external:'<path d="M14 3h7v7m0-7-10 10M20 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5"/>',
+    play:'<path d="m8 5 11 7-11 7z"/>',
     download:'<path d="M12 3v12m-5-5 5 5 5-5M4 17v4h16v-4"/>',
     folder:'<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'
   };
@@ -1880,7 +1881,11 @@ function renderCurrentSettings() {
           case 'error':assistant.error=packet.text;assistant.errorDetail=packet.detail;assistant.errorType=packet.category;completed=true;break;
           case 'task':
             if(packet.task?.id)assistant.task={id:packet.task.id,resumable:packet.task.resumable===true};
-            if(packet.task?.state!=='running')completed=true;
+            if(packet.task?.state!=='running'){
+              completed=true;
+              if(['length','context','steps','tool_budget','budget'].includes(packet.task.reason))assistant.completion='limit';
+              if(packet.task.state==='cancelled')assistant.completion='stopped';
+            }
             break;
           case 'done':assistant.completion=packet.reason==='tool_unavailable'?'unavailable':
             ['length','context'].includes(packet.reason)?'limit':packet.partial?'partial':undefined;completed=true;break;
@@ -1946,6 +1951,20 @@ function renderCurrentSettings() {
     if(state.config)state.config.images={provider:data.provider,ratio:data.ratio};
   }});
   const skillsSetup=agentSkillsUI($('skillsPane'),{api,jsonOpts});
+  async function refreshToolSettings(){
+    const root=$('toolSettingsOverview');
+    try{
+      const {tools}=await api('/api/tool-settings');
+      root.replaceChildren(...tools.map(([title,pane,status])=>{
+        const button=document.createElement('button');
+        button.className='button secondary';button.type='button';button.onclick=()=>chooseTab(pane);
+        const label=document.createElement('strong'), detail=document.createElement('small');
+        label.textContent=title;detail.textContent=status;
+        button.append(label,detail);
+        return button;
+      }));
+    }catch(error){root.textContent=error.message;}
+  }
   async function refreshExecution(enabled){
     const form=$('executionSettings'), status=$('executionStatus');
     if(form.inert)return;
@@ -1962,8 +1981,8 @@ function renderCurrentSettings() {
   $('executionSettings').onsubmit=event=>{event.preventDefault();void refreshExecution(event.currentTarget.elements.enabled.checked);};
   $('executionCheck').onclick=()=>void refreshExecution();
   function openSettings(tab='general'){closePopups();const d=$('settingsModal');if(!d.open)d.showModal();chooseTab(tab);fillSettings();}
-  function chooseTab(tab){if(tab!=='extensions'&&$('extensionsPane').classList.contains('hidden')===false&&!extensionSettings.canLeave())return;
-    if(tab==='extensions')void extensionSettings.refresh();
+  function chooseTab(tab){if(tab!=='extensions'&&!$('extensionsPane').closest('[data-pane]').classList.contains('hidden')&&!extensionSettings.canLeave())return;
+    if(tab==='extensions'){void extensionSettings.refresh();void refreshToolSettings();}
     if(tab==='execution')void refreshExecution();
     if(tab==='memory')void personalMemory.refresh();
     if(tab==='images')void imageSetup.refresh();

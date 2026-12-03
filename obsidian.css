@@ -271,6 +271,16 @@
 .message-content th { background:var(--surface); }
 .msg-actions button { border-radius:8px; }
 .model-thought,.response-sources,.generation-stats { color:var(--secondary); }
+.tool-settings-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,170px),1fr)); gap:8px; margin-block-end:20px; }
+.tool-settings-grid > button { display:grid; align-content:start; text-align:start; gap:4px; white-space:normal; }
+.tool-settings-grid small,.execution-run summary small,.file-artifact small { color:var(--secondary); }
+.execution-run { margin-block:8px; }
+.execution-run summary { max-width:100%; flex-wrap:wrap; }
+.execution-run pre { overflow:auto; max-block-size:260px; }
+.execution-output { margin-block-start:12px; }
+.file-artifact { min-width:0; max-width:100%; }
+.file-artifact > .button { margin-block-start:5px; }
+#skillsEntries pre { white-space:pre-wrap; overflow-wrap:anywhere; }
 :is(.model-thought,.response-sources,.generation-stats)>summary { width:fit-content; padding-inline:9px; border:1px solid var(--line); }
 .response-sources .source-list { display:grid; gap:6px; }
 .response-sources li { overflow-wrap:anywhere; }

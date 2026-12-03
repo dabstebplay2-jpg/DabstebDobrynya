@@ -3,6 +3,7 @@ export function imageSettingsUI(root,{api,jsonOpts,onSaved}) {
   function show() {
     for(const node of root.querySelectorAll('[data-image-provider]'))node.hidden=node.dataset.imageProvider!==fields.provider.value;
     root.querySelector('#imageCatalog').hidden=fields.provider.value!=='comfyui';
+    root.querySelector('#imageCheck').hidden=fields.provider.value==='off';
   }
   function draw(data) {
     for(const key of ['provider','ratio','url','checkpoint','model','quality'])fields[key].value=data[key];
@@ -32,6 +33,15 @@ export function imageSettingsUI(root,{api,jsonOpts,onSaved}) {
       root.querySelector('#imageWorkflowNames').textContent=catalog.workflows.join(', ');
       status.textContent='Моделей: '+catalog.models.length+' · Workflows: '+catalog.workflows.length+
         (catalog.workflowError?' · '+catalog.workflowError:'');
+    }catch(error){status.textContent=error.message;}
+  };
+  root.querySelector('#imageCheck').onclick=async()=>{
+    status.textContent='Проверяю сохранённое подключение…';
+    try{
+      const state=await api('/api/images/check');
+      const workflows=state.provider==='ComfyUI'?[state.generate?'генерация настроена':'укажите workflow генерации',
+        state.edit?'правка настроена':'укажите workflow правки']:[];
+      status.textContent=[state.provider,'Подключение работает',state.model,...workflows].filter(Boolean).join(' · ');
     }catch(error){status.textContent=error.message;}
   };
   return {async refresh() {
