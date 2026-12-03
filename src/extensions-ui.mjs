@@ -131,7 +131,7 @@ export function createExtensionsUI(root,{toast,context=()=>({})}={}) {
       const row=E('article',null,'ext-card');
       const heading=E('header');heading.append(E('h4',tool.title),E('code',tool.id));
       const release=tool.type==='builtin'?'Встроенный':'HTTP API · версия '+tool.version;
-      row.append(heading,E('p',tool.description,'help'),E('small',[release,tool.enabled?(tool.permission==='deny'?'Недоступен':'Включён'):'Отключён',
+      row.append(heading,E('p',tool.description,'help'),E('small',[release,tool.enabled?(tool.permission==='deny'?'Недоступен':'Разрешён'):'Отключён',
         scopes[tool.scope.kind],modes[tool.permission],tool.lastCall?'Последний вызов '+new Date(tool.lastCall).toLocaleString():null].filter(Boolean).join(' · ')));
       const bar=E('div',null,'horizontal-actions');
       bar.append(button(tool.enabled?'Отключить':'Включить',()=>task(async()=>{

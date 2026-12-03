@@ -3283,8 +3283,10 @@ async function route(req, res) {
   }
   if (req.method==='GET' && path==='/api/workspace/file') {
     const project = workspaceProject(url.searchParams.get('chatId'),url.searchParams.get('projectId'));
-    const {versions,...file}=projectFile(project,url.searchParams.get('path'));
-    return httpJson(res,200,{...file,...(versions?.length?{versions:versions.map(({revision,time})=>({revision,time}))}:{})});
+    const {path:filePath,content,revision,versions}=projectFile(project,url.searchParams.get('path'));
+    const includeHistory=url.searchParams.get('history')==='1'&&versions?.length;
+    return httpJson(res,200,{path:filePath,content,revision,
+      ...(includeHistory?{versions:versions.map(({revision,time})=>({revision,time}))}:{})});
   }
   if(req.method==='GET'&&path==='/api/workspace/artifact'){
     const project=workspaceProject(url.searchParams.get('chatId'),url.searchParams.get('projectId'));

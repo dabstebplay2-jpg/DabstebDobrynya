@@ -344,9 +344,10 @@ test('Dabi integrates presets, workspace tools, preview, archive and scoped writ
       assert.equal(confirmed.content,fixtureFiles[0].content.replace('target','новое'));
       assert.notEqual(confirmed.revision,replies[0].file.revision);
       assert.equal(replies[1].project.files.find(file=>file.path===confirmed.path).revision,confirmed.revision);
-      assert.deepEqual((await storedProject()).files.find(file=>file.path===confirmed.path),
-        {path:confirmed.path,content:confirmed.content,revision:confirmed.revision},
+      const stored=(await storedProject()).files.find(file=>file.path===confirmed.path);
+      assert.deepEqual([stored.path,stored.content,stored.revision],[confirmed.path,confirmed.content,confirmed.revision],
         'the read result and disk content must agree');
+      assert.equal(stored.versions[0].content,fixtureFiles[0].content);
     });
 
     await t.test('Workspace rejects unverified, ambiguous, stale and unsafe patches',async()=>{

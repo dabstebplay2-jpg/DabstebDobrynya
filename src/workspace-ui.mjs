@@ -147,7 +147,7 @@ export function workspaceUI({root,api,jsonOpts,toast,chatId,ensureChat,esc,highl
     if (selectedFile?.path!==path || selectedFile.projectId!==project.id) selectedFile=null;
     render();
     try {
-      const file = await api(fileUrl(project.id,path));
+      const file = await api(fileUrl(project.id,path)+'&history=1');
       if (marker!==revision||current()?.id!==project.id||view().path!==path) return;
       selectedFile = {...file,projectId:project.id};
     } catch (error) {
