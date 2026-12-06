@@ -37,3 +37,28 @@ node_modules/
 coverage/
 dist/
 build/
+
+# DD local backups
+/data-before-*/
+/data-backup-*/
+/data-after-*/
+/data-backups/
+/dd-audit-backup-*/
+
+# Local AI model weights
+*.gguf
+*.safetensors
+*.onnx
+*.pt
+*.pth
+
+# Local runtime
+*.sqlite
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+
+# IDE settings
+.vscode/
+.idea/

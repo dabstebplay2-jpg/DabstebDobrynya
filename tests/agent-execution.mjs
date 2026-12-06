@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {createServer} from 'node:http';
-import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {cp,mkdir,mkdtemp,rm,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {setTimeout as delay} from 'node:timers/promises';
+import {startFixtureServer} from './support/http-fixture.mjs';
+import {fixturePhases} from './support/trace.mjs';
 import {createAgentExecution,toolDisposition} from '../src/agent-execution.mjs';
 import {toolRegistry} from '../src/tool-registry.mjs';
 
@@ -57,6 +57,8 @@ test('turn budget blocks dispatch, never repeats a mutation, and keeps permissio
 });
 
 test('real HTTP path finalizes mixed tool batches and preserves useful results after final provider failure', {timeout:30000},async t=>{
+  const phases=fixturePhases(t,import.meta.url);
+  phases.enter('fixture preparation');
   const payloads=new Map();
   const backend=createServer(async(req,res)=>{
     const json=(value,status=200)=>{res.writeHead(status,{'Content-Type':'application/json'});res.end(JSON.stringify(value));};
@@ -85,29 +87,35 @@ test('real HTTP path finalizes mixed tool batches and preserves useful results a
   const probe=createServer();await new Promise(resolve=>probe.listen(0,'127.0.0.1',resolve));
   const port=probe.address().port;await new Promise(resolve=>probe.close(resolve));
   const root=await mkdtemp(fileURLToPath(new URL('../dabi-agent-fixture-',import.meta.url)));let app;
-  t.after(async()=>{if(app&&app.exitCode===null&&app.signalCode===null){const exit=once(app,'exit');app.kill();await exit;}
-    backend.closeAllConnections();await new Promise(resolve=>backend.close(resolve));await rm(root,{recursive:true,force:true,maxRetries:5,retryDelay:150});});
+  t.after(async()=>{
+    phases.enter('process teardown');await app?.stop();
+    phases.enter('resource cleanup');
+    backend.closeAllConnections();await new Promise(resolve=>backend.close(resolve));
+    await rm(root,{recursive:true,force:true,maxRetries:5,retryDelay:150});phases.finish();
+  });
   for(const file of ['server.mjs','src','prompts'])await cp(new URL('../'+file,import.meta.url),join(root,file),{recursive:true});
   await mkdir(join(root,'data'));await mkdir(join(root,'fixture'));
   await writeFile(join(root,'fixture','data.txt'),'FIXTURE CODE 42.');
   for(let i=0;i<14;i++)await writeFile(join(root,'fixture','report-'+i+'.txt'),'CONFIRMED CODE '+(800+i));
   await writeFile(join(root,'data','config.json'),JSON.stringify({search:{enabled:false},providers:[{id:'example',name:'Example',
     adapter:'openai',baseUrl:'http://127.0.0.1:'+backend.address().port+'/v1',models:['fixture']}]}));
-  app=spawn(process.execPath,['server.mjs'],{cwd:root,env:{...process.env,PORT:String(port)},stdio:'ignore'});
+  phases.enter('server launch');
+  app=startFixtureServer({directory:root,port,signal:t.signal});
+  await app.spawned;
+  phases.enter('server readiness');
+  await app.ready;
   const origin='http://127.0.0.1:'+port;
   async function api(path,body,method=body?'POST':'GET'){
     const response=await fetch(origin+path,{method,headers:{'Content-Type':'application/json','X-Dabi-Folder':'1'},body:body?JSON.stringify(body):undefined});
     assert.ok(response.ok,`${path}: ${response.status} ${response.ok?'':await response.text()}`);
     return response;
   }
-  for(let attempt=0;;attempt++){
-    if(await fetch(origin+'/api/config').then(r=>r.ok,()=>false))break;
-    assert.ok(attempt<80);await delay(30);
-  }
+  phases.enter('state persistence','chat history and workspace');
   const ids=['fixture-short','fixture-length','fixture-folder','fixture-final-failure','fixture-repeat','fixture-workspace'];
   await api('/api/chats',{chats:ids.map(id=>({id,messages:[]}))},'PUT');
   const project=await (await api('/api/workspace',{chatId:'fixture-workspace',action:'create',name:'Fixture',files:[{path:'data.txt',content:'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'}]})).json();
   async function turn(name,{folder=false,workspace=false}={}){
+    phases.enter('operation',name);
     const chatId=name;
     const localFolderId=folder?(await (await api('/api/local-folder',{chatId,action:'attach',path:join(root,'fixture')})).json()).result.id:undefined;
     const response=await api('/api/chat',{chatId,kind:'api',providerId:'example',model:'fixture',localFolderId,

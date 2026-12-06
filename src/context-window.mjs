@@ -1,6 +1,11 @@
 import {estimateTokens} from './context-manager.mjs';
 import {headersFor,llamaServerEndpoint} from './providers.mjs';
 
+export function launchContextWindow(profile,reported) {
+  const configured=Math.max(1,Math.floor((profile?.context||4096)/(profile?.parallel||1)));
+  return Number.isSafeInteger(reported)&&reported>0?Math.min(configured,reported):configured;
+}
+
 const hasMedia=messages=>messages.some(message=>message.images?.length||
   Array.isArray(message.content)&&message.content.some(part=>part.type!=='text'));
 const localLlama=provider=>provider?.baseUrl&&['127.0.0.1','localhost','[::1]'].includes(new URL(provider.baseUrl).hostname);

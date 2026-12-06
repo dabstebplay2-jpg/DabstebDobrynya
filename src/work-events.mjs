@@ -15,6 +15,8 @@ const labels = {
   skill_python: 'Выполняю Python-скрипт навыка',
   artifact_create: 'Создаю файл',
   folder_list: 'Просматриваю папку', folder_read: 'Читаю файл', folder_search: 'Ищу по файлам',
+  coding_progress:'Обновляю план работы', coding_diff:'Проверяю Git diff', coding_create:'Создаю файл', coding_mkdir:'Создаю каталог',
+  coding_patch:'Правлю файл', coding_remove:'Удаляю файл', coding_run:'Запускаю команду', coding_finish:'Завершаю задачу',
   workspace_create: 'Создаю проект', workspace_list: 'Просматриваю проект', workspace_read: 'Читаю файл',
   workspace_write: 'Сохраняю изменения', workspace_patch: 'Правлю файл', workspace_remove: 'Перемещаю файл в корзину',
   workspace_open: 'Открываю проект', workspace_export: 'Готовлю архив', consent: 'Ожидаю согласия на передачу данных',

@@ -6,11 +6,15 @@ import {Transform} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
 import {totalmem} from 'node:os';
 import {adapterFor,endpoint,headersFor} from './providers.mjs';
-import {cleanLaunchProfile,createEngineRuntime,detectEnginePaths,engineNetwork,llamaLaunchCommand,supportedProfile,
-  localEngines,ollamaApi,probeEngine,validateEnginePath} from './local-engines.mjs';
+import {safeDiagnostic} from './faults.mjs';
+import {canonicalSlotPath,cleanLaunchProfile,createEngineRuntime,detectEnginePaths,engineNetwork,llamaLaunchCommand,supportedProfile,
+  localEngines,ollamaApi,probeEngine,validateEnginePath,windowsEngineListeners} from './local-engines.mjs';
 import {downloadJobs,engineDownload,ensureDirectory,hfDownload,hfSelection,huggingFaceFiles,releaseAssets,reserveSpace} from './local-downloads.mjs';
-import {resourceSampler} from './local-resources.mjs';
-import {adaptiveProfile,createResourceGuard,forecastModel,guardSettings} from './resource-guard.mjs';
+import {limitRuntimeWorkingSet,resourceSampler,startupStorage} from './local-resources.mjs';
+import {adaptiveProfile,createResourceGuard,forecastModel,guardSettings,resourcePressure} from './resource-guard.mjs';
+import {launchContextWindow} from './context-window.mjs';
+import {fitRuntimeWorkingSet,qwenFitReader,qwenFixedProfile,recommendQwenProfiles,selectLocalRuntimeProfile,
+  supportsQwenFit} from './local-llama-memory.mjs';
 import {checkedPath,ggufMetadata,ggufSet,insidePath,localError,ollamaFiles,samePath,
   scanGguf,sha256File,siblingsFor} from './local-weights.mjs';
 
@@ -18,9 +22,14 @@ import {createModelDiscovery,createOllamaStorageResolver,localModelDrives,native
 import {formatFailure as unsupported,modelCompatibility,prismQuant as privateQuant} from './local-compatibility.mjs';
 
 const managedId=/^local-[a-f0-9-]{36}$/u;
+export const isManagedModelId=id=>typeof id==='string'&&managedId.test(id);
+const externalEngineId=/^local-engine-(llama|prism)$/u;
+export const isRuntimeModelId=id=>isManagedModelId(id)||typeof id==='string'&&externalEngineId.test(id);
 const modelTag=tag=>typeof tag==='string'&&tag.length<=255&&/^[\w./:-]+$/u.test(tag)&&!tag.split('/').includes('..');
 const initials=()=>({directories:[],primary:null,recentDirectories:[],ollamaDirectory:null,engines:{},models:{},ollamaFailures:{},keepAlive:null,autoOllama:false});
 const componentOf=id=>'dabi-'+id;
+const resourceSnapshot=sample=>({sampledAt:sample.sampledAt,ram:sample.ram,commit:sample.commit||null,
+  vram:sample.gpus.map(({name,total,used,free})=>({name,total,used,free}))});
 const label=value=>typeof value==='string'?value.replace(/[\u0000-\u001f\u007f]/g,' ').trim().slice(0,150):null;
 
 function engineKey(id) {
@@ -36,7 +45,9 @@ function ollamaBaseFrom(raw) {
 }
 
 export async function localModelManager({directory,write,app,fetcher=fetch,onGuardEvent,onDiagnostic=()=>{},
-  resolveOllama=createOllamaStorageResolver(),listDrives=localModelDrives,picker=nativeModelPicker}) {
+  resolveOllama=createOllamaStorageResolver(),listDrives=localModelDrives,picker=nativeModelPicker,
+  findEngines=async()=>detectEnginePaths({roots:(await listDrives()).filter(drive=>drive.available).map(drive=>drive.path)}),
+  inspectEngine=probeEngine,readListeners=windowsEngineListeners}) {
   const file=join(directory,'local-models.json');
   let data=initials(), writes=Promise.resolve(), storageChanges=Promise.resolve();
   try {
@@ -49,8 +60,8 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
     data={...data,...saved};
   } catch(error) { if(error.code!=='ENOENT')throw error; }
   const jobs=downloadJobs(), resources=resourceSampler(), users=new Map(), mutating=new Set(), ollamaChanges=new Map();
-  const activeRequests=new Map(), lastMeasurements=new Map(), clearedSlots=new WeakSet(), ollamaReservations=new Map(), launchReservations=new Map();
-  let admission=Promise.resolve(), vramTotal;
+  const activeRequests=new Map(), lastMeasurements=new Map(), runtimeTimings=new Map(), clearedSlots=new WeakSet(), ollamaReservations=new Map(), launchReservations=new Map();
+  let admission=Promise.resolve(), vramTotal, recentResources;
   const admit=operation=>{
     const next=admission.catch(()=>{}).then(operation);admission=next;return next;
   };
@@ -60,12 +71,63 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
   });
   const rememberHardware=sample=>{
     const total=Math.max(0,...sample.gpus.map(gpu=>gpu.total||0));if(total>0)vramTotal=total;
+    if(!recentResources||sample.sampledAt>recentResources.sampledAt)recentResources=resourceSnapshot(sample);
     return sample;
   };
   const sampleOwned=(fresh=false)=>resources([],owned().map(([,entry])=>entry.child.pid),fresh).then(rememberHardware);
   const guard=createResourceGuard({settings,sample:sampleOwned,report:onGuardEvent,reclaim});
   const forecastKey=(model,engine)=>JSON.stringify([model.id,engine?.hash,model.profile]);
-  const runtime=createEngineRuntime({settings:key=>data.engines[key],app,fetcher,prepareLaunch,
+  const logFile=key=>join(directory,'runtime-'+key+'.json');
+  const logWrites=new Map(), latestLogs=new Map(), savedLogs=new Map(), operationHistory=new Map();
+  function readSavedLog(key) {
+    if(!savedLogs.has(key))savedLogs.set(key,readFile(logFile(key),'utf8').then(JSON.parse).catch(()=>null));
+    return savedLogs.get(key);
+  }
+  async function previousLog(key) {
+    return latestLogs.get(key)||await readSavedLog(key);
+  }
+  function persistLog(key,record) {
+    latestLogs.set(key,record);
+    if(record.operation){
+      if(!operationHistory.has(key))operationHistory.set(key,new Map());
+      const history=operationHistory.get(key);
+      history.set(record.operation.id,record.operation);
+      if(history.size>30)history.delete(history.keys().next().value);
+    }
+    const pending=logWrites.get(key);
+    if(pending)return;
+    const flush=async()=>{
+      const current=latestLogs.get(key);
+      try {
+        const saved=await readSavedLog(key);
+        const merged=new Map((saved?.operations||[]).map(operation=>[operation.id,operation]));
+        for(const [id,operation] of operationHistory.get(key)||[])merged.set(id,operation);
+        await write(logFile(key),{...current,operations:[...merged.values()].slice(-30)});
+      }
+      catch(error){onDiagnostic(key,'LOCAL_RUNTIME_LOG',error.message);}
+      finally {
+        logWrites.delete(key);
+        if(latestLogs.get(key)!==current)persistLog(key,latestLogs.get(key));
+      }
+    };
+    logWrites.set(key,flush());
+  }
+  const runtime=createEngineRuntime({settings:key=>data.engines[key],app,fetcher,prepareLaunch,readListeners,startupStorage,
+    idlePolicy:()=>{
+      const config=settings();
+      return {enabled:config.enabled&&config.mode==='auto'&&['idle','both'].includes(config.policy),idle:config.idle};
+    },
+    async startupSample(entry){
+      const sample=rememberHardware(await resources(entry.paths,[entry.child?.pid],true));
+      const process=sample.processes.find(row=>row.pid===entry.child?.pid);
+      return {...process,readRate:sample.diskIo?.reduce((sum,disk)=>sum+(disk.readRate||0),0),resources:resourceSnapshot(sample),sample};
+    },
+    onChange:()=>invalidate(),recentResources:()=>recentResources,
+    onLog:persistLog,
+    onFailure(key,error){
+      for(const controller of activeRequests.get(key)||[])controller.abort(Object.assign(new Error(error),{code:'LOCAL_RUNTIME_EXIT'}));
+      invalidate();onDiagnostic(key,'LOCAL_RUNTIME_EXIT',error);
+    },
     ollamaDirectory:async()=>{
       const storage=await ollamaLocation();
       if(!storage.available&&storage.source!=='Стандартный каталог Ollama')throw localError('Настроенный каталог Ollama недоступен.');
@@ -85,11 +147,12 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
       }).catch(()=>{});
     }});
   const guardTimer=setInterval(()=>{
+    if(owned().length)void runtime.checkOwned().catch(()=>{});
     if(owned().length||activeRequests.size||guard.view().level!=='normal')void guard.tick().catch(()=>{});
   },4500).unref();
   const releases=new Map(), infoCache=new Map();
-  let snapshotCache, snapshotPending, discovering, detected, discoveredEngines={};
-  const invalidate=()=>{snapshotCache=null;};
+  let snapshotCache, snapshotPending, discovering, detectedAt=0, discoveredEngines={}, connections, statusCache, revision=0;
+  const invalidate=()=>{snapshotCache=null;revision++;};
   function launchForecast(model,key,sample) {
     const engine=data.engines[key];
     const effective=adaptiveProfile(model,engine,sample,settings());
@@ -106,43 +169,81 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
   }
   async function prepareLaunch(key,model,current) {
     if(!settings().enabled) {
-      if(model?.profileMode==='auto')throw localError('Включите защиту памяти для автоматического профиля.');
+      if(model?.profileMode==='auto'||model?.meta?.architecture==='qwen4exp')throw localError('Включите защиту памяти перед запуском.');
       return null;
     }
     return admit(async()=>{
       const before=await sampleOwned(true);
       if(model?.profileMode==='auto'&&(!settings().enabled||!model.bytes))throw localError('Для автоматического запуска нужна включённая защита памяти и доступные веса.');
       const proc=before.processes.find(row=>row.pid===current?.child?.pid);
-      const prepared=model?.profileMode==='auto'?automaticProfile(model,key,before,{released:proc}):launchForecast(model,key,before);
-      guard.preflight(before,reservedForecast(prepared.forecast),{released:proc});
+      const prepared=await planLaunch(model,key,before,{released:proc}).catch(error=>{
+        error.resourceSnapshot=resourceSnapshot(before);throw error;
+      });
+      const initial=prepared.forecast?.requiredTelemetry?await sampleOwned(true):before;
+      const released=initial.processes.find(row=>row.pid===current?.child?.pid);
+      try {guard.preflight(initial,reservedForecast(prepared.forecast),{released});}
+      catch(error){error.resourceSnapshot=resourceSnapshot(initial);throw error;}
       if(prepared.forecast)launchReservations.set(key,prepared.forecast);
-      return {...prepared,verify:async()=>guard.preflight(await sampleOwned(true),reservedForecast(prepared.forecast,key)),
+      let missingSince;
+      return {...prepared,resources:resourceSnapshot(initial),
+        verify:async()=>guard.preflight(await sampleOwned(true),reservedForecast(prepared.forecast,key)),
+        monitor:async supplied=>{
+          const sample=supplied||await sampleOwned(true);
+          const config=settings(), pressure=resourcePressure(sample,config);
+          guard.observe(sample);
+          if(pressure.level==='critical'&&guard.confirmed()){
+            throw Object.assign(localError('Критический дефицит при запуске: '+pressure.reasons.join(', ')+'.',409),
+              {code:'RESOURCE_GUARD',resources:pressure.reasons});
+          }
+          if(prepared.forecast?.requiredTelemetry&&(pressure.missing.length||!sample.gpus.length)){
+            missingSince??=sample.sampledAt;
+            if(sample.sampledAt-missingSince<12000)return false;
+            throw Object.assign(localError('Потеряны измерения памяти, необходимые для безопасной загрузки.',409),
+              {code:'RESOURCE_GUARD',resources:pressure.missing.length?pressure.missing:['VRAM']});
+          }
+          missingSince=null;
+        },
+        limitWorkingSet:prepared.forecast?.workingSetLimit?async pid=>{
+          try {await limitRuntimeWorkingSet(pid,prepared.forecast.workingSetLimit);}
+          catch(error) {
+            onDiagnostic(key,'LOCAL_WORKING_SET',safeDiagnostic(error.stderr||error.message));
+            throw Object.assign(localError('Windows не подтвердила лимит Working Set. Запуск модели остановлен.',409),{code:'RESOURCE_GUARD'});
+          }
+        }:null,
         release:()=>launchReservations.delete(key)};
     });
   }
-  async function reclaim({config,level,record}) {
-    const pressure=['pressure','both'].includes(config.policy)&&level!=='normal';
-    const idle=['idle','both'].includes(config.policy)&&config.idle>0;
+  async function reclaim({config,level,record,sample,pressure,confirmed}) {
+    if(!['pressure','both'].includes(config.policy)||level==='normal'||!confirmed||pressure?.level!==level)return;
+    const stillUnderPressure=()=>{
+      const current=settings();
+      return current.enabled&&current.mode==='auto'&&['pressure','both'].includes(current.policy)&&
+        Date.now()-sample.sampledAt<15000&&guard.view().level===level&&guard.confirmed();
+    };
     const entries=owned().filter(([,entry])=>entry.state==='ready');
     const unused=entries.filter(([key])=>!runtime.busy(key)).sort((a,b)=>a[1].lastUsed-b[1].lastUsed);
     for(const [key,entry] of unused) {
       const elapsed=Date.now()-entry.lastUsed;
-      if(!pressure&&!(idle&&elapsed>=config.idle*1000))continue;
+      if(level==='warning'&&(elapsed<30000||Date.now()-entry.readyAt<90000))continue;
       if(key==='ollama'&&[...ollamaChanges.keys()].some(value=>value.startsWith(entry.base+'\n')))continue;
       try {
         // Give slot erasure a chance to release optional context before evicting weights under warning pressure.
-        if(pressure&&level==='warning'&&key!=='ollama'&&!clearedSlots.has(entry)) {
+        if(level==='warning'&&key!=='ollama'&&!clearedSlots.has(entry)&&entry.slotActions) {
           clearedSlots.add(entry);
-          const result=await runtime.eraseSlots(key).catch(()=>null);
+          const result=await runtime.eraseSlots(key,{expected:entry,when:stillUnderPressure}).catch(()=>null);
           if(result?.tokens){record('Очищены слоты '+localEngines[key].name+' · '+result.tokens+' токенов.');return;}
         }
-        await runtime.stop(key);
+        const stopped=await runtime.stopIfIdle(key,entry,{reason:'resource_pressure',initiator:'resource_guard',
+          resources:resourceSnapshot(sample),threshold:{level,resources:pressure.reasons,warning:config.warning,critical:config.critical},
+          when:()=>entry.state==='ready'&&stillUnderPressure()&&
+            (level==='critical'||Date.now()-entry.lastUsed>=30000)});
+        if(!stopped)continue;
         invalidate();
-        record('Управляемый '+localEngines[key].name+' остановлен '+(pressure?'из-за дефицита памяти.':'после простоя.'));
+        record('Управляемый '+localEngines[key].name+' остановлен из-за дефицита памяти.');
         return;
       } catch(error){if(error.status!==409)throw error;}
     }
-    if(!pressure||level!=='critical'||!config.cancelActive)return;
+    if(level!=='critical'||!settings().cancelActive||!stillUnderPressure())return;
     for(const [key,requests] of activeRequests) {
       if(!runtime.active(key)?.child)continue;
       const pending=[...requests].filter(controller=>!controller.signal.aborted);
@@ -173,9 +274,11 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
       if(pending)throw localError('Модель уже загружается. Дождитесь окончания операции.',409);
       const [loaded,catalog]=await Promise.all(['/api/ps','/api/tags'].map(path=>
         ollamaApi(base,path,{fetcher,signal:AbortSignal.timeout(1800)}).then(response=>response.json()).catch(()=>null)));
-      const row=loaded?.models?.find(item=>[item.name,item.model].some(tag=>modelTag(tag)&&ollamaTag(tag)===ollamaTag(model)));
+      const running=Array.isArray(loaded?.models)?loaded.models:[];
+      const tags=Array.isArray(catalog?.models)?catalog.models:[];
+      const row=running.find(item=>[item?.name,item?.model].some(tag=>modelTag(tag)&&ollamaTag(tag)===ollamaTag(model)));
       if(row&&(!context||!row.context_length||context<=row.context_length))return ()=>{};
-      const item=catalog?.models?.find(record=>[record.name,record.model].includes(model));
+      const item=tags.find(record=>[record?.name,record?.model].includes(model));
       const sample=await sampleOwned(true);
       const forecast=forecastModel({engine:'ollama',meta:{},profile:{context},bytes:item?.size},null,sample);
       guard.preflight(sample,reservedForecast(forecast));
@@ -204,11 +307,15 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
   function ollamaBase(original=app().ollama) {
     const entry=runtime.active('ollama');
     if(entry?.child&&entry.state==='ready')return entry.base;
-    return data.engines.ollama?.port?runtime.endpoint('ollama'):original;
+    if(data.engines.ollama?.port)return runtime.endpoint('ollama');
+    const external=runtime.connected('ollama');
+    if(external?.ok&&ollamaBaseFrom(original)&&new URL(original).port===String(localEngines.ollama.port))return external.base;
+    return original;
   }
   const localOllama=()=>ollamaBaseFrom(ollamaBase());
   const knownOllama=()=>!!localOllama()&&(!!runtime.active('ollama')?.child||
-    !!data.engines.ollama?.hash&&localOllama()===ollamaBaseFrom(runtime.endpoint('ollama')));
+    !!data.engines.ollama?.hash&&(localOllama()===ollamaBaseFrom(runtime.endpoint('ollama'))||
+      localOllama()===runtime.connected('ollama')?.base));
   const ollamaLocation=(refresh=false)=>resolveOllama({override:data.ollamaDirectory,refresh});
   const ollamaStorage=async()=> (await ollamaLocation()).path;
   const ollamaDisk=async(storage,signal)=>{
@@ -304,13 +411,50 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
     throw lastFailure;
   }
 
+  async function planLaunch(model,key,sample,{released,preview=false}={}) {
+    const engine=data.engines[key], automatic=model?.profileMode==='auto';
+    const profile=model?.profile||{};
+    if(!supportsQwenFit(model,engine,sample)||(!automatic&&!qwenFixedProfile(profile))) {
+      return automatic?automaticProfile(model,key,sample,{released}):launchForecast(model,key,sample);
+    }
+    if(!settings().enabled)throw localError('Включите защиту памяти перед оценкой Qwen4.',409);
+    const freeRam=sample.ram.available+(released?.ram||0)-settings().ramReserve*1024**2-(reservedForecast(null)?.ram||0);
+    const reader=await qwenFitReader(model,engine);
+    const estimate=async values=>fitRuntimeWorkingSet(await reader.estimate(values),freeRam);
+    if(!automatic) {
+      return {model,forecast:await estimate(profile)};
+    }
+    const compatibility=modelCompatibility(model.meta,data.engines,model.observed,model.loadFailures).find(item=>item.id===key);
+    if(compatibility?.compatible===false)throw localError(compatibility.reason,409);
+    const gpuFree=sample.gpus[0].free;
+    const gpuBudget=!Number.isFinite(gpuFree)?null:gpuFree+(released?.vram||0)-
+      settings().vramReserve*1024**2-(reservedForecast(null)?.vram||0);
+    const alternatives=await recommendQwenProfiles(model,{layout:reader.layout,estimate},forecast=>{
+      try {guard.preflight(sample,reservedForecast(forecast),{released,recordEvent:false});return null;}
+      catch(error) {return error;}
+    },gpuBudget);
+    const {candidate:selected,reason}=selectLocalRuntimeProfile(alternatives,freeRam);
+    if(!selected&&!preview) {
+      const best=alternatives.at(-1), message='Даже профиль «'+best.label+'» отклонён. '+
+        (best.error||'Для страниц весов нужен подтверждённый лимит Working Set.');
+      guard.record(message,'warning');
+      throw Object.assign(localError(message,409),{code:'RESOURCE_GUARD'});
+    }
+    const option=selected||alternatives.at(-1);
+    return {model:{...model,profile:option.profile},forecast:option.forecast,alternatives,
+      selected:selected?.label||null,selectionReason:selected?reason:null,requestedContext:alternatives[0].profile.context};
+  }
+
   function friendlyLaunchFailure(error) {
+    if(error.code==='RESOURCE_GUARD') {
+      return localError(error.message+' Можно уменьшить контекст. Если веса всё равно не помещаются, выберите более компактный GGUF.',409);
+    }
     if(unsupported.test(error.message))return localError('Эта сборка движка не поддерживает формат модели. Проверьте раздел совместимости.',409);
-    if(error.status&&error.status<500)return error;
+    if(error.status&&error.status<=502)return error;
     return localError('Движок не смог запуститься. Подробности в журнале движка.',502);
   }
-  async function noteLaunchFailure(key,model,error) {
-    runtime.logsError(key,error);
+  async function noteLaunchFailure(key,model,error,initiator) {
+    runtime.logsError(key,error,model,initiator);
     if(error.status===502||unsupported.test(error.message))onDiagnostic(key,'LOCAL_MODEL_START',error.message);
     const hash=data.engines[key]?.hash;
     if(hash&&model&&unsupported.test(error.message)&&model.loadFailures?.[key]!==hash) {
@@ -362,20 +506,52 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
     return {imported};
   }
   function modelChoices() {
-    return Object.values(data.models).map(model=>({id:model.id,name:model.name,
+    const local=Object.values(data.models).map(model=>({id:model.id,name:model.name,
       provider:localEngines[model.engine].name,auto:model.auto,unavailable:model.unavailable||false}));
+    for (const key of ['llama','prism']) {
+      const provider=providerFor('local-engine-'+key);
+      for (const model of provider?.catalog||[]) {
+        local.push({id:provider.id,model:model.id,name:model.name,provider:provider.name,external:true});
+      }
+    }
+    return local;
   }
   function providerFor(id) {
+    const external=externalEngineId.exec(id||'');
+    if(external) {
+      const key=external[1], connection=runtime.connected(key);
+      const catalog=connection?.models?.filter(model=>model.ready)||[];
+      if(!connection?.ok||!catalog.length)return null;
+      return {id,name:localEngines[key].name+' · внешний сервер',adapter:'llamacpp',
+        baseUrl:connection.base,apiKey:connection.apiKey,catalog,timeoutSeconds:300};
+    }
     if(!managedId.test(id||''))return null;
     const model=modelFor(id), entry=runtime.active(model.engine);
-    const online=entry?.child&&entry.modelId===id;
+    const online=entry?.child&&entry.state==='ready'&&entry.api?.ok&&entry.modelId===id;
+    const context=launchContextWindow(model.profile);
+    const runtimeContext=online?launchContextWindow(entry.profile,entry.api.models?.find(item=>item.id===id)?.runtimeContext):null;
     const capabilities={text:true,tools:model.observed?.tools,reasoning:model.observed?.reasoning,
       imageInput:model.observed?.imageInput??(model.projector?null:false)};
     return {id,name:localEngines[model.engine].name,modelName:model.name,adapter:'llamacpp',baseUrl:online?entry.base:runtime.endpoint(model.engine,model),
       apiKey:online?entry.apiKey:null,managerModel:id,online:!!online,timeoutSeconds:300,
-      configuredContext:Math.floor((model.profile?.context||4096)/(model.profile?.parallel||1)),launchContext:model.profile?.context||4096,
-      catalog:[{id,name:model.name,runtimeContext:online?model.observed?.runtimeContext:null,
+      configuredContext:context,launchContext:model.profile?.context||4096,
+      catalog:[{id,name:model.name,runtimeContext,
         ...(model.meta.context?{contextWindow:model.meta.context}:{}),capabilities,reasoning:model.observed?.control||{}}]};
+  }
+
+  function recordRuntimeTurn(id,metrics) {
+    const model=data.models[id], entry=model&&runtime.active(model.engine);
+    if(!entry?.child||entry.modelId!==id||!['completed','paused'].includes(metrics.status))return;
+    const call=metrics.calls?.findLast(item=>item.timing?.generationRate>0);
+    if(!call)return;
+    const {promptMs,promptEvaluated,cachedInput,generationRate}=call.timing;
+    const measured={at:Date.now(),context:call.window||launchContextWindow(entry.profile),promptMs,promptEvaluated,
+      cachedInput,generationRate,firstAnswerMs:metrics.firstAnswerMs,
+      microBatch:entry.profile.microBatch,checkpoints:entry.profile.checkpoints};
+    runtimeTimings.delete(id);
+    runtimeTimings.set(id,measured);
+    if(runtimeTimings.size>48)runtimeTimings.delete(runtimeTimings.keys().next().value);
+    invalidate();
   }
 
   async function observe(modelId,record) {
@@ -463,15 +639,22 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
   }
 
   async function leaseChat(input) {
+    const external=input.kind==='api'&&externalEngineId.exec(input.providerId||'');
+    if(external) {
+      await runtime.status(external[1]);
+      const provider=providerFor(input.providerId);
+      if(!provider?.catalog.some(model=>model.id===input.model)) {
+        throw localError('Модель внешнего сервера недоступна. Проверьте подключение или выберите готовую модель.',409);
+      }
+      if(settings().enabled)guard.preflight(await sampleOwned(),null);
+      return {provider,...guardedLease(external[1],()=>{},false)};
+    }
     if(input.kind==='api'&&managedId.test(input.providerId||'')) {
       const model=modelFor(input.providerId);
       if(input.model!==model.id)throw localError('Выберите модель из каталога My AI Hub.');
       const release=protect(model);
       try {
         const current=runtime.active(model.engine);
-        if (model.auto===false&&(!current?.child||current.state!=='ready'||current.modelId!==model.id)) {
-          throw localError('Запустите модель вручную в менеджере локальных моделей.',409);
-        }
         if(current?.child&&current.modelId===model.id&&settings().enabled) {
           const state=guard.view();
           if(state.level==='critical')guard.preflight(await sampleOwned(),null);
@@ -479,7 +662,7 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
         const latest=await launchModel(model);
         let lease;
         try {lease=await runtime.retain(model.engine,latest);}
-        catch(error){await noteLaunchFailure(model.engine,latest,error);throw friendlyLaunchFailure(error);}
+        catch(error){await noteLaunchFailure(model.engine,latest,error,'chat');throw friendlyLaunchFailure(error);}
         invalidate();
         return {provider:providerFor(model.id),...guardedLease(model.engine,()=>{lease.release();release();})};
       } catch(error) { release();invalidate();throw error; }
@@ -544,27 +727,36 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
     if(!refresh&&snapshotCache?.storageKey===storageKey&&Date.now()-snapshotCache.at<3200)return snapshotCache.value;
     if(snapshotPending)return snapshotPending;
     snapshotPending=(async()=>{
-      if(!detected||Date.now()-detected.at>25000)detected={at:Date.now(),value:detectEnginePaths().catch(()=>({}))};
-      const [ollama,engines,found]=await Promise.all([listOllama(storage),Promise.all(Object.keys(localEngines).map(key=>runtime.status(key))),
-        detected.value]);
-      for(const engine of engines)if(!engine.path&&found[engine.id]){engine.path=found[engine.id];engine.pending=true;}
-      const configured=Object.fromEntries(engines.map(item=>[item.id,{...item,...data.engines[item.id]}]));
+      await discover(false);
+      const started=revision;
+      const engines=await engineStatuses({refresh}), ollama=await listOllama(storage);
+      const configured=Object.fromEntries(engines.map(item=>[item.id,{...data.engines[item.id],...item,
+        hash:item.verified?data.engines[item.id]?.hash:null}]));
       discoveredEngines=configured;
       const models=await Promise.all(Object.values(data.models).map(async saved=>{
         const model=resolvedModel(saved,ollama,storage);
         const stats=await engineFiles(model), current=runtime.active(model.engine);
+        const engine=engines.find(item=>item.id===model.engine);
+        const lastOperation=engine.operation?.modelId===model.id?engine.operation:null;
         const status=!model.files.length||stats.some(item=>!item)?'unavailable':current?.modelId===model.id?
-          current?.leases?'generating':current.state:'installed';
+          current.state==='ready'&&engine.state==='degraded'?'degraded':current.leases?'generating':current.state:
+          lastOperation?.state==='error'?'error':'installed';
         const duplicateOf=Object.values(data.models).find(item=>item.id!==model.id&&
           (model.hash&&item.hash===model.hash||model.files[0]&&samePath(model.files[0],item.files[0])))?.id||
           ollama.find(item=>item.hash&&item.hash===model.hash||item.path&&model.files[0]&&samePath(item.path,model.files[0]))?.id||null;
-        return {...model,status,bytes:stats.length&&stats.every(Boolean)?stats.reduce((n,item)=>n+item.size,0):model.bytes,
+        return {...model,status,progress:current?.modelId===model.id&&current.child&&!current.readyAt?current.progress:null,
+          lastTermination:lastOperation?.termination||null,
+          bytes:stats.length&&stats.every(Boolean)?stats.reduce((n,item)=>n+item.size,0):model.bytes,
+          runtimeTiming:runtimeTimings.get(model.id),runtimeContext:current?.child&&current.modelId===model.id?
+            launchContextWindow(current.profile,current.api?.models?.find(item=>item.id===model.id)?.runtimeContext):null,
           duplicateOf,compatibleEngines:modelCompatibility(model.meta,configured,model.observed,model.loadFailures),
-          error:status==='error'?'Движок не смог запустить модель. Подробности в журнале движка.':status==='unavailable'?'Файл отсутствует или недоступен. Проверьте расположение.':null};
+          error:['error','degraded'].includes(status)?engine.error||engine.lastLaunchError:
+            status==='unavailable'?'Файл отсутствует или недоступен. Проверьте расположение.':null};
       }));
       const value={models,ollama,engines,selection:modelChoices(),directories:data.directories,primary:data.primary||join(directory,'local-gguf'),
         keepAlive:data.keepAlive,autoOllama:data.autoOllama,storage,storageOverride:data.ollamaDirectory,windows:process.platform==='win32'};
-      snapshotCache={at:Date.now(),value,storageKey};return value;
+      if(started===revision)snapshotCache={at:Date.now(),value,storageKey};
+      return value;
     })().finally(()=>{snapshotPending=null;});
     return snapshotPending;
   }
@@ -755,16 +947,44 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
     return {...sample,guard:guard.view(),locations,bytes:[...allocations.values()].reduce((a,b)=>a+b,0),
       engines:status.engines.filter(engine=>engine.owner),models:[...status.models,...status.ollama].filter(model=>['ready','generating'].includes(model.status))};
   }
-  async function discover() {
+  async function engineStatuses({refresh=false}={}) {
+    if(connections)return connections;
+    if(!refresh&&statusCache?.revision===revision&&Date.now()-statusCache.at<2500)return statusCache.value;
+    const started=revision;
+    connections=Promise.all(Object.keys(localEngines).map(async key=>{
+      const [state,record]=await Promise.all([runtime.status(key),previousLog(key)]);
+      return {...state,lastLaunchError:record?.error||null,operation:state.operation||record?.operation||null};
+    })).then(value=>{
+      statusCache={at:Date.now(),revision:started,value};return value;
+    }).finally(()=>{connections=null;});
+    return connections;
+  }
+  async function refreshChatConnections() {
+    if(connections){await connections;return;}
+    if(statusCache?.revision===revision&&Date.now()-statusCache.at<2500)return;
+    await Promise.all(['llama','prism'].map(key=>runtime.status(key)));
+  }
+  async function discover(force=true) {
     if(discovering)return discovering;
+    if(!force&&Date.now()-detectedAt<25000)return;
     discovering=(async()=>{
-      const installed=await detectEnginePaths();
-      for(const [key,path] of Object.entries(installed)) {
-        if(data.engines[key]?.path)continue;
-        const info=await probeEngine(key,path).catch(()=>null);
-        await change(next=>{if(!next.engines[key]?.path)next.engines[key]={...next.engines[key],...(info||{path})};});
-      }
-      return snapshot();
+      const installed=await findEngines().catch(error=>{
+        onDiagnostic('discovery','LOCAL_RUNTIME_DETECT',error.message);
+        return {};
+      });
+      await Promise.all(Object.entries(installed).map(async ([key,path])=>{
+        const previous=data.engines[key];
+        if(previous?.path&&(!previous.detected||previous.hash&&samePath(previous.path,path)))return;
+        const info=await inspectEngine(key,path).then(result=>({...result,error:null}),error=>({
+          path,error:safeDiagnostic(error.message),hash:null,version:null,flags:[],choices:{}
+        }));
+        await runtime.configure(key,async()=>{
+          const current=data.engines[key];
+          if(current?.path!==previous?.path||current?.hash!==previous?.hash||current?.detected!==previous?.detected)return;
+          await change(next=>{next.engines[key]={...next.engines[key],...info,detected:true};});
+        }).catch(error=>onDiagnostic(key,'LOCAL_RUNTIME_DETECT',error.message));
+      }));
+      detectedAt=Date.now();
     })().finally(()=>{discovering=null;});
     return discovering;
   }
@@ -773,6 +993,7 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
     if(action==='model-memory-state'||action==='model-memory')return modelMemory(body,action==='model-memory');
     if(action==='guard-settings') {
       await change(next=>{next.guard=guardSettings(body.settings,totalmem(),vramTotal);});
+      runtime.rescheduleIdle();
       void guard.tick().catch(()=>{});
       return {saved:true};
     }
@@ -781,7 +1002,7 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
       guard.record('Очищены слоты '+localEngines[key].name+' · '+result.tokens+' токенов.');
       return result;
     }
-    if(action==='detect')return discover();
+    if(action==='detect'){await discover();return snapshot({refresh:true});}
     if(action==='catalog-refresh')return snapshot({refresh:true});
     if(action==='scan-start')return startDiscovery(body);
     if(action==='scan-stop'){discovery.stop(body.id);return {stopped:true};}
@@ -797,9 +1018,21 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
     if(action==='profile-recommend') {
       let model=await launchModel(modelFor(body.id));
       const key=engineKey(body.engine||model.engine);
-      model={...model,engine:key,bytes:await sizeOf(modelPaths(model))};
-      const {model:effective,forecast}=automaticProfile(model,key,await sampleOwned(true));
-      return {profile:effective.profile,forecast};
+      const input=body.values??(body.context!==undefined?{...model.profile,context:body.context}:model.profile);
+      const profile=cleanLaunchProfile(input||{},data.engines[key],model.meta);
+      const profileMode=body.profileMode==='advanced'?'advanced':'auto';
+      model={...model,engine:key,bytes:await sizeOf(modelPaths(model)),profile,profileMode};
+      const sample=await sampleOwned(true);
+      const entry=runtime.active(key);
+      const released=sample.processes.find(row=>row.pid===entry?.child?.pid);
+      const {model:effective,forecast,alternatives,selected,selectionReason,requestedContext}=
+        await planLaunch(model,key,sample,{released,preview:true});
+      let admissionError;
+      try {guard.preflight(sample,reservedForecast(forecast),{released,recordEvent:false});}
+      catch(error){admissionError=error.message;}
+      return {profile:effective.profile,forecast,alternatives,selected,selectionReason,requestedContext,admissionError,
+        ...(alternatives?{available:{ram:sample.ram.available,commit:sample.commit?.limit-sample.commit?.used,
+          vram:sample.gpus[0]?.free},reserve:settings()}:{})};
     }
     if(action==='relink')return serialize(async()=>{
       const previous=modelFor(body.id);
@@ -822,8 +1055,8 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
       const key=engineKey(body.engine);
       if(body.confirm!==true)throw localError('Подтвердите запуск проверки исполняемого файла.');
       return runtime.configure(key,async()=>{
-        const info=await probeEngine(key,body.path||data.engines[key]?.path);
-        await change(next=>{next.engines[key]={...next.engines[key],...info,pending:false};});
+        const info=await inspectEngine(key,body.path||data.engines[key]?.path);
+        await change(next=>{next.engines[key]={...next.engines[key],...info,pending:false,detected:false,error:null};});
         return {version:info.version};
       });
     }
@@ -836,9 +1069,21 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
     }
     if(['engine-start','engine-restart','engine-stop','engine-check','engine-log'].includes(action)) {
       const key=engineKey(body.engine);
-      if(action==='engine-check')return runtime.status(key);
-      if(action==='engine-log')return {log:runtime.log(key)};
+      if(action==='engine-check'){
+        await discover(false);
+        const state=await runtime.status(key,true,{refresh:true});
+        invalidate();
+        return state;
+      }
+      if(action==='engine-log'){
+        const log=runtime.log(key);
+        const saved=await previousLog(key);
+        const stored=await readFile(logFile(key),'utf8').then(JSON.parse).catch(()=>null);
+        return {log:log||saved?.log||'',error:saved?.error||null,operation:saved?.operation||null,
+          operations:stored?.operations||[]};
+      }
       if(action==='engine-stop') {await runtime.stop(key);invalidate();return {stopped:true};}
+      await discover(false);
       const model=key==='ollama'?null:await launchModel(modelFor(body.id));
       if(model&&model.engine!==key)throw localError('Модель настроена для другого движка.');
       if(key==='ollama'&&await runtime.probe(key,runtime.endpoint(key)).then(state=>state.ok)&&!runtime.active(key)?.child) {
@@ -897,36 +1142,41 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
       });
       return serialize(importCall);
     }
-    if(action==='profile'||action==='command'||action==='launch-context') {
+    if(action==='profile'||action==='command'||action==='saved-command'||action==='launch-context') {
       const model=modelFor(body.id);
-      const selected=engineKey(body.engine||model.engine);
+      const selected=engineKey(action==='saved-command'?model.engine:body.engine||model.engine);
       if(selected==='ollama')throw localError('Для GGUF нужен профиль llama.cpp.');
       if(selected==='llama'&&privateQuant(model.meta.quantization)) {
         throw localError('Для этого формата весов выберите сборку Prism ML.');
       }
       const engine=data.engines[selected];
-      const profile=cleanLaunchProfile(action==='launch-context'?{...model.profile,context:body.context}:body.values||{},engine,model.meta);
-      const network=action==='launch-context'?model.network:body.network?engineNetwork(body.network):null;
-      const profileMode=action!=='launch-context'&&body.profileMode==='auto'?'auto':'advanced';
-      const next={...model,engine:selected,profile,profileMode,network,auto:action==='launch-context'?model.auto:body.auto!==false};
-      if(action==='command') {
+      const saved=action==='saved-command';
+      const profile=cleanLaunchProfile(saved?model.profile||{}:action==='launch-context'?{...model.profile,context:body.context}:body.values||{},engine,model.meta);
+      const network=saved||action==='launch-context'?model.network:body.network?engineNetwork(body.network):null;
+      const profileMode=saved?model.profileMode:action!=='launch-context'&&body.profileMode==='auto'?'auto':'advanced';
+      const next={...model,engine:selected,profile,profileMode,network,auto:saved||action==='launch-context'?model.auto:body.auto!==false};
+      if(action==='command'||saved) {
         const sample=await sampleOwned();
-        const linked=await launchModel(next);
-        const {model:effective,forecast}=profileMode==='auto'?automaticProfile(linked,selected,sample):launchForecast(linked,selected,sample);
+        let linked=await launchModel(next);
+        linked={...linked,bytes:await sizeOf(modelPaths(linked))};
+        const entry=runtime.active(selected);
+        const released=sample.processes.find(row=>row.pid===entry?.child?.pid);
+        const {model:effective,forecast}=await planLaunch(linked,selected,sample,{released});
         if(!engine?.path)throw localError('Сначала проверьте исполняемый файл движка в настройках.');
-        return {...llamaLaunchCommand(engine.path,effective,engine,runtime.network(selected,next),join(directory,'llama-slots')),forecast};
+        const slots=engine.flags.includes('--slot-save-path')?await canonicalSlotPath(join(directory,'llama-slots')):null;
+        return {...llamaLaunchCommand(engine.path,effective,engine,runtime.network(selected,next),slots),
+          forecast,profile:effective.profile,profileMode,saved};
       }
       if(mutating.has(model.id))throw localError('Дождитесь изменения файлов модели.',409);
       if(selected!==model.engine&&runtime.active(model.engine)?.child&&runtime.active(model.engine).modelId===model.id) {
         throw localError('Выгрузите модель перед сменой движка.',409);
       }
-      if(settings().enabled&&(profile.context||4096)>(model.profile?.context||4096)) {
-        const sample=await sampleOwned(true), entry=runtime.active(selected);
-        const released=sample.processes.find(row=>row.pid===entry?.child?.pid&&entry.modelId===model.id);
-        guard.preflight(sample,reservedForecast(launchForecast(next,selected,sample).forecast),{released});
-      }
-      await change(state=>{state.models[model.id]={...state.models[model.id],engine:selected,profile,profileMode,network,auto:next.auto};});
-      return {saved:true};
+      const savedProfile={id:model.id,engine:selected,profile,profileMode,network,auto:next.auto};
+      await change(state=>{
+        if(!state.models[model.id])throw localError('Локальная модель отсутствует в каталоге.',404);
+        state.models[model.id]={...state.models[model.id],...savedProfile};
+      });
+      return {saved:true,model:savedProfile};
     }
     if(action==='move'||action==='remove')return serialize(()=>changeDisk(body.id,body,action));
     if(action==='hash') {
@@ -1042,8 +1292,14 @@ export async function localModelManager({directory,write,app,fetcher=fetch,onGua
     if(!data.engines.ollama?.port)return;
     await runtime.configure('ollama',()=>change(next=>{delete next.engines.ollama.host;delete next.engines.ollama.port;}));
   }
-  return {snapshot,resources:viewResources,jobs:jobs.list,invoke,modelChoices,providerFor,observe,useStandardOllamaAddress,
+  return {snapshot,refreshChatConnections,resources:viewResources,jobs:jobs.list,invoke,modelChoices,providerFor,observe,useStandardOllamaAddress,
     discovery:()=>discovery.view(!discovery.active()),drives:listDrives,librarySpace,
     guardStatus:()=>{const {level,reasons,history}=guard.view();return {level,reasons,lastEvent:history[0]};},
-    leaseChat,recordOllamaFailure,ollamaBase,knownOllama,keepAlive:()=>data.keepAlive,shutdown(){clearInterval(guardTimer);discovery.stop(discovery.view(false)?.id);runtime.shutdown();}};
+    leaseChat,recordRuntimeTurn,recordOllamaFailure,ollamaBase,knownOllama,keepAlive:()=>data.keepAlive,
+    async shutdown(){
+      clearInterval(guardTimer);
+      discovery.stop(discovery.view(false)?.id);
+      await runtime.shutdown();
+      while(logWrites.size)await Promise.all(logWrites.values());
+    }};
 }

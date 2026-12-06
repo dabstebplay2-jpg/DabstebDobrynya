@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {contextBreakdown,contextSnapshot,countLlamaPrompt} from '../src/context-window.mjs';
-import {adaptiveProfile,createResourceGuard,forecastModel,guardSettings} from '../src/resource-guard.mjs';
+import {adaptiveProfile,createResourceGuard,forecastModel,guardSettings,resourcePressure} from '../src/resource-guard.mjs';
 
 const GiB=1024**3;
 const settings=guardSettings(null,24*GiB);
@@ -41,6 +41,41 @@ test('Resource Guard waits for sustained pressure and recovery and respects manu
   assert.equal(guard.view().level,'normal');
   assert.deepEqual(actions,['normal','normal','critical','critical']);
   assert.equal(guard.view().history.length,2);
+});
+
+test('high VRAM utilization with a preserved reserve does not trigger reclaim',async()=>{
+  const at=Date.now()-12000;
+  const high=(sampledAt,free)=>({...memory(sampledAt),gpus:[{name:'RTX 3060',total:12*GiB,free,used:12*GiB-free}]});
+  let current=high(at,1.3*GiB);
+  const evict=[];
+  const guard=createResourceGuard({settings:()=>settings,sample:()=>current,
+    reclaim:event=>{if(event.level!=='normal'&&event.level===event.pressure?.level)evict.push(event.pressure);}});
+  await guard.tick();
+  current=high(at+10000,1.3*GiB);
+  await guard.tick();
+  assert.equal(guard.view().level,'normal');
+  assert.deepEqual(guard.view().highUtilization,['VRAM']);
+  assert.deepEqual(evict,[]);
+  assert.equal(resourcePressure(high(at,.33*GiB),settings).level,'critical');
+  assert.equal(resourcePressure({...memory(at),commit:{limit:32*GiB,used:31*GiB}},settings).level,'critical');
+});
+
+test('a stale or absent telemetry reading cannot justify a pressure eviction',async()=>{
+  const at=Date.now()-14000;
+  let current=memory(at,GiB),decision;
+  const guard=createResourceGuard({settings:()=>settings,sample:()=>current,reclaim:value=>{decision=value;}});
+  await guard.tick();
+  current=memory(at+8000,GiB);
+  await guard.tick();
+  assert.equal(decision.pressure.level,'critical');
+  current={...memory(at+9000),ram:{total:24*GiB,available:null}};
+  await guard.tick();
+  assert.equal(guard.view().level,'critical');
+  assert.equal(decision.pressure.level,'normal');
+  assert.deepEqual(decision.pressure.missing,['RAM']);
+  current=memory(at-60000,GiB);
+  await guard.tick();
+  assert.equal(decision.pressure.level,'normal');
 });
 
 test('Adaptive Inference selects the measured cache cap and honors an explicit launch profile',()=>{

@@ -38,7 +38,7 @@ export function createAgentExecution(emit,{limits=agentLimits}={}) {
     blocked++;
     return {code:'AGENT_TOOL_BUDGET',message:agentReasons.tool_budget,retryable:false,remaining:0};
   }
-  function observe(exchange) {
+  function observe(exchange,{progressed:measuredProgress}={}) {
     const {call,result}=exchange;
     if(result.error?.code==='AGENT_TOOL_BUDGET')return {progressed:false,category:'budget'};
     if(call.dispatched)executed++;
@@ -51,7 +51,7 @@ export function createAgentExecution(emit,{limits=agentLimits}={}) {
     if(result.ok)successful++;else failed++;
     if(duplicate)repeated++;
     if(result.ok&&!duplicate&&previous!==undefined)usefulRepeats++;
-    const progressed=result.ok&&!duplicate;
+    const progressed=measuredProgress??(result.ok&&!duplicate);
     streak=progressed?0:streak+1;
     repeatStreak=duplicate?repeatStreak+1:0;
     return {progressed,category:result.ok?(result.warning?'partial':undefined):toolDisposition(result.error)};

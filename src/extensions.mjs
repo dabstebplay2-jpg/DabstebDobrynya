@@ -49,7 +49,9 @@ function displayedRequest(spec) {
   return {url:spec.url.href,method:spec.method,headers:spec.headers,...(spec.body?{body:JSON.parse(spec.body)}:{})};
 }
 
-export async function extensionStore(folder,write,{http=executeHttp}={}) {
+export async function extensionStore(folder,write,options={}) {
+  const {http=executeHttp}=options;
+  const {failClosedWhenUnavailable=false}=options;
   const file=join(folder,'extensions.json'), vaultFile=join(folder,'extension-secrets.json');
   let state=empty(), vault={}, unavailable=false;
   const validators=new Map(), leases=new Map(), approvals=new Map(), inflight=new Map();
@@ -67,7 +69,6 @@ export async function extensionStore(folder,write,{http=executeHttp}={}) {
   } catch {
     unavailable=true;
     validators.clear();
-    console.warn('Dabi Extensions: хранилище недоступно. Встроенные инструменты работают с настройками по умолчанию.');
   }
   let task=Promise.resolve(), journalWrite, activeRequests=0;
   const mutation=work=>{
@@ -78,7 +79,7 @@ export async function extensionStore(folder,write,{http=executeHttp}={}) {
   const current=id=>Object.hasOwn(state.tools,id)?state.tools[id]?.current:null;
   const secretValues=()=>Object.values(vault).map(entry=>entry.value);
   const secretFor=(id,tool)=>vault[id]?.binding===authBinding(tool)?vault[id].value:undefined;
-  const enabled=name=>state.builtin[name]!==false;
+  const enabled=name=>(!failClosedWhenUnavailable||!unavailable||!Object.hasOwn(builtins,name))&&state.builtin[name]!==false;
   const last=id=>state.journal.find(event=>event.tool===id)?.at;
   function list() {
     return [...Object.entries(builtins).map(([id,[title,description]])=>({
@@ -354,6 +355,6 @@ export async function extensionStore(folder,write,{http=executeHttp}={}) {
     } catch(error) {json(res,error.status||500,responseError(error));}
     return true;
   }
-  return {entries,list,enabled,record,route,canUse:context=>Object.values(state.tools).some(row=>canRun(row.current,context)),
+  return {available:!unavailable,entries,list,enabled,record,route,canUse:context=>Object.values(state.tools).some(row=>canRun(row.current,context)),
     isCustom:id=>!!current(id)&&!reserved(id)};
 }

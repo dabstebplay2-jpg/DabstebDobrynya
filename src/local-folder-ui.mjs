@@ -8,6 +8,10 @@ export function localFolderUI({root,dialog,api,jsonOpts,toast,chatId,ensureChat,
     '<p data-status class="help" role="status"></p><div class="workspace-actions">' +
     '<button type="button" class="button small secondary" data-refresh>Обновить</button>' +
     '<button type="button" class="button small secondary" data-access aria-pressed="true">Доступ ИИ</button><button type="button" class="button small secondary" data-detach>Отключить</button></div></header>' +
+    '<div class="folder-form"><label>Режим работы<select data-coding>' +
+    '<option value="">Обзор папки</option><option value="read">Код · только чтение</option>' +
+    '<option value="confirm">Код · с подтверждением</option><option value="full">Код · полный доступ</option>' +
+    '</select></label><p class="help" data-coding-help></p></div>' +
     '<form class="folder-form" data-search><label>Поиск в папке<input type="search" name="query" maxlength="120" required></label>' +
     '<div class="workspace-actions"><select name="mode" aria-label="Где искать"><option value="both">Имя и текст</option>' +
     '<option value="name">Имя</option><option value="content">Текст</option></select>' +
@@ -20,6 +24,7 @@ export function localFolderUI({root,dialog,api,jsonOpts,toast,chatId,ensureChat,
   const $ = name=>root.querySelector('[data-'+name+']');
   const connect = $('connect'), search = $('search');
   const chip = $('access');
+  const codingControl=$('coding');
   const sessions=new Map();
   let visible = false, viewVersion = 0, fileVersion = 0, searchVersion = 0, consent;
   const session = ()=>sessions.get(chatId());
@@ -40,8 +45,25 @@ export function localFolderUI({root,dialog,api,jsonOpts,toast,chatId,ensureChat,
     chip.textContent = active ? 'Доступ ИИ: вкл' : 'Доступ ИИ: выкл';
     chip.title = active ? 'Изучение подключённой папки включено. Нажмите для обычного чата.' :
       'Нажмите, чтобы дать модели доступ к подключённой папке.';
+    codingControl.value=session()?.coding||'';
+    codingControl.disabled=!enabled;
+    $('coding-help').textContent={
+      read:'Агент может исследовать исходники и просматривать Git diff.',
+      confirm:'Запись, удаление и запуск каждой команды требуют согласия.',
+      full:'Агент может править и удалять файлы в этой папке. Команды запускаются в изолированной копии.'
+    }[codingControl.value]||'Модель может читать файлы в подключённой папке.';
     onChange();
   }
+  codingControl.onchange=async ()=>{
+    const id=chatId(),resource=session(),mode=codingControl.value;
+    if(!resource||resource.status!=='connected')return;
+    codingControl.disabled=true;
+    try {
+      const {result}=await request('coding',id,{id:resource.id,mode});
+      if(sessions.get(id)?.id===resource.id)sessions.set(id,result);
+    }catch(error){toast(error.message);}
+    finally{if(id===chatId())updateChip();}
+  };
   chip.onclick = async ()=>{
     const id=chatId(), resource=session();
     if(!id||resource?.status!=='connected')return;
@@ -67,7 +89,7 @@ export function localFolderUI({root,dialog,api,jsonOpts,toast,chatId,ensureChat,
     toggle(search,resource?.status==='connected');
     if (!resource) return;
     $('name').textContent = resource.name;
-    $('status').textContent = resource.status==='connected' ? 'Подключена · только чтение' : 'Папка недоступна';
+    $('status').textContent = resource.status==='connected' ? 'Папка подключена' : 'Папка недоступна';
     if (visible&&resource.status==='connected') void loadDirectory('', $('tree'),resource,viewVersion);
   }
 
@@ -290,7 +312,7 @@ export function localFolderUI({root,dialog,api,jsonOpts,toast,chatId,ensureChat,
     pick:chooseFolder,
     summary() {
       const resource=session();
-      return resource?{name:resource.name,connected:resource.status==='connected',allowed:resource.status==='connected'&&resource.readAllowed!==false}:null;
+      return resource?{name:resource.name,coding:resource.coding,connected:resource.status==='connected',allowed:resource.status==='connected'&&resource.readAllowed!==false}:null;
     },
     context() { return session()?.status==='connected'&&session()?.readAllowed!==false ? session().id : null; },
     receive(packet,id) {
@@ -302,7 +324,10 @@ export function localFolderUI({root,dialog,api,jsonOpts,toast,chatId,ensureChat,
       consent = {id:packet.id,chatId:id};
       const {name,origin,model} = packet.recipient;
       dialog.querySelector('[data-recipient]').textContent = [name,model,origin].join(' · ');
-      dialog.querySelector('[data-consent-scope]').textContent='Согласие до конца запроса действует для чтения и передачи данных папки «'+packet.folderName+'» этой модели.';
+      dialog.querySelector('h2').textContent=packet.operation?'Разрешить действие агента?':'Передать данные папки?';
+      dialog.querySelector('[data-consent-scope]').textContent=packet.operation?'Подтверждение действует для одного действия в папке «'+packet.folderName+'».':
+        'Согласие до конца запроса действует для чтения и передачи данных папки «'+packet.folderName+'» этой модели.';
+      toggle(dialog.querySelector('[data-allow-turn]'),packet.operation!==true);
       consentPreview.textContent = JSON.stringify(packet.preview,null,2);
       if (!dialog.open) dialog.showModal();
       dialog.querySelector('[data-deny]').focus();

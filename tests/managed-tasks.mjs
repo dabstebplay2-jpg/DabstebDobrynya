@@ -55,6 +55,109 @@ test('taskStore finalizes once, holds the lock while saving and releases it on a
   assert.equal(store.running('chat'),false);
 });
 
+test('one synchronous selection per attempt; unrelated checkpoints preserve the last confirmed row',async()=>{
+  const entered=Promise.withResolvers(), release=Promise.withResolvers();
+  let disk=[], rejectCheckpoint=false;
+  const store=taskStore([],async snapshot=>{
+    if(rejectCheckpoint){
+      rejectCheckpoint=false;
+      entered.resolve();
+      await release.promise;
+      throw Object.assign(Error('fixture terminal storage error'),{code:'EIO'});
+    }
+    disk=structuredClone(snapshot);
+  });
+  const controller=new AbortController(), guard=new AbortController();
+  const attempt=store.begin({chatId:'first'},controller);
+  await attempt.save();
+  const original=disk[0], unexpected=()=>assert.fail('The attempt selected a second result');
+  rejectCheckpoint=true;
+  let concurrent, selected;
+  const finishing=attempt.finish(()=>{
+    concurrent=attempt.finish(unexpected);
+    selected={state:guard.signal.aborted?'cancelled':'completed',reason:null,requestId:'fixture-request'};
+    return selected;
+  });
+  guard.abort();
+  await entered.promise;
+  assert.equal(concurrent,finishing);
+  assert.ok(Object.isFrozen(selected));
+  assert.ok(guard.signal.aborted);
+  assert.equal(store.stop('first',attempt.task.id),false);
+  assert.equal(store.get('first').state,'running');
+  assert.equal(attempt.result,undefined);
+  const other=store.begin({chatId:'second'},new AbortController());
+  const otherFinish=other.finish('completed',null);
+  release.resolve();
+  await assert.rejects(finishing,{code:'EIO'});
+  const result=attempt.result;
+  assert.ok(Object.isFrozen(result));
+  assert.deepEqual(result,{state:'failed',reason:'storage',requestId:'fixture-request',committed:false,
+    checkpoint:{id:original.id,state:'running',reason:null,requestId:undefined}});
+  assert.equal(attempt.finish(unexpected),finishing);
+  assert.equal(attempt.result,result);
+  assert.equal((await otherFinish).state,'completed');
+  assert.deepEqual(disk.find(row=>row.chatId==='first'),original);
+  assert.equal(store.get('first').committed,false);
+});
+
+test('a throwing finalization selector retains ownership until the fallback checkpoint settles',async t=>{
+  for(const storageFails of [false,true]){
+    await t.test(storageFails?'EIO retains the previous checkpoint':'the internal failure commits',async()=>{
+      const entered=Promise.withResolvers(), release=Promise.withResolvers();
+      const writeError=Object.assign(Error('fixture write failed'),{code:'EIO'});
+      let disk, terminalWrites=0, selections=0;
+      const store=taskStore([],async([row])=>{
+        if(row.state!=='running'){
+          terminalWrites++;
+          entered.resolve(row);
+          await release.promise;
+          if(storageFails)throw writeError;
+        }
+        disk=structuredClone(row);
+      });
+      const runner=store.begin({chatId:'selector',requestId:'selector-request'},new AbortController());
+      await runner.save();
+      const previous=disk;
+      const finish=runner.finish(()=>{
+        selections++;
+        throw Error('selector failed');
+      });
+      const repeated=()=>runner.finish(()=>{
+        selections++;
+        return {state:'completed',reason:null};
+      });
+      try{
+        const staged=await Promise.race([entered.promise,finish]);
+        assert.deepEqual([staged.state,staged.reason,staged.requestId],['failed','internal','selector-request']);
+        assert.equal(repeated(),finish);
+        assert.equal(store.running('selector'),true);
+        assert.equal(store.get('selector').state,'running');
+        assert.equal(store.stop('selector',runner.task.id),false);
+        assert.equal(runner.result,undefined);
+      }finally{release.resolve();}
+
+      if(storageFails){
+        await assert.rejects(finish,error=>error===writeError);
+        assert.deepEqual(runner.result.checkpoint,{id:previous.id,state:'running',reason:null,requestId:undefined});
+        assert.deepEqual(disk,previous);
+      }else{
+        assert.equal(await finish,runner.result);
+        assert.deepEqual([disk.state,disk.reason,disk.requestId],['failed','internal','selector-request']);
+      }
+      const result=runner.result;
+      assert.ok(Object.isFrozen(result));
+      assert.deepEqual([result.state,result.reason,result.committed,result.selectionFailed],
+        ['failed',storageFails?'storage':'internal',!storageFails,true]);
+      assert.equal(repeated(),finish);
+      assert.equal(runner.result,result);
+      assert.deepEqual([selections,terminalWrites],[1,1]);
+      assert.equal(store.running('selector'),false);
+      assert.deepEqual([runner.task.state,runner.task.reason],['failed',result.reason]);
+    });
+  }
+});
+
 async function fixture(t) {
   const histories=new Map(), held=new Map(), mutation=Promise.withResolvers();
   const mock=createServer(async(req,res)=>{
@@ -143,8 +246,16 @@ async function fixture(t) {
     search:{enabled:true,readPages:false,url:'http://127.0.0.1:'+backendPort,adapter:'searxng',maxQueries:1},
     modelSettings
   }));
-  await writeFile(join(dir,'data','chats.json'),JSON.stringify(models.map(id=>({id,messages:[{id:'user-1',role:'user',content:'Execute the task.'}]}))));
-  await writeFile(join(dir,'data','tasks.json'),JSON.stringify([{id:'legacy-task',chatId:'legacy-resume',state:'paused',reason:'interrupted'}]));
+  const legacyTasks=[
+    {id:'legacy-task',chatId:'legacy-resume',state:'paused',reason:'interrupted'},
+    ...[false,true].map(mutationStarted=>({
+      id:mutationStarted?'legacy-unknown':'legacy-safe',chatId:mutationStarted?'legacy-unknown':'legacy-safe',
+      userId:'user-1',replyId:'reply-1',state:'paused',reason:'interrupted',mutationStarted
+    }))
+  ];
+  await writeFile(join(dir,'data','chats.json'),JSON.stringify([...models,'legacy-safe','legacy-unknown']
+    .map(id=>({id,messages:[{id:'user-1',role:'user',content:'Execute the task.'}]}))));
+  await writeFile(join(dir,'data','tasks.json'),JSON.stringify(legacyTasks));
   const base='http://127.0.0.1:'+port;
   child=spawn(process.execPath,['server.mjs'],{cwd:dir,env:{...process.env,PORT:String(port)},stdio:['ignore','ignore','pipe']});
   let stderr='';
@@ -157,9 +268,10 @@ async function fixture(t) {
   assert.ok(ready,stderr);
   const post=(path,data,signal)=>fetch(base+path,{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify(data),signal:signal||AbortSignal.timeout(12000)});
-  const ask=(model,{managed=true,chatId=model,searchMode='off',signal,workspace,question='Execute the task.',messages,resumeTaskId,replyId='reply-1'}={})=>
+  const ask=(model,{managed=true,chatId=model,searchMode='off',signal,workspace,question='Execute the task.',messages,resumeTaskId,
+    replyId='reply-1',commandId}={})=>
     post('/api/chat',{kind:'api',providerId:'fixture',model,chatId,searchMode,workspace,
-      messages:messages||[{role:'user',content:question}],...(managed?{task:{userId:'user-1',replyId}}:{}),resumeTaskId},signal);
+      messages:messages||[{role:'user',content:question}],...(managed?{task:{userId:'user-1',replyId,commandId}}:{}),resumeTaskId},signal);
   async function events(response) {
     assert.equal(response.status,200);
     return (await response.text()).trim().split('\n').map(JSON.parse);
@@ -167,7 +279,10 @@ async function fixture(t) {
   const persisted=async chatId=>{
     for (let i=0;i<100;i++) {
       try {
-        const task=JSON.parse(await readFile(join(dir,'data','tasks.json'),'utf8')).find(row=>row.chatId===chatId);
+        const snapshot=JSON.parse(await readFile(join(dir,'data','tasks.v2.json'),'utf8'));
+        const row=snapshot.tasks.findLast(row=>row.chatId===chatId);
+        const task=row&&{...row.progress.inline,id:row.taskId,state:row.state,reason:row.reason,source:row.source,
+          attempt:snapshot.attempts.find(attempt=>attempt.attemptId===row.lastAttemptId)};
         if (task&&task.state!=='running') return task;
       } catch (error) {if (error.code!=='ENOENT') throw error;}
       await delay(20);
@@ -203,6 +318,9 @@ test('managed chat accounts for every model call and always settles its task',{t
     assert.deepEqual([task.state,task.reason,task.steps],[state,reason,steps],model);
     const stats=packets.filter(packet=>packet.type==='metrics').at(-1);
     assert.equal(stats.status,state,model);
+    assert.equal(stats.reason,reason,model);
+    const [execution]=packets.filter(packet=>packet.type==='agent_execution'&&packet.committed!==undefined);
+    assert.deepEqual([execution.status,execution.reason,execution.requestId,execution.committed],[state,reason,stats.requestId,true],model);
     assert.equal(stats.calls.length,steps,model);
     if (state==='completed') assert.ok(Number.isFinite(stats.firstProviderMs));
     const done=packets.findIndex(e=>e.type==='done');
@@ -210,6 +328,15 @@ test('managed chat accounts for every model call and always settles its task',{t
     else assert.equal(done,-1,model);
     const saved=await f.persisted(options?.chatId||model);
     assert.deepEqual([saved.state,saved.reason,saved.steps],[state,reason,steps]);
+    const {task:current}=await f.apiJson('/api/tasks?chatId='+encodeURIComponent(options?.chatId||model));
+    assert.deepEqual([current.state,current.reason,current.requestId,current.committed],[state,reason,saved.requestId,true]);
+    assert.equal(stats.requestId,saved.requestId);
+    const ending=packets.filter(packet=>['done','error'].includes(packet.type));
+    if(['completed','failed'].includes(state)){
+      assert.equal(ending.length,1,model);
+      assert.deepEqual([ending[0].type,ending[0].taskStatus??ending[0].status,ending[0].reason,ending[0].requestId],
+        [state==='completed'?'done':'error',state,reason,saved.requestId]);
+    }
     assert.equal(f.rounds(model).length,steps);
     if (measured) {
       const series=steps*(steps+1)/2;
@@ -241,6 +368,45 @@ test('managed chat accounts for every model call and always settles its task',{t
     }
   });
 
+  await t.test('concurrent command replay returns one task and preserves completed history',async()=>{
+    const previous=f.rounds('plain').length;
+    const options={replyId:'idempotent-reply',commandId:'idempotent-command'};
+    const responses=await Promise.all([f.ask('plain',options),f.ask('plain',options)]);
+    const stream=responses.find(response=>response.headers.get('content-type').includes('ndjson'));
+    const replay=responses.find(response=>response!==stream);
+    assert.ok([200,202].includes(replay.status));
+    const replayed=await replay.json();
+    const completed=terminal(await f.events(stream));
+    assert.equal(replayed.duplicate,true);
+    assert.equal(replayed.task.id,completed.id);
+    assert.equal(f.rounds('plain').length,previous+1);
+    const conflict=await f.ask('plain',{...options,question:'Different command'});
+    assert.equal(conflict.status,409);
+    assert.equal((await conflict.json()).code,'TASK_COMMAND_CONFLICT');
+    const next=terminal(await f.events(await f.ask('plain',{replyId:'new-reply'})));
+    assert.notEqual(next.id,completed.id);
+    const historical=await (await f.ask('plain',options)).json();
+    assert.deepEqual([historical.task.id,historical.task.state],[completed.id,'completed']);
+    assert.equal(f.rounds('plain').length,previous+2);
+  });
+
+  await t.test('legacy tasks with matching message IDs require verified sources to resume',async()=>{
+    const {chats}=await f.apiJson('/api/chats');
+    const calls=f.rounds('plain').length;
+    for(const [chatId,mutationStarted] of [['legacy-safe',false],['legacy-unknown',true]]){
+      assert.equal(chats.find(chat=>chat.id===chatId).messages[0].id,'user-1');
+      const {task}=await f.apiJson('/api/tasks?chatId='+chatId);
+      assert.deepEqual([task.state,task.recoveryReason,task.resumable],['paused','source_unverified',false]);
+      const saved=await f.persisted(chatId);
+      assert.deepEqual([saved.source.messageId,saved.source.hash,saved.mutationStarted],['user-1',null,mutationStarted]);
+      const refused=await f.ask('plain',{managed:false,chatId,resumeTaskId:task.id});
+      assert.equal(refused.status,409);
+      assert.equal((await refused.json()).code,'TASK_SOURCE_UNVERIFIED');
+      assert.deepEqual((await f.apiJson('/api/tasks?chatId='+chatId)).task,task);
+    }
+    assert.equal(f.rounds('plain').length,calls);
+  });
+
   await t.test('retry, provider failure, empty model output and unresolved tool failure',async()=>{
     const retried=await check('retry',{workspace:{enabled:true}},{steps:2,measured:false});
     assert.deepEqual(retried.packets.filter(e=>e.type==='metrics').at(-1).calls.map(call=>[call.status,call.retry]),
@@ -265,11 +431,26 @@ test('managed chat accounts for every model call and always settles its task',{t
     assert.ok(stopped.packets.some(e=>e.type==='error'&&e.reason==='steps'));
     await check('budget',{}, {state:'paused',reason:'budget',steps:0});
     assert.equal((await check('priced')).task.cost,0.000123);
-    await check('length',{}, {state:'paused',reason:'length'});
+    const {attempt}=await f.persisted('priced');
+    assert.equal(attempt.actualCost,0.000123);
+    assert.equal(attempt.reservation,0);
+    const limited=await check('length',{}, {state:'paused',reason:'length'});
     assert.equal(f.rounds('length')[0].max_tokens,16);
+    const {source}=await f.persisted('verify-limit');
+    assert.match(source.hash,/^[a-f0-9]{64}$/u);
     const resumed=await f.events(await f.ask('verify-limit',{resumeTaskId:stopped.task.id,managed:false}));
     assert.equal(terminal(resumed).state,'completed');
     assert.equal(terminal(resumed).steps,2);
+    assert.equal(terminal(resumed).id,stopped.task.id);
+    assert.notEqual(terminal(resumed).attemptId,stopped.task.attemptId);
+    assert.deepEqual((await f.persisted('verify-limit')).source,source);
+    const {chats,revisions}=await f.apiJson('/api/chats');
+    const edited=chats.find(chat=>chat.id==='length');
+    edited.messages[0].content='Edited confirmed source';
+    await f.apiJson('/api/chats',{chats:[edited],revisions:{length:revisions.length}});
+    const stale=await f.ask('length',{resumeTaskId:limited.task.id,managed:false});
+    assert.equal(stale.status,409);
+    assert.match((await stale.json()).error,/исходное сообщение задачи изменилось/iu);
     assert.equal((await f.ask('legacy-resume',{resumeTaskId:'legacy-task',managed:false})).status,409);
     await followUp('legacy-resume');
   });

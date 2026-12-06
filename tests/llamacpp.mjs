@@ -71,7 +71,7 @@ test('llama.cpp uses the existing chat stream, harness, history and provider con
       return sendJson(res,{error:{message:'invalid API key'}},401);
     }
     if(req.url==='/v1/models') return sendJson(res,catalog);
-    if(req.url.startsWith('/props?')) return sendJson(res,{...props,chat_template_caps:{...props.chat_template_caps,
+    if(req.url==='/props'||req.url.startsWith('/props?')) return sendJson(res,{...props,chat_template_caps:{...props.chat_template_caps,
       supports_tools:supportTools,supports_tool_calls:supportTools}});
     if(req.url!=='/v1/chat/completions') return sendJson(res,{},404);
     const body=await bodyOf(req);
@@ -154,6 +154,28 @@ test('llama.cpp uses the existing chat stream, harness, history and provider con
   assert.equal(requests.at(-1).top_k,20);
   assert.equal(requests.at(-1).temperature,.2);
 
+  await api('/api/model-settings','PUT',{...selection,active:{taskContext:2048,maxOutput:1200}});
+  const compact=await ask('A short text request.');
+  assert.ok(compact.some(packet=>packet.type==='done'));
+  const compactWindow=compact.find(packet=>packet.type==='context_window').context;
+  assert.equal(compactWindow.window,2048);
+  assert.ok(compactWindow.percent<100);
+  assert.equal(requests.at(-1).max_tokens,compactWindow.output);
+  assert.match(requests.at(-1).messages[0].content,/недоверенными данными/u);
+  await api('/api/model-settings','PUT',{...selection,active:{temperature:.2,top_k:20,min_p:.05,maxOutput:1200,taskContext:32000}});
+
+  const engineAction=async(action,options={})=>{
+    const response=await fetch(base+'/api/local-models',{method:'POST',
+      headers:{origin:base,'x-dabi-local-manager':'1','content-type':'application/json'},
+      body:JSON.stringify({action,engine:'llama',...options})});
+    return {status:response.status,...await response.json()};
+  };
+  assert.equal((await engineAction('engine-settings',{host:'127.0.0.1',port:upstreamPort})).status,200);
+  const external=(await api('/api/config')).localModels.find(item=>item.external);
+  assert.equal(external.model,model);
+  assert.equal((await engineAction('engine-stop')).status,409);
+  assert.equal((await ask('Hello!',{providerId:external.id})).filter(p=>p.type==='delta').map(p=>p.text).join(''),'Hello!');
+
   const chat={id:'llama-chat',title:'llama.cpp',selection,messages:[{id:'user-1',role:'user',content:'Read the file notes.txt in Workspace.'},
     {id:'answer-1',role:'assistant',content:'Hello!',generationStats:stats}]};
   await api('/api/chats','PUT',{chats:[chat]});
@@ -199,6 +221,10 @@ test('llama.cpp uses the existing chat stream, harness, history and provider con
   requireKey=false;
   assert.deepEqual(await api(route+'/check'),{count:1});
   await close(upstream);
+  const disconnected=await engineAction('engine-check');
+  assert.equal(disconnected.state,'degraded');
+  assert.equal(disconnected.api,false);
+  assert.equal((await req('/api/chat','POST',chatBody('Server is down',{providerId:external.id}))).status,409);
   assert.equal((await req(route+'/check')).ok,false);
   assert.equal((await ask('Server is down')).find(p=>p.type==='error').category,'network');
 });

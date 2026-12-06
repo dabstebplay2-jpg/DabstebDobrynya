@@ -13,6 +13,20 @@ const digest = value => createHash('sha256').update(value).digest('hex');
 const problem = (message, status = 400, code = 'CHAT_STORAGE_INPUT', chatId) =>
   Object.assign(new Error(message), {status, code, chatId});
 const conflict = id => problem('Диалог изменён или удалён в другой вкладке. Сохраните нужный текст перед обновлением страницы.', 409, 'CHAT_CONFLICT', id);
+const writers=new WeakMap();
+export const isChatWriter=(claim,path)=>{
+  const held=writers.get(claim);
+  return held?.path===path&&held.listener.listening&&!held.closing;
+};
+export async function withChatWriter(claim,path,work) {
+  if(!isChatWriter(claim,path))throw Object.assign(Error('Владелец каталога недоступен.'),{code:'TASK_STORAGE_READ_ONLY',status:503});
+  const held=writers.get(claim);
+  held.writes++;
+  try {return await work();}
+  finally {
+    if(--held.writes===0)held.drained?.();
+  }
+}
 
 function loadRecords(saved) {
   const rows = Array.isArray(saved)
@@ -45,6 +59,13 @@ export async function claimChatWriter(directory) {
     listener.listen({path:address,exclusive:true});
     await once(listener,'listening');
     listener.unref();
+    const held={path,listener,writes:0};
+    const claim={close:()=>held.closing||=(async()=>{
+      if(held.writes)await new Promise(resolve=>{held.drained=resolve;});
+      await new Promise(resolve=>listener.close(resolve));
+    })()};
+    writers.set(claim,held);
+    return Object.freeze(claim);
   } catch (error) {
     if (error.code === 'EADDRINUSE') {
       throw new Error('Каталог данных DD уже открыт другим экземпляром.',{cause:error});

@@ -15,20 +15,24 @@ export function guardSettings(raw,ramTotal,vramTotal) {
 }
 
 export function resourcePressure(sample,settings) {
-  const warning=[],critical=[];
-  const check=(name,total,used,reserve)=>{
-    if(!(total>0)||!Number.isFinite(used))return;
-    const free=total-used;
-    if(free<reserve||used/total*100>=settings.warning)warning.push(name);
-    if(free<Math.min(reserve*.40,total*.05)||used/total*100>=settings.critical)critical.push(name);
+  const warning=[],critical=[],highUtilization=[],missing=[];
+  const check=(name,total,free,reserve,minimum)=>{
+    if(!(total>0)||!Number.isFinite(free)){missing.push(name);return;}
+    const utilization=(total-free)/total*100;
+    if(utilization>=settings.warning)highUtilization.push(name);
+    if(free<reserve)warning.push(name);
+    if(free<Math.min(Math.max(minimum,reserve*.40),total*.05)||
+      free<reserve&&utilization>=settings.critical)critical.push(name);
   };
-  check('RAM',sample.ram.total,sample.ram.used,settings.ramReserve*MiB);
-  check('commit',sample.commit?.limit,sample.commit?.used,settings.ramReserve*MiB);
+  check('RAM',sample.ram.total,sample.ram.available,settings.ramReserve*MiB,256*MiB);
+  check('commit',sample.commit?.limit,Number.isFinite(sample.commit?.used)?sample.commit.limit-sample.commit.used:null,
+    settings.ramReserve*MiB,256*MiB);
   // A busy display adapter must not evict a model running on a separate GPU.
   const gpus=sample.gpus.filter(gpu=>Number.isFinite(gpu.free));
   const gpu=gpus.reduce((best,item)=>!best||item.free>best.free?item:best,null);
-  if(gpu)check('VRAM',gpu.total,gpu.used,settings.vramReserve*MiB);
-  return {level:critical.length?'critical':warning.length?'warning':'normal',reasons:critical.length?critical:warning};
+  if(gpu||sample.gpus.length)check('VRAM',gpu?.total,gpu?.free,settings.vramReserve*MiB,128*MiB);
+  return {level:critical.length?'critical':warning.length?'warning':'normal',reasons:critical.length?critical:warning,
+    highUtilization,missing};
 }
 
 // The measured profile applies only to the tested build, quantization and CUDA device.
@@ -69,54 +73,74 @@ export function forecastModel(model,engine,sample,previous) {
 
 export function createResourceGuard({settings,sample,reclaim,report}) {
   let level='normal',candidate='normal',since=0,reasons=[],forecast=null,lastSample,pending;
+  let latestPressure,candidateReasons='';
   const history=[];
   const record=(text,severity='info')=>{
     const item={at:Date.now(),text,severity};
     history.unshift(item);if(history.length>30)history.pop();report?.(item);
     return item;
   };
+  const settleMs=value=>value==='normal'?12000:value==='critical'?6500:10000;
   const inspect=value=>{
-    lastSample=value;
     const config=settings(), pressure=resourcePressure(value,config);
     const now=value.sampledAt;
+    if(lastSample&&now<=lastSample.sampledAt)return;
+    if(lastSample&&now-lastSample.sampledAt>15000)since=now;
+    lastSample=value;latestPressure=pressure;
     if(!config.enabled){level=candidate='normal';reasons=[];return;}
-    if(pressure.level!==candidate){candidate=pressure.level;since=now;}
-    const interval=candidate==='normal'?12000:candidate==='critical'?6500:3500;
-    if(candidate!==level&&now-since>=interval){
+    // Missing counters do not prove recovery. Valid counters can still report a shortage.
+    if(pressure.level==='normal'&&pressure.missing.some(name=>reasons.includes(name))) {
+      candidate=level;candidateReasons=reasons.join(',');since=now;return;
+    }
+    const incomingReasons=pressure.reasons.join(',');
+    if(pressure.level!==candidate||incomingReasons!==candidateReasons){
+      candidate=pressure.level;candidateReasons=incomingReasons;since=now;
+    }
+    if(candidate!==level&&now-since>=settleMs(candidate)){
       level=candidate;reasons=pressure.reasons;
       record(level==='normal'?'Доступная память восстановилась.':'Дефицит памяти: '+reasons.join(', ')+'.',level==='normal'?'info':'warning');
-    }
+    } else if(level===pressure.level)reasons=pressure.reasons;
   };
+  const currentPressure=()=>latestPressure&&Date.now()-lastSample.sampledAt<15000?latestPressure:null;
+  const confirmed=()=>currentPressure()?.level===level&&lastSample.sampledAt-since>=settleMs(level);
   return {
-    view:()=>({settings:settings(),level,reasons,history:history.slice(),forecast,sampledAt:lastSample?.sampledAt}),
-    record,observe:inspect,
+    view:()=>({settings:settings(),level,reasons,history:history.slice(),forecast,sampledAt:lastSample?.sampledAt,
+      highUtilization:currentPressure()?.highUtilization||[],missingTelemetry:currentPressure()?.missing||[]}),
+    record,observe:inspect,confirmed,
     preflight(value,projected,{recordEvent=true,released={}}={}) {
       inspect(value);
       if(recordEvent)forecast=projected;
       const config=settings();
       if(!config.enabled)return;
       const shortage=[];
+      const resources=[];
       const need=(name,free,amount,recovery=0)=>{
-        if(Number.isFinite(free)&&free+recovery<amount)shortage.push(name+' '+Math.ceil((amount-free-recovery)/MiB)+' МиБ');
+        if(!Number.isFinite(free)&&projected?.requiredTelemetry) {
+          shortage.push(name+' (нет свежего измерения)');resources.push(name);
+        } else if(Number.isFinite(free)&&free+recovery<amount) {
+          shortage.push(name+' '+Math.ceil((amount-free-recovery)/MiB)+' МиБ');resources.push(name);
+        }
       };
       need('RAM',value.ram.available,config.ramReserve*MiB+(projected?.ram||0),released.ram||0);
-      if(Number.isFinite(value.commit?.limit)&&Number.isFinite(value.commit?.used)) {
-        need('commit',value.commit.limit-value.commit.used,config.ramReserve*MiB+(projected?.commit||0),released.privateBytes||0);
-      }
+      const {limit,used}=value.commit||{};
+      const commitFree=Number.isFinite(limit)&&limit>0&&Number.isFinite(used)&&used>=0?limit-used:null;
+      need('commit',commitFree,config.ramReserve*MiB+(projected?.commit||0),released.privateBytes||0);
       const gpuFree=value.gpus.map(gpu=>gpu.free).filter(Number.isFinite);
-      if(gpuFree.length&&projected?.vram)need('VRAM',Math.max(...gpuFree),config.vramReserve*MiB+projected.vram,released.vram||0);
-      if(!shortage.length&&level!=='critical')return;
+      if(projected?.vram||projected?.requiredTelemetry) {
+        need('VRAM',gpuFree.length?Math.max(...gpuFree):null,config.vramReserve*MiB+(projected.vram||0),released.vram||0);
+      }
+      if(!shortage.length&&(level!=='critical'||resourcePressure(value,config).level!=='critical'))return;
       const message=shortage.length?'Для операции не хватает: '+shortage.join(', ')+'. Освободите память или измените профиль запуска.':
         'Устойчивый критический дефицит памяти: '+reasons.join(', ')+'. Дождитесь восстановления.';
       if(recordEvent)record(message,'warning');
-      throw Object.assign(new Error(message),{status:409,code:'RESOURCE_GUARD'});
+      throw Object.assign(new Error(message),{status:409,code:'RESOURCE_GUARD',resources});
     },
     tick() {
       if(pending)return pending;
       pending=(async()=>{
         const config=settings();if(!config.enabled)return;
         const value=await sample();inspect(value);
-        if(config.mode==='auto')await reclaim({config,level,record,sample:value});
+        if(config.mode==='auto')await reclaim({config,level,record,sample:value,pressure:currentPressure(),confirmed:confirmed()});
       })().finally(()=>{pending=null;});
       return pending;
     }

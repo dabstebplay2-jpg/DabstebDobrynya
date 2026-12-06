@@ -6,6 +6,7 @@ import {join} from 'node:path';
 import {StringDecoder} from 'node:string_decoder';
 import {promisify} from 'node:util';
 import {toolProblem} from './tool-arguments.mjs';
+import {syncTaskParent,writeTaskFile} from './task-file.mjs';
 
 const exec=promisify(execFile);
 const endpoint=process.platform==='win32'?'npipe:////./pipe/dockerDesktopLinuxEngine':'unix:///var/run/docker.sock';
@@ -20,9 +21,10 @@ const failure=(code,message)=>toolProblem(code,'$','available isolated execution
 const unavailable=failure('EXECUTION_UNAVAILABLE','Для Python запустите Linux-движок Docker Desktop и соберите образ DD Execution.');
 const protocolError=()=>failure('EXECUTION_PROTOCOL','Контейнер прервал протокол выполнения. Состояние сессии сброшено.');
 const cliConfig=join(tmpdir(),'dd-execution-cli-'+randomUUID());
-const dockerArgs=args=>['--config',cliConfig,'--host',endpoint,...args];
-const dockerOptions={env:Object.fromEntries(Object.entries(process.env).filter(([key])=>/^(?:path|systemroot|windir|temp|tmp)$/iu.test(key))),windowsHide:true};
+export const dockerArgs=args=>['--config',cliConfig,'--host',endpoint,...args];
+export const dockerOptions={env:Object.fromEntries(Object.entries(process.env).filter(([key])=>/^(?:path|systemroot|windir|temp|tmp)$/iu.test(key))),windowsHide:true};
 const command=(args,options={})=>exec('docker',dockerArgs(args),{...dockerOptions,timeout:6000,maxBuffer:64000,...options});
+export {command as dockerCommand};
 
 const flags=['--pull=never','--rm','--interactive','--network=none','--read-only','--cap-drop=ALL',
   '--security-opt=no-new-privileges','--user=65534:65534','--cpus=1','--memory=768m','--memory-swap=768m',
@@ -230,6 +232,34 @@ export function executionSandbox(directory,{enabled=()=>false}={}) {
       return name(metadata.name)&&bytes.length===metadata.size&&bytes.length<=transferLimit?{...metadata,bytes}:null;
     }catch(error){if(error.code==='ENOENT')return null;throw error;}
   }
+  // Internal checkpoint artifacts share the execution results store and are never public downloads.
+  const taskArtifactDirectory=join(directory,'task-checkpoints');
+  const artifactHash=bytes=>createHash('sha256').update(bytes).digest('hex');
+  const taskArtifacts={
+    async save(bytes) {
+      const sha256=artifactHash(bytes), size=bytes.length;
+      const path=join(taskArtifactDirectory,sha256+'.json');
+      const created=await mkdir(taskArtifactDirectory,{recursive:true});
+      try {await taskArtifacts.read({sha256,size});}
+      catch(error){
+        if(error.code!=='ENOENT')throw error;
+        await writeTaskFile(path,bytes);
+      }
+      if(created){
+        await syncTaskParent(taskArtifactDirectory);
+        await syncTaskParent(directory);
+      }
+      return {sha256,size};
+    },
+    async read({sha256,size}) {
+      if(!/^[a-f0-9]{64}$/u.test(sha256))throw Error('Invalid task artifact reference');
+      const path=join(taskArtifactDirectory,sha256+'.json');
+      if((await stat(path)).size!==size)throw Error('Invalid task artifact size');
+      const bytes=await readFile(path);
+      if(bytes.length!==size||artifactHash(bytes)!==sha256)throw Error('Invalid task artifact hash');
+      return bytes;
+    }
+  };
   async function run(chatId,code,attachments,signal,progress){
     return transact(chatId,signal,async(session,active)=>{
       const inputs=await importAttachments(session,attachments,active);
@@ -240,7 +270,7 @@ export function executionSandbox(directory,{enabled=()=>false}={}) {
           .map(({name,bytes})=>({name,bytes})):[]};
     });
   }
-  return {status,run,file,saveFile,
+  return {status,run,file,saveFile,taskArtifacts,
     inputs:(chatId,attachments,signal)=>transact(chatId,signal,(session,active)=>importAttachments(session,attachments,active)),
     export:(chatId,filename,signal)=>transact(chatId,signal,session=>exportFile(chatId,session,filename)),
     cancel:chatId=>sessions.has(chatId)?close(sessions.get(chatId)):Promise.resolve(true),

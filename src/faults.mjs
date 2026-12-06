@@ -32,6 +32,7 @@ export function faultPacket(error, {adapter, secrets = []} = {}) {
     search:'Поиск временно недоступен.',
     server:'Сервер DD не смог обработать запрос.'
   };
-  const text = error?.status>=400 && error.status<500 ? safeDiagnostic(error.message,secrets) : messages[category]||messages.server;
-  return { type:'error',category,text,...(detail&&detail!==text?{detail}:{}),...(status?{status}:{}) ,...(typeof error?.code==='string'&&/^(?:MODEL_REASONING_[A-Z_]+|RESOURCE_GUARD)$/.test(error.code)?{code:error.code}:{}) };
+  const storeCode=/^(?:CONFIG_STORAGE_UNAVAILABLE|ENGINE_CATALOG_FAILED|EXTENSION_STORAGE|STORE_UNAVAILABLE|CHAT_STORAGE_UNAVAILABLE|TASK_(?:STORAGE_[A-Z_]+|COMMAND_CONFLICT|REVISION_CONFLICT|COMMIT_UNCERTAIN|SOURCE_UNVERIFIED))$/u.test(error?.code||'');
+  const text = storeCode || error?.status>=400 && error.status<500 ? safeDiagnostic(error.message,secrets) : messages[category]||messages.server;
+  return { type:'error',category,text,...(detail&&detail!==text?{detail}:{}),...(status?{status}:{}) ,...(storeCode||typeof error?.code==='string'&&/^(?:MODEL_REASONING_[A-Z_]+|RESOURCE_GUARD)$/.test(error.code)?{code:error.code}:{}) };
 }

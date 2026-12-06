@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {execFile,spawn} from 'node:child_process';
+import {execFile} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {EventEmitter,once} from 'node:events';
 import {statSync} from 'node:fs';
@@ -13,9 +13,11 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
 import {promisify} from 'node:util';
 import {downloadJobs,downloadRequest,hfSelection,transfer} from '../src/local-downloads.mjs';
-import {cleanLaunchProfile,createEngineRuntime,llamaArguments} from '../src/local-engines.mjs';
+import {canonicalSlotPath,cleanLaunchProfile,createEngineRuntime,llamaArguments,llamaLaunchCommand} from '../src/local-engines.mjs';
 import {decodeGguf,checkedPath,sha256File,siblingsFor} from '../src/local-weights.mjs';
 import {zipSync} from '../vendor/fflate.mjs';
+import {startFixtureServer} from './support/http-fixture.mjs';
+import {fixturePhases} from './support/trace.mjs';
 
 const long=value=>{const buffer=Buffer.alloc(8);buffer.writeBigUInt64LE(BigInt(value));return buffer;};
 const integer=value=>{const buffer=Buffer.alloc(4);buffer.writeUInt32LE(value);return buffer;};
@@ -82,7 +84,7 @@ test('profiles use a fixed argument array and protect active and external proces
   await writeFile(exe,'fixture used only to verify the path and checksum');
   const probe=createServer(), port=await listen(probe);
   await close(probe);
-  const engine={path:exe,hash:await sha256File(exe),host:'127.0.0.1',port,
+  const engine={...await checkedPath(exe),hash:await sha256File(exe),host:'127.0.0.1',port,
     flags:['--alias','--api-key','--ctx-size','--parallel','--load-mode','--jinja','--spec-type'],
     choices:{mtp:['draft-mtp']}};
   const gguf=join(root,'test.gguf');
@@ -104,7 +106,8 @@ test('profiles use a fixed argument array and protect active and external proces
     return child;
   };
   const runtime=createEngineRuntime({settings:()=>engine,app:()=>({port:3333,search:'http://localhost:8080'}),
-    launch,fetcher:async url=>String(url).endsWith('/health')?Response.json({status:'ok'}):Response.json({data:[{id:model.id}]})});
+    launch,fetcher:async url=>String(url).endsWith('/health')?Response.json({status:'ok'}):
+      Response.json({data:[{id:model.id,owned_by:'llamacpp'}]})});
   t.after(()=>runtime.shutdown());
   const verifiedExe=(await checkedPath(exe)).path;
   assert.equal((await runtime.status('prism')).owner,'external');
@@ -115,7 +118,9 @@ test('profiles use a fixed argument array and protect active and external proces
   finally {await close(occupied);}
   const lease=await runtime.retain('prism',model);
   assert.equal(launches,1);
-  assert.equal((await runtime.status('prism')).state,'generating');
+  const generating=await runtime.status('prism');
+  assert.equal(generating.state,'ready');
+  assert.equal(generating.activity,'generating');
   await assert.rejects(runtime.stop('prism'),/Дождитесь/);
   await runtime.stopModel('prism','different-model');
   await assert.rejects(runtime.stopModel('prism',model.id),/Дождитесь/);
@@ -142,6 +147,7 @@ test('clean slot storage works from a Unicode Windows path and reports startup f
   const probe=createServer(), port=await listen(probe);await close(probe);
   const engine={path:exe,hash:await sha256File(exe),port,flags:['--alias','--api-key','--slot-save-path']};
   const model={id:'slot-fixture',files:[gguf]};
+  const command=llamaLaunchCommand(exe,model,engine,{host:'127.0.0.1',port},await canonicalSlotPath(slots));
   let launches=0, fail=false;
   const runtime=createEngineRuntime({settings:()=>engine,app:()=>({port:3333}),slotDirectory:slots,
     fetcher:async url=>fail?new Response(null,{status:503}):String(url).endsWith('/health')?
@@ -150,6 +156,8 @@ test('clean slot storage works from a Unicode Windows path and reports startup f
       launches++;
       const slotArg=args[args.indexOf('--slot-save-path')+1];
       const childSlots=resolve(options.cwd,slotArg);
+      assert.equal(options.cwd,command.cwd);
+      assert.deepEqual(args.filter((_,index)=>![args.indexOf('--api-key'),args.indexOf('--api-key')+1].includes(index)),command.args);
       assert.equal(childSlots,join(canonicalData,'llama-slots'));
       assert.ok(statSync(childSlots).isDirectory());
       if(process.platform==='win32')assert.equal(slotArg,'llama-slots');
@@ -185,11 +193,13 @@ test('clean slot storage works from a Unicode Windows path and reports startup f
 });
 
 test('manager API requires the local UI and preserves the source across copy, move, restart and deletion', {timeout:14000},async t=>{
+  const phases=fixturePhases(t,import.meta.url);
+  phases.enter('fixture preparation');
   const root=await mkdtemp(join(tmpdir(),'local-models-http-'));
   const run=join(root,'app');await mkdir(run);
   for(const name of ['server.mjs','src','prompts'])await cp(new URL('../'+name,import.meta.url),join(run,name),{recursive:true});
-  let child,exited;
-  const stop=async()=>{if(child&&child.exitCode===null&&child.signalCode===null)child.kill();await exited;};
+  let app;
+  const stop=()=>app?.stop();
   const server=createServer(),port=await listen(server);await close(server);
   const base='http://127.0.0.1:'+port, url=base+'/api/local-models';
   const memoryCalls=[];
@@ -217,17 +227,21 @@ test('manager API requires the local UI and preserves the source across copy, mo
     res.end(JSON.stringify(req.url==='/api/version'?{version:'local-fixture'}:{models}));
   });
   const ollama=await listen(upstream);
-  t.after(async()=>{await stop();await close(upstream);await rm(root,{recursive:true,force:true,maxRetries:3});});
+  t.after(async()=>{
+    phases.enter('process teardown');await stop();
+    phases.enter('resource cleanup');await close(upstream);
+    await rm(root,{recursive:true,force:true,maxRetries:3});phases.finish();
+  });
   const source=join(root,'source.gguf'), a=join(root,'weights-a'), b=join(root,'weights-b');
   await writeFile(source,fixture);await mkdir(a);await mkdir(b);
-  async function start() {
-    child=spawn(process.execPath,['server.mjs'],{cwd:run,env:{...process.env,PORT:String(port),OLLAMA_MODELS:join(root,'absent')},stdio:'ignore'});
-    exited=once(child,'exit');
-    for(let i=0;i<100;i++){
-      if(await fetch(base+'/api/config').then(r=>r.ok,()=>false))return;
-      await delay(35);
-    }
-    assert.fail('app did not start');
+  async function start(phase) {
+    phases.enter('server launch',phase);
+    app=startFixtureServer({directory:run,port,env:{OLLAMA_MODELS:join(root,'absent')},signal:t.signal});
+    await app.spawned;
+    phases.enter('server readiness',phase);
+    await app.ready;
+    phases.enter('operation','configuration after '+phase);
+    assert.ok((await fetch(base+'/api/config',{signal:t.signal})).ok);
   }
   const request=(action,body,headers={})=>fetch(url,{method:'POST',headers:{origin:base,'x-dabi-local-manager':'1',
     'content-type':'application/json',...headers},body:JSON.stringify({action,...body})});
@@ -244,13 +258,15 @@ test('manager API requires the local UI and preserves the source across copy, mo
     }
     assert.fail('unexpected job state: '+JSON.stringify((await list('jobs')).jobs));
   }
-  await start();
+  await start('initial');
+  phases.enter('operation','authorization and engine settings');
   assert.equal((await fetch(url)).status,403);
   assert.equal((await request('detect',{}, {origin:'https://example.org'})).status,403);
   assert.equal((await request('detect',{}, {origin:''})).status,403);
   assert.equal((await request('engine-verify',{engine:'prism',path:'x'})).status,400);
   assert.equal((await request('engine-settings',{engine:'prism',host:'0.0.0.0',port:8082})).status,400);
   await invoke('engine-settings',{engine:'ollama',host:'127.0.0.1',port:ollama});
+  phases.enter('operation','memory status and engine discovery');
   const target={kind:'ollama',model:'memory-fixture'};
   assert.equal((await invoke('model-memory-state',target)).state,'loaded');
   assert.equal((await invoke('model-memory',{...target,load:true})).state,'loaded');
@@ -260,14 +276,21 @@ test('manager API requires the local UI and preserves the source across copy, mo
   assert.deepEqual(memoryCalls.map(row=>row.keep_alive),[0,300]);
   assert.equal((await invoke('engine-check',{engine:'ollama'})).owner,'external');
   assert.equal((await request('engine-stop',{engine:'ollama'})).status,409);
+  phases.enter('operation','pull and cancel jobs');
   const pulled=await invoke('ollama-pull',{model:'fixture:latest',confirm:true});
   assert.equal((await waitJob(pulled.id,'completed')).received,4);
   const slow=await invoke('ollama-pull',{model:'slow-fixture:latest',confirm:true});
   await invoke('job-cancel',{id:slow.id});
   assert.equal((await waitJob(slow.id,'cancelled')).state,'cancelled');
+  phases.enter('state persistence','libraries, reference and profile');
   await invoke('storage-primary',{path:a});
   await invoke('storage-add',{path:b});
   const link=await invoke('import',{path:source,mode:'reference'});
+  const saved=await invoke('profile',{id:link.id,engine:'prism',values:{idle:0},profileMode:'auto',auto:false,
+    network:{host:'::1',port:8087}});
+  assert.deepEqual(saved.model,{id:link.id,engine:'prism',profile:{idle:0},profileMode:'auto',network:{host:'::1',port:8087},auto:false});
+  assert.equal((await request('profile',{id:link.id,values:{idle:-1}})).status,400);
+  phases.enter('operation','copy import and move');
   const copied=await invoke('import',{path:source,mode:'copy'});
   let job;
   for(let i=0;i<60;i++) {
@@ -280,12 +303,23 @@ test('manager API requires the local UI and preserves the source across copy, mo
   assert.notEqual(model,link.id);
   assert.equal((await request('remove',{id:link.id,confirm:true,deleteFiles:true})).status,403);
   await invoke('move',{id:model,root:b,confirm:true});
+  phases.enter('state persistence','move commit');
   const entry=JSON.parse(await readFile(join(run,'data','local-models.json'),'utf8')).models[model];
   assert.equal(entry.storageRoot.toLowerCase(),(await checkedPath(b,true)).path.toLowerCase());
   assert.deepEqual(await readFile(entry.files[0]),fixture);
-  await stop();
-  await start();
+  phases.enter('process teardown','restart');await stop();
+  await start('restart');
+  phases.enter('operation','catalog and context after restart');
   assert.equal((await list()).models.length,2);
+  const profile=(await list()).models.find(item=>item.id===link.id);
+  for(const [key,value] of Object.entries(saved.model))assert.deepEqual(profile[key],value);
+  const preview=await read(fetch(base+'/api/context-window',{method:'POST',
+    headers:{origin:base,'Content-Type':'application/json','x-dabi-context-window':'1'},
+    body:JSON.stringify({kind:'api',providerId:link.id,model:link.id,draft:'',searchMode:'auto'})}));
+  assert.equal(preview.categories.tools,0);
+  assert.equal(preview.toolReserve,0);
+  assert.ok(preview.percent<100);
+  phases.enter('state persistence','unavailable source and removal');
   const movedSource=join(root,'source-renamed.gguf');
   await rename(source,movedSource);
   await invoke('storage-add',{path:b});

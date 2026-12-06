@@ -317,7 +317,7 @@ test('another DD process cannot open the same writable data directory', {skip:!h
 
 test('failed deletion leaves a connected folder attached to the committed chat', async t => {
   const {app,base,before} = await phaseFixture(t,'io');
-  const allowedBase=process.platform==='win32'?join(process.env.PUBLIC||'C:/Users/Public','Documents'):tmpdir();
+  const allowedBase=process.platform==='win32'?join(process.env.PUBLIC||'C:/Users/Public','Documents'):(process.env.DD_TEST_WORK||tmpdir());
   const dir=await mkdtemp(join(allowedBase,'dd-chat-example-folder-'));
   t.after(()=>rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:100}));
   const folder = action => fetch(base+'/api/local-folder',{

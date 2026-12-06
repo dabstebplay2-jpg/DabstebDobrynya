@@ -23,8 +23,35 @@ export function adapterFor(connection) {
 
 export function endpoint(base, path) {
   const url = new URL(base);
+  url.hash = '';
   url.pathname = url.pathname.replace(/\/$/, '') + path;
   return url.href;
+}
+
+export function providerBaseUrl(value, adapter) {
+  const url = typeof value==='string' && URL.canParse(value) ? new URL(value) : null;
+  if (!url || !['http:','https:'].includes(url.protocol) || url.username || url.password)
+    throw Error('Требуется HTTP(S) URL без логина и пароля.');
+  if (adapter==='llamacpp') return llamaBaseUrl(url.href);
+  url.hash = '';
+  if (!url.search) url.search = '';
+  if (url.pathname !== '/' && !url.pathname.endsWith('//')) url.pathname = url.pathname.replace(/\/$/u, '');
+  return url.pathname==='/'&&!url.search ? url.origin : url.href;
+}
+
+const authorizationHeader = adapter => adapter==='anthropic' ? 'x-api-key' : adapter==='gemini' ? 'x-goog-api-key' : 'Authorization';
+
+export function providerBoundary(provider) {
+  const adapter = adapterFor(provider);
+  const header = authorizationHeader(adapter);
+  return JSON.stringify([endpoint(provider.baseUrl,''),adapter,header,header==='Authorization'?'Bearer':null]);
+}
+
+export function providerApiKey(value) {
+  if(value!=null&&typeof value!=='string')throw Error('Введите API-ключ в текстовом виде.');
+  const key=value?.trim()||'';
+  if(/[^\x20-\x7e\xa0-\xff]/u.test(key))throw Error('API-ключ содержит недопустимые символы.');
+  return key;
 }
 
 export function llamaBaseUrl(base) {
@@ -51,7 +78,7 @@ export async function checkProvider(provider, {fetcher=fetch,signal=AbortSignal.
     if (![404,405].includes(response.status)) {
       if (response.status===503) throw Error('llama-server ещё загружает модель или временно недоступен (HTTP 503).');
       if (!response.ok) throw Error('Проверка llama-server · HTTP '+response.status);
-      if ((await response.json())?.status!=='ok') throw Error('llama-server вернул неизвестный статус готовности.');
+      if ((await response.json().catch(()=>null))?.status!=='ok') throw Error('llama-server вернул неизвестный статус готовности.');
     }
   }
   return fetchCatalog(provider,{fetcher,signal});
@@ -60,12 +87,12 @@ export async function checkProvider(provider, {fetcher=fetch,signal=AbortSignal.
 export function headersFor(provider) {
   const headers = {'Content-Type':'application/json'};
   const adapter = adapterFor(provider);
-  if (adapter === 'anthropic') {
-    headers['anthropic-version'] = '2023-06-01';
-    if (provider.apiKey) headers['x-api-key'] = provider.apiKey;
-  } else if (adapter === 'gemini') {
-    if (provider.apiKey) headers['x-goog-api-key'] = provider.apiKey;
-  } else if (provider?.apiKey) headers.Authorization = 'Bearer ' + provider.apiKey;
+  if (adapter==='anthropic') headers['anthropic-version'] = '2023-06-01';
+  const apiKey=providerApiKey(provider?.apiKey);
+  if (apiKey) {
+    const header = authorizationHeader(adapter);
+    headers[header] = header==='Authorization' ? 'Bearer '+apiKey : apiKey;
+  }
   return headers;
 }
 
@@ -126,7 +153,8 @@ export function catalogRecord(raw, adapter) {
     developer:typeof developer === 'string' ? developer.slice(0,100) : '',
     ...(adapter==='ollama' && typeof raw.details?.family==='string' ? {family:raw.details.family} : {}),
     ...(parameters ? {parameters:parameters.filter(value=>typeof value==='string')} : {}),
-    ...(adapter==='llamacpp' ? {runtimeContext:tokens(raw.meta?.n_ctx)} : {}),
+    ...(adapter==='llamacpp' ? {runtimeContext:tokens(raw.meta?.n_ctx),
+      ...(typeof raw.status?.value==='string'?{loaded:raw.status.value==='loaded'}:{})} : {}),
     ...(adapter==='ollama' && typeof raw.parameters==='string' ?
       {runtimeContext:tokens(Number(raw.parameters.match(/^\s*num_ctx\s+(\d+)/m)?.[1]))}:{}),
     ...(adapter==='gemini' ? {sampling:Object.keys({temperature:0,topP:0,topK:0}).filter(key=>typeof raw[key]==='number')} : {}),
@@ -234,8 +262,8 @@ export async function fetchCatalog(provider, {fetcher=fetch, signal=AbortSignal.
     if (visited.has(page.href)) throw Error('API повторяет страницу каталога.');
     visited.add(page.href);
     const reply = await fetcher(page,{headers,signal,redirect:'error'});
-    if (!reply.ok) throw Error('Не удалось получить каталог · HTTP '+reply.status);
-    const document = await reply.json();
+    if (!reply.ok) throw Object.assign(Error('Не удалось получить каталог · HTTP '+reply.status),{upstreamStatus:reply.status});
+    const document = await reply.json().catch(()=>null);
     const records = Array.isArray(document)?document:document?.data??document?.models;
     if (!Array.isArray(records) || (adapter==='llamacpp' &&
         (!Array.isArray(document?.data) || records.some(raw=>typeof raw?.id!=='string'||!raw.id.trim()||raw.id.length>500)))) {
@@ -257,8 +285,14 @@ export async function fetchModelInfo(provider, id, {fetcher=fetch,signal=AbortSi
     url.searchParams.set('model',id);
     const [models,props] = await Promise.all([
       fetchCatalog(provider,{fetcher,signal}),
-      fetcher(url,{headers:headersFor(provider),signal,redirect:'error'})
-        .then(response=>response.ok?response.json():null).catch(()=>null)
+      fetcher(url,{headers:headersFor(provider),signal,redirect:'error'}).then(async response=>{
+        if([401,403].includes(response.status))
+          throw Object.assign(Error('Метаданные модели · HTTP '+response.status),{upstreamStatus:response.status});
+        return response.ok?response.json():null;
+      }).catch(error=>{
+        if(error.upstreamStatus)throw error;
+        return null;
+      })
     ]);
     const record=models.find(model=>model.id===id);
     if (!record || !props || (props.model_alias && props.model_alias!==id)) return record;
@@ -277,13 +311,15 @@ export async function fetchModelInfo(provider, id, {fetcher=fetch,signal=AbortSi
       reasoning:efforts.length?{...record.reasoning,source:'provider_metadata',control:'reasoning_effort',modes:efforts}:record.reasoning
     };
   }
+  if (adapter!=='ollama' && (id==='.' || id==='..')) throw Error('Некорректный идентификатор модели.');
   const path = (adapter==='polza'?id.split('/').map(encodeURIComponent).join('/'):encodeURIComponent(id));
   const response = await fetcher(endpoint(provider.baseUrl,adapter==='ollama'?'/api/show':'/models/'+path),{
     headers:adapter==='polza'?{'Content-Type':'application/json'}:headersFor(provider),signal,redirect:'error',
     ...(adapter==='ollama'?{method:'POST',body:JSON.stringify({model:id})}:{})
   });
-  if (!response.ok) throw Error('Метаданные модели · HTTP '+response.status);
-  const document = await response.json();
+  if (!response.ok) throw Object.assign(Error('Метаданные модели · HTTP '+response.status),{upstreamStatus:response.status});
+  const document = await response.json().catch(()=>null);
+  if(!document || typeof document!=='object')throw Error('API вернул метаданные в неизвестном формате.');
   const raw = document.data || document;
   return catalogRecord(adapter==='ollama'?{...raw,name:id}:raw,adapter);
 }

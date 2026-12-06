@@ -27,7 +27,7 @@ export function modelCompatibility(meta={},engines={},observed={},failures={},ol
           'Поддержка Inkling 2 объявлена в официальной llama.cpp v1.1.0. Проверьте версию перед запуском.';
       } else reason='Нужна сборка с поддержкой inkling2_loop.';
     } else if(id==='llama')recommended=true;
-    return {id,installed:!!engine?.path||!!engine?.api,verified:!!engine?.hash&&!engine?.pending,
+    return {id,installed:engine?.installed??!!engine?.path,verified:!!engine?.hash&&!engine?.pending,
       version:engine?.version||null,compatible,recommended,reason};
   });
 }

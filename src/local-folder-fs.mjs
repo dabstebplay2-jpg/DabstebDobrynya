@@ -1,6 +1,7 @@
 import {spawn, execFile} from 'node:child_process';
+import {createHash, randomUUID} from 'node:crypto';
 import {constants} from 'node:fs';
-import {lstat, realpath, open, opendir, readFile} from 'node:fs/promises';
+import {lstat, realpath, open, opendir, readFile, link, mkdir, rename, unlink} from 'node:fs/promises';
 import path from 'node:path';
 import {createInterface} from 'node:readline';
 import {promisify} from 'node:util';
@@ -21,6 +22,14 @@ const nonText = /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/u;
 const maxFileBytes = 256 * 1024;
 const maxDirectoryEntries = 500;
 const decoder = new TextDecoder('utf-8', {fatal:true});
+export const containsFolderSecret = text => likelySecret.test(text);
+export const folderRevision = text => createHash('sha256').update(text).digest('hex');
+export const isFolderText = relative => textName(relative.split('/').at(-1));
+export function folderLineStarts(text) {
+  const starts=[0];
+  for(let i=text.indexOf('\n');i>=0;i=text.indexOf('\n',i+1))starts.push(i+1);
+  return starts;
+}
 
 export function folderError(code, message, status = 400) {
   return Object.assign(new Error(message), {status, toolProblem:{code, message, retryable:false}});
@@ -42,11 +51,12 @@ function allowedName(name) {
     !/[<>:"/\\|?*\x00-\x1f]|[. ]$/u.test(name);
 }
 
-export function folderPathParts(value) {
+export function folderPathParts(value,{dependencies=false}={}) {
   if (value==='') return [];
   if (typeof value!=='string' || value.length>1024) throw forbidden();
   const parts = value.split('/');
-  if (parts.length>32 || parts.some(name=>!allowedName(name))) throw forbidden();
+  if (parts.length>32 || parts.some((name,index)=>!allowedName(name)&&
+    !(dependencies&&index===0&&name==='vendor'))) throw forbidden();
   return parts;
 }
 
@@ -99,14 +109,14 @@ async function shellArgs(pick = false) {
   return ['-NoLogo','-NoProfile','-STA','-EncodedCommand',command];
 }
 
-async function withWindowsGuard(run, signal) {
+async function withWindowsGuard(run, signal, timeoutMs) {
   const worker = spawn(powershell, await shellArgs(), {windowsHide:true, stdio:['pipe','pipe','ignore'],signal});
   const closed = new Promise(resolve=>worker.once('close',resolve));
   const lines = createInterface({input:worker.stdout,crlfDelay:Infinity})[Symbol.asyncIterator]();
   let failure;
   worker.on('error',error=>{failure=error;});
   worker.stdin.on('error',error=>{failure=error;});
-  const timer = setTimeout(()=>worker.kill(), 12000);
+  const timer = setTimeout(()=>worker.kill(), timeoutMs);
   timer.unref();
   async function exchange(action, paths = []) {
     signal?.throwIfAborted();
@@ -132,7 +142,7 @@ async function withWindowsGuard(run, signal) {
   }
 }
 
-const withGuard = (run,signal) => windows ? withWindowsGuard(run,signal) : run(null);
+const withGuard = (run,signal,timeoutMs=12000) => windows ? withWindowsGuard(run,signal,timeoutMs) : run(null);
 
 export async function pickLocalFolder(signal) {
   if (!windows) return null;
@@ -169,16 +179,19 @@ export async function connectFolder(raw, protectedPaths, signal) {
 }
 
 function diskFolder(resource, guard, signal, cache) {
+  const protectedEntry = target => resource.protectedPaths.some(blocked=>inside(blocked,target)) ||
+    resource.coding && path.relative(resource.root,target).split(path.sep).some(name=>
+      /^(?:data|config\.json|logs?|backups?)$|^dabi-.*-backup(?:-|$)|^data-before-|\.local(?:\.|$)|\.(?:pem|pfx|p12|key)$/iu.test(name));
   async function checkRoot() {
     signal?.throwIfAborted();
     const current = await verifyPath(resource.root).catch(()=>{throw unavailable();});
     if (!current.isDirectory() || !sameEntry(current,resource.identity)) throw unavailable();
   }
 
-  async function fromPath(relative, kind, use) {
-    const parts = folderPathParts(relative);
+  async function fromPath(relative, kind, use, options) {
+    const parts = folderPathParts(relative,options);
     const target = path.join(resource.root,...parts);
-    if (resource.protectedPaths.some(blocked=>inside(blocked,target))) throw forbidden();
+    if (protectedEntry(target)) throw forbidden();
     await checkRoot();
     let directory;
     try {
@@ -223,7 +236,7 @@ function diskFolder(resource, guard, signal, cache) {
         if (++visited>maxDirectoryEntries) break;
         if (!allowedName(item.name) || item.isSymbolicLink() ||
             !item.isDirectory() && !(item.isFile() && textName(item.name)) ||
-            resource.protectedPaths.some(blocked=>inside(blocked,path.join(target,item.name)))) continue;
+            protectedEntry(path.join(target,item.name))) continue;
         entries.push({path:[relative,item.name].filter(Boolean).join('/'),name:item.name,
           type:item.isDirectory()?'directory':'file'});
       }
@@ -238,13 +251,13 @@ function diskFolder(resource, guard, signal, cache) {
     });
   }
 
-  async function read(relative) {
-    if (!folderPathParts(relative).length || !textName(relative.split('/').at(-1))) throw forbidden();
+  async function read(relative,options) {
+    if (!folderPathParts(relative,options).length || !textName(relative.split('/').at(-1))) throw forbidden();
     return fromPath(relative,'file',async (_target,before,entry)=>{
       const cached=cache?.files.get(relative);
       if(cached&&sameVersion(cached.stat,before))return cached.text;
-      if (before.size>BigInt(maxFileBytes)) {
-        throw folderError('FOLDER_FILE_TOO_LARGE', 'Лимит размера текстового файла — 256 КБ.', 413);
+      if (before.size>BigInt(resource.coding ? 1024*1024 : maxFileBytes)) {
+        throw folderError('FOLDER_FILE_TOO_LARGE', resource.coding?'Лимит текстового файла — 1 МБ.':'Лимит размера текстового файла — 256 КБ.', 413);
       }
       const file = await open(entry,constants.O_RDONLY|(constants.O_NOFOLLOW||0)|(constants.O_NONBLOCK||0));
       try {
@@ -261,23 +274,95 @@ function diskFolder(resource, guard, signal, cache) {
           cursor += bytesRead;
         }
         let text;
-        try { text = decoder.decode(buffer); }
+      try { text = resource.coding ? new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(buffer) : decoder.decode(buffer); }
         catch { throw folderError('FOLDER_FILE_NOT_TEXT', 'Файл должен содержать текст в UTF-8.', 415); }
         if (nonText.test(text)) throw folderError('FOLDER_FILE_NOT_TEXT', 'Файл должен содержать текст в UTF-8.', 415);
         if (likelySecret.test(text)) throw forbidden();
         if(cache&&(cache.files.size<16||cache.files.has(relative)))cache.files.set(relative,{stat:opened,text});
         return text;
       } finally { await file.close(); }
+    },options);
+  }
+  function withParent(relative,use){
+    const parts=folderPathParts(relative);
+    if(!parts.length)throw forbidden();
+    const target=path.join(resource.root,...parts);
+    if(protectedEntry(target))throw forbidden();
+    return fromPath(parts.slice(0,-1).join('/'),'directory',async (_target,_stat,entry)=>{
+      if(!samePath(await realpath(entry),path.dirname(target)))throw forbidden();
+      return use(path.join(entry,path.basename(target)),entry);
     });
   }
-  return {list,read,async status() {
+  async function absent(relative){
+    return withParent(relative,async destination=>{
+      try {await lstat(destination);return false;}
+      catch(error){if(error.code==='ENOENT')return true;throw error;}
+    });
+  }
+  async function change({action,path:relative,revision,text}) {
+    if ((!windows&&!linux)||!folderPathParts(relative).length||(action!=='mkdir'&&!isFolderText(relative))) throw forbidden();
+    if (text!==undefined&&(nonText.test(text)||likelySecret.test(text)||Buffer.byteLength(text)>1024*1024)) throw forbidden();
+    const target=path.join(resource.root,...folderPathParts(relative));
+    if(protectedEntry(target))throw forbidden();
+    if(action==='mkdir')return withParent(relative,async destination=>{
+      signal?.throwIfAborted();
+      await mkdir(destination).catch(error=>{
+        if(error.code==='EEXIST')throw folderError('CODING_REVISION_CONFLICT','Каталог или файл уже существует.',409);
+        throw error;
+      });
+      return {path:relative,action};
+    });
+    if (action!=='create'&&folderRevision(await read(relative))!==revision)
+      throw folderError('CODING_REVISION_CONFLICT','Файл изменился. Прочитайте его ещё раз.',409);
+    return withParent(relative,async (destination,entry)=>{
+      const temporary=path.join(entry,'.dd-write-'+randomUUID());
+      let staged;
+      try {
+        if(action!=='remove'){
+          const current=await lstat(destination,{bigint:true}).catch(error=>{if(error.code!=='ENOENT')throw error;});
+          staged=await open(temporary,'wx',current?Number(current.mode&0o777n):0o644);
+          await staged.writeFile(text,'utf8');
+          await staged.sync();
+          await staged.close();
+        }
+        signal?.throwIfAborted();
+        if(!samePath(await realpath(entry),path.dirname(target)))throw forbidden();
+        if(action==='create'){
+          await link(temporary,destination).catch(error=>{
+            if(error.code==='EEXIST')throw folderError('CODING_REVISION_CONFLICT','Файл уже существует. Прочитайте его и используйте точечную правку.',409);
+            throw error;
+          });
+        }else{
+          const current=await open(destination,constants.O_RDONLY|(constants.O_NOFOLLOW||0)|(constants.O_NONBLOCK||0));
+          try{
+            const info=await current.stat({bigint:true});
+            const identity=await lstat(destination,{bigint:true});
+            if(!info.isFile()||info.nlink!==1n||info.size>1024n*1024n||identity.isSymbolicLink()||!sameVersion(info,identity))
+              throw folderError('CODING_REVISION_CONFLICT','Файл изменился. Прочитайте его ещё раз.',409);
+            const buffer=Buffer.alloc(Number(info.size)+1);
+            const {bytesRead}=await current.read(buffer,0,buffer.length,0);
+            if(bytesRead!==Number(info.size)||folderRevision(buffer.subarray(0,bytesRead))!==revision||
+              !sameVersion(info,await lstat(destination,{bigint:true})))
+              throw folderError('CODING_REVISION_CONFLICT','Файл изменился. Прочитайте его ещё раз.',409);
+          }finally{await current.close();}
+          signal?.throwIfAborted();
+          if(action==='remove')await unlink(destination);
+          else await rename(temporary,destination);
+        }
+        return {path:relative,action,...(text===undefined?{}:{revision:folderRevision(text)})};
+      }finally{
+        if(staged){await staged.close().catch(()=>{});await unlink(temporary).catch(()=>{});}
+      }
+    });
+  }
+  return {list,read,change,absent,async status() {
     await guard?.hold(resource.root);
     await checkRoot();
   }};
 }
 
-export function withDiskFolder(resource, signal, run, cache) {
-  const timeout = AbortSignal.timeout(12000);
+export function withDiskFolder(resource, signal, run, cache,timeoutMs=12000) {
+  const timeout = AbortSignal.timeout(timeoutMs);
   const operation = signal ? AbortSignal.any([signal,timeout]) : timeout;
-  return withGuard(guard=>run(diskFolder(resource,guard,operation,cache),operation),operation);
+  return withGuard(guard=>run(diskFolder(resource,guard,operation,cache),operation),operation,timeoutMs);
 }

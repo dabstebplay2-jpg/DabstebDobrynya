@@ -5,6 +5,7 @@ export const components={backend:'Сервер приложения',frontend:'�
   resources:'Resource Guard',workspace:'Workspace',folders:'Локальные папки',filesystem:'Файловая система',
   permission:'Разрешения',storage:'Хранилище',tools:'Инструменты'};
 const severities=new Set(['ok','warning','partial','error','unavailable','recovering','cancelled']);
+const taskStatuses=new Set(['completed','paused','cancelled','failed']);
 const identifiers=/^[\w.-]{1,80}$/u;
 const codePattern=/^[A-Z][A-Z0-9_]{1,63}$/u;
 const safeId=value=>typeof value==='string'&&identifiers.test(value)?value:undefined;
@@ -30,8 +31,10 @@ const descriptions={REQUEST_COMPLETED:'Операция завершена.',SER
   FILESYSTEM_DENIED:'Файловая система отклонила операцию.',FILESYSTEM_FULL:'Недостаточно места для файловой операции.',
   FILESYSTEM_BUSY:'Файл занят другой операцией.'};
 
+export const isDiagnosticRecord=raw=>!!raw&&Object.hasOwn(components,raw.component)&&severities.has(raw.severity);
+
 function clean(raw) {
-  if(!raw||!Object.hasOwn(components,raw.component)||!severities.has(raw.severity))return null;
+  if(!isDiagnosticRecord(raw))return null;
   const code=typeof raw.code==='string'&&codePattern.test(raw.code)?raw.code:'OPERATION_FAILED';
   const operation=safeId(raw.operation)||'request';
   const retryAt=Number.isSafeInteger(raw.retryAt)&&raw.retryAt>0&&raw.retryAt<=8640000000000000?raw.retryAt:undefined;
@@ -41,17 +44,22 @@ function clean(raw) {
       [{name:value.name,code:value.code}]:[]):[];
   const status=raw.httpStatus??raw.details?.httpStatus;
   const httpStatus=Number.isInteger(status)&&status>=100&&status<=599?status:undefined;
+  const taskId=safeId(raw.taskId);
+  const taskStatus=taskId&&taskStatuses.has(raw.status)?raw.status:undefined;
   return {id:safeId(raw.id)||randomUUID(),time:Number.isSafeInteger(raw.time)&&raw.time>0?raw.time:Date.now(),
     component:raw.component,operation,code,severity:raw.severity,
     requestId:safeId(raw.requestId),chatId:safeId(raw.chatId),message:short(raw.message)||descriptions[code]||components[raw.component]+' · '+code,
-    reason:httpStatus?'HTTP '+httpStatus:safeId(raw.reason)||code,recommendation:advice[raw.component]||'',
+    ...(taskStatus?{taskId,status:taskStatus,committed:typeof raw.committed==='boolean'?raw.committed:undefined}:{}),
+    reason:taskStatus?(raw.reason===null?null:safeId(raw.reason)||code):httpStatus?'HTTP '+httpStatus:safeId(raw.reason)||code,
+    recommendation:advice[raw.component]||'',
     retryable:raw.retryable===true,retryAt,recovery:raw.severity==='ok'?'restored':raw.severity==='recovering'?'checking':'pending',
     details:{httpStatus,providers}};
 }
 
 // Public descriptions are supplied by callers from fixed application vocabulary.
 // The store deliberately ignores exception messages, URLs, tool arguments and provider content.
-export function createDiagnostics(saved=[],{write}={}) {
+export function createDiagnostics(saved=[],{write,onWriteError}={}) {
+  let writer=write;
   const history=(Array.isArray(saved)?saved:[]).slice(0,240).map(clean).filter(Boolean);
   const current=new Map();
   const scope=e=>e.component+':'+e.operation;
@@ -62,12 +70,16 @@ export function createDiagnostics(saved=[],{write}={}) {
     const key=scope(entry),previous=current.get(key);
     const same=previous&&['code','severity','retryAt','reason'].every(field=>previous[field]===entry[field])&&
       JSON.stringify(previous.details)===JSON.stringify(entry.details);
-    if(same&&entry.severity==='ok')return previous;
+    if(same&&entry.severity==='ok'&&!entry.taskId)return previous;
     if(same&&entry.time-previous.time<5000&&!entry.requestId)return previous;
     if(entry.severity!=='cancelled')current.set(key,entry);
     if(entry.severity==='ok'&&(!previous||previous.severity==='ok'))return entry;
     history.unshift(entry);if(history.length>240)history.pop();
-    if(write)pending=pending.catch(()=>{}).then(()=>write(history.slice())).catch(()=>{});
+    if(writer)pending=pending.catch(()=>{}).then(async()=>{
+      if(!writer)return;
+      try {await writer(history.slice());}
+      catch(error){writer=undefined;onWriteError?.(error);}
+    });
     return entry;
   }
   function snapshot() {

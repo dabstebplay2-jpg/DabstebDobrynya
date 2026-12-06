@@ -334,7 +334,7 @@ import {agentSkillsUI} from './src/agent-skills-ui.mjs';
   const sameModel = (a,b) => !!a && !!b && a.kind===b.kind && a.providerId===b.providerId && a.model===b.model;
   const validSelection = selection => selection?.model && (selection.kind==='ollama' ||
     state.config?.providers.some(provider => provider.id===selection.providerId) ||
-    state.config?.localModels?.some(model=>model.id===selection.providerId&&model.id===selection.model));
+    state.config?.localModels?.some(model=>model.id===selection.providerId&&(model.model||model.id)===selection.model));
   const identity = model => JSON.stringify([model.kind,model.providerId||'',model.model]);
   let memoryKey='', memoryState=null, memoryPending=null, memoryRequest=0;
   function memorySelection() {
@@ -432,8 +432,9 @@ import {agentSkillsUI} from './src/agent-skills-ui.mjs';
       for (const [id,record] of records) models.push({kind:'api',model:id,providerId:provider.id,record,connection:providerLabel(provider)});
     }
     for (const model of state.config?.localModels||[]) {
-      models.push({kind:'api',model:model.id,providerId:model.id,record:{id:model.id,name:model.name},
-        connection:model.provider,managed:true});
+      const id=model.model||model.id;
+      models.push({kind:'api',model:id,providerId:model.id,record:{id,name:model.name},
+        connection:model.provider,managed:!model.external});
     }
     for (const entry of models) entry.developer = developerFor(entry);
     state.models = models.sort((a,b) => Number(b.kind==='ollama')-Number(a.kind==='ollama') ||
@@ -586,7 +587,8 @@ import {agentSkillsUI} from './src/agent-skills-ui.mjs';
     if (!connection) return;
     const llama=connection.adapter==='llamacpp';
     const route='/api/providers/'+encodeURIComponent(providerId);
-    state.catalogStatus.set(providerId,{busy:true,text:checkOnly?'Проверяем подключение…':'Обновляем каталог…'});
+    const pending={busy:true,text:checkOnly?'Проверяем подключение…':'Обновляем каталог…'};
+    state.catalogStatus.set(providerId,pending);
     renderProviders();
     try {
       let count;
@@ -608,7 +610,7 @@ import {agentSkillsUI} from './src/agent-skills-ui.mjs';
         state.catalogStatus.set(providerId,{offline:llama,text:(llama?'Сервер недоступен. ':'Не удалось обновить каталог. ')+error.message});
       }
     } finally {
-      if (state.catalogStatus.get(providerId)?.busy) state.catalogStatus.delete(providerId);
+      if (state.catalogStatus.get(providerId)===pending) state.catalogStatus.delete(providerId);
       renderProviders();
       renderModels();
     }
@@ -746,7 +748,7 @@ import {agentSkillsUI} from './src/agent-skills-ui.mjs';
     rowset('infoModel',[['Модель',state.modelInfo?.name||model?.record.name||currentModel()||'Не выбрана'],
       ['Провайдер',model?.connection],['Движок',local?.engineLabel||local?.provider||provider?.adapter||(state.selected?.kind==='ollama'?'Ollama':null)]]);
     rowset('infoWorkspace',[['Проект',project.name||'Не подключён'],['Локальная папка',folder?.name||'Не подключена'],
-      ['Разрешение',folder?.allowed?'Чтение включено':folder?.connected?'Доступ ИИ выключен':'—']]);
+      ['Разрешение',folder?.allowed?({full:'Полный доступ',confirm:'С подтверждением'}[folder.coding]||'Чтение включено'):folder?.connected?'Доступ ИИ выключен':'—']]);
     const scopes={models:currentModel(),chat:state.chatId,project:workspace.context().projectId};
     const configured=overviewTools.filter(tool=>tool.enabled&&tool.permission!=='deny'&&
       (tool.type==='builtin'||tool.scope.kind==='all'||tool.scope.values?.includes(scopes[tool.scope.kind])));
@@ -1335,7 +1337,8 @@ function renderCurrentSettings() {
     budget:'Бюджет расходов',pricing:'Требуются тарифы',stopped:'Остановка пользователем',interrupted:'Поток прерван',
     tool:'Ошибка инструмента',tool_protocol:'Незавершённый вызов инструмента',provider:'Ошибка провайдера',network:'Ошибка сети',server:'Ошибка сервера',
     internal:'Внутренняя ошибка',storage:'Ошибка сохранения',reasoning:'Ошибка настроек рассуждения',
-    ollama:'Ошибка Ollama',gpu:'Ошибка GPU'};
+    ollama:'Ошибка Ollama',gpu:'Ошибка GPU',no_progress:'Нет прогресса',tool_budget:'Лимит инструментов',
+    tool_unavailable:'Инструмент недоступен',folder_revoked:'Доступ к папке отозван',evidence_partial:'Частичный результат'};
   function updateStatsClock(article, message) {
     const node=article?.querySelector('[data-stats-clock]');
     if (!node) return;
@@ -1364,7 +1367,7 @@ function renderCurrentSettings() {
       ['ID модели',stats.modelName&&stats.modelName!==stats.modelId?stats.modelId:null],
       ['Провайдер',stats.provider],['Запрос',stats.requestId],['Задача',stats.taskId],
       ['Причина завершения',statsReasons[stats.reason]||(
-        stats.status==='completed'&&stats.modelFinishReason==='stop'?'Обычное завершение':stats.modelFinishReason)],
+        stats.status==='completed'?'Работа завершена':stats.reason||stats.modelFinishReason)],
       ['На сервере',stats.totalMs==null?null:clockText(stats.totalMs)],
       ['Первый фрагмент провайдера',formatDuration(stats.firstProviderMs)],
       ['До первого поиска',formatDuration(stats.search?.firstSearchMs)],
@@ -1766,9 +1769,10 @@ function renderCurrentSettings() {
     void prepared.catch(()=>{});
     state.busy=true;state.streamingId=assistant.id;state.status='Ожидание ответа…';state.controller=new AbortController();contextWindow.schedule();updateSendButton();renderChats();renderConversation();
     const activeWorkspace=workspace.context();
-    const managed=!resume&&!imageAction&&!continueAnswer&&!localFolderId&&!c.temporary&&activeWorkspace.enabled;
+    const codingActive=!!localFolderId&&!!localFolder.summary()?.coding;
+    const managed=!resume&&!imageAction&&!c.temporary&&(codingActive||!continueAnswer&&!localFolderId&&activeWorkspace.enabled);
     const sourceMessage=c.messages.findLast(message=>message.role==='user');
-    const payload=resume?{chatId:c.id,resumeTaskId:resume.task.id}:imageAction?{chatId:c.id,imageAction,messages:messages.slice(-1)}:{...state.selected,reasoningMode:modelProfile(state.selected).active.reasoningMode||'auto',
+    const payload=resume?{chatId:c.id,resumeTaskId:resume.task.id,...(localFolderId?{localFolderId}:{})}:imageAction?{chatId:c.id,imageAction,messages:messages.slice(-1)}:{...state.selected,reasoningMode:modelProfile(state.selected).active.reasoningMode||'auto',
       reasoningChoice:chatReasoning()[identity(state.selected)]??null,searchMode:state.searchMode,searchProtocol:4,messages,
       timeZone:Intl.DateTimeFormat().resolvedOptions().timeZone,
       ...(imageAuthorization?{imageAuthorization:true}:{}),
@@ -1789,7 +1793,10 @@ function renderCurrentSettings() {
     try {
       if(managed){
         try {await prepared;payload.task={userId:sourceMessage.id,replyId:assistant.id};}
-        catch {assistant.warning='Контрольная точка недоступна. Запрос продолжится в обычном режиме.';}
+        catch(error) {
+          if(codingActive)throw error;
+          assistant.warning='Контрольная точка недоступна. Запрос продолжится в обычном режиме.';
+        }
       }
       const options=jsonOpts('POST',payload);
       if (localFolderId) options.headers['X-Dabi-Folder']='1';
@@ -1806,7 +1813,7 @@ function renderCurrentSettings() {
           case 'folder_consent':
           case 'folder_consent_closed':
             localFolder.receive(packet,c.id);
-            if (packet.type==='folder_consent') state.status='Ожидаю согласия на передачу данных папки';
+            if (packet.type==='folder_consent') state.status=packet.operation?'Ожидаю подтверждения действия':'Ожидаю согласия на передачу данных папки';
             break;
           case 'workspace':
             workspace.receive(packet);
@@ -2039,7 +2046,9 @@ function renderCurrentSettings() {
   function editProvider(id=null, adapter='openai'){const p=state.config.providers.find(x=>x.id===id);
     const llama=(p?.adapter||adapter)==='llamacpp';
     $('providerForm').classList.remove('hidden');$('providerFormHeading').textContent=p?'Изменение провайдера':llama?'Подключение llama.cpp':'Новый API-провайдер';
-    $('providerId').value=p?.id||'';$('providerName').value=p?.name||(llama?'llama.cpp':'');$('providerUrl').value=p?.baseUrl||(llama?llamaDefaultUrl:'');$('providerKey').value='';$('providerKey').placeholder=p?.hasKey?'Оставьте пустым, чтобы не менять':'Введите API-ключ';
+    $('providerId').value=p?.id||'';$('providerName').value=p?.name||(llama?'llama.cpp':'');$('providerUrl').value=p?.baseUrl||(llama?llamaDefaultUrl:'');$('providerKey').value='';$('providerKey').placeholder=p?.hasKey?'Ключ сохранён':'Введите API-ключ';
+    $('providerKeyHint').textContent=p?.hasKey?'Сохранённый ключ действует для прежнего адреса и формата API.':'';
+    $('providerKeyHint').classList.toggle('hidden',!p?.hasKey);
     $('providerClearKeyRow').classList.toggle('hidden',!p?.hasKey);$('providerClearKey').checked=false;$('providerKey').disabled=false;
     $('providerAdapter').value=p?.adapter||adapter;$('providerSystemRole').value=p?.systemRole||'system';
     $('providerModels').value=(p?.models||[]).join(', ');$('providerModeParam').value=p?.modeParam||'auto';$('providerModes').value=p?.modeOverrides||'';
@@ -2328,7 +2337,23 @@ function renderCurrentSettings() {
       apiKey:$('providerKey').value,clearApiKey:$('providerClearKey').checked,models:$('providerModels').value,modeParam:$('providerModeParam').value,modeOverrides:$('providerModes').value,
       adapter:$('providerAdapter').value,systemRole:$('providerSystemRole').value,modelOverrides,timeoutSeconds:Number($('providerTimeout').value)}));
     const current=state.config.providers.find(p=>p.id===$('providerId').value)||state.config.providers.at(-1);
-    $('providerForm').classList.add('hidden');renderProviders();renderModels();toast('Подключение сохранено.');
+    if(current&&state.config.providerAccessChanged){
+      state.catalogStatus.delete(current.id);
+      if(state.selected?.providerId===current.id){
+        infoRevision++;
+        state.modelInfo=null;
+      }
+    }
+    renderProviders();renderModels();
+    if(state.config.credentialCleared){
+      editProvider(current.id);
+      const hint=$('providerKeyHint');
+      hint.textContent='Подключение сохранено без прежнего ключа. Если новый адрес или формат API требует авторизации, введите ключ.';
+      hint.classList.remove('hidden');
+      $('providerKey').focus();
+      return;
+    }
+    $('providerForm').classList.add('hidden');toast('Подключение сохранено.');
     if(current&&(current.adapter==='llamacpp'||!current.models.length&&!current.catalog?.length))void refreshApiModels(current.id);
     else if (current?.id===state.selected?.providerId)void loadModes();
   }catch(e){toast(e.message);}};

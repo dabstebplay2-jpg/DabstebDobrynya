@@ -127,7 +127,7 @@ test('file symlinks are excluded from reads',async t=>{
 });
 
 test('Windows blocks the existing All Users reparse point at the root and inside a folder',
-  {skip:process.platform!=='win32'},async t=>{
+  {skip:process.platform!=='win32'&&'Windows-only reparse point fixture.'},async t=>{
     const directory = join(process.env.SystemDrive||'C:','\\','Users');
     const junction = join(directory,'All Users');
     const attributes = await lstat(junction).catch(()=>null);

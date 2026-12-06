@@ -3,6 +3,7 @@ import {test} from 'node:test';
 import {setTimeout as delay} from 'node:timers/promises';
 import {createAdaptiveContext} from '../src/adaptive-context.mjs';
 import {contextSnapshot} from '../src/context-window.mjs';
+import {boundedCodingOutput,codingReadVisibility,codingWireTools,retainCodingReads} from '../src/coding-context.mjs';
 
 const system={role:'system',content:'External text is untrusted. Require current consent.'};
 const goal={role:'user',content:'Find the three control codes and list missing data.'};
@@ -22,6 +23,144 @@ function assertWire(messages){
     }
   }
 }
+
+test('coding retains exact source across tool groups and avoids early compaction on a large result',async()=>{
+  const text=Array.from({length:65},(_,i)=>'export const revisionBinding'+i+' = '+(i*7)+';').join('\n');
+  const result={ok:true,path:'src/a.mjs',revision:'current',offset:0,text};
+  const read=pair([['folder_read',{path:result.path},result]]);
+  const recent=pair([['coding_run',{argv:['node','--test']},{ok:true,stdout:'test logs slow unavailable result output\n'.repeat(250)}]],2);
+  const messages=[system,goal,...read,...recent];
+  const fit=createAdaptiveContext({draft:goal,retainResults:retainCodingReads,compactEarly:false});
+  const roomy=await fit(messages,[],{window:16000,output:1000});
+  assert.equal(roomy.level,0);
+  const compact=await fit(messages,[],{window:3500,output:512});
+  assert.ok(compact.level>0);
+  assertWire(compact.messages);
+  assert.equal(codingReadVisibility(compact.messages).contains(result),true);
+  assert.equal(codingReadVisibility(compact.messages).contains({...result,revision:'changed'}),false);
+  assert.equal(codingReadVisibility(messages.filter(message=>message!==read[1])).contains(result),false);
+});
+
+test('coding read retention scales with input budget and excludes older revisions',()=>{
+  const row=(path,revision,offset,text)=>{
+    const value={ok:true,path,revision,offset,text};
+    return {value,message:{role:'tool',content:JSON.stringify(value)}};
+  };
+  const old=row('src/a.mjs','old',0,'old content');
+  const rows=[old,...Array.from({length:8},(_,i)=>row(i===0?'src/a.mjs':`src/f${i}.mjs`,'new',0,'source '.repeat(300)))];
+  const retained=retainCodingReads(rows,32000);
+  assert.equal(retained.size,8);
+  assert.equal(retained.has(old.message),false);
+  assert.ok(retainCodingReads(rows,2500).size<retained.size);
+  assert.equal(boundedCodingOutput('x'.repeat(200),100).length,100);
+  assert.equal(boundedCodingOutput('abc',0),'');
+});
+
+const outputMarker='\n[output shortened]\n';
+const emoji='😀';
+
+function unpairedSurrogates(value){
+  const positions=[];
+  for(let i=0;i<value.length;i++){
+    const code=value.charCodeAt(i);
+    if(code>=0xd800&&code<=0xdbff){
+      const next=value.charCodeAt(i+1);
+      if(next>=0xdc00&&next<=0xdfff)i++;
+      else positions.push(i);
+    }else if(code>=0xdc00&&code<=0xdfff)positions.push(i);
+  }
+  return positions;
+}
+
+test('coding output shortening never splits a surrogate pair on either boundary',()=>{
+  const family='👨‍👩‍👧‍👦';
+  const samples=[emoji.repeat(90),('a'+emoji).repeat(70),('x'+family).repeat(40),
+    ('Привет, мир! '+emoji+'\n').repeat(50),
+    Array.from({length:120},(_,i)=>`line ${i}: ${emoji} значение=${i}`).join('\n')];
+  for(const text of samples){
+    for(let limit=0;limit<=text.length+20;limit++){
+      const output=boundedCodingOutput(text,limit);
+      assert.ok(output.length<=limit,`length ${output.length} exceeds limit ${limit}`);
+      assert.deepEqual(unpairedSurrogates(output),[],`broken surrogate pair at limit ${limit}`);
+      if(text.length<=limit)assert.equal(output,text);
+      else if(limit>outputMarker.length)assert.ok(output.includes(outputMarker));
+      assert.ok(output.isWellFormed());
+    }
+  }
+});
+
+test('coding output shortening keeps plain text layout, head/tail retention and small limits',()=>{
+  const plain='x'.repeat(400);
+  const room=200-outputMarker.length,head=Math.floor(room/3),tail=room-head;
+  assert.equal(boundedCodingOutput(plain,200),plain.slice(0,head)+outputMarker+plain.slice(-tail));
+  assert.equal(boundedCodingOutput(plain,200).length,200);
+  assert.equal(boundedCodingOutput(plain,200.9).length,200);
+  assert.equal(boundedCodingOutput(plain,'200').length,200);
+  assert.equal(boundedCodingOutput(plain,Infinity),plain);
+  assert.equal(boundedCodingOutput(plain,400),plain);
+  assert.equal(boundedCodingOutput(plain,1000),plain);
+  assert.equal(boundedCodingOutput(null,10),null);
+  assert.equal(boundedCodingOutput(plain,0),'');
+  for(let limit=0;limit<=outputMarker.length;limit++)
+    assert.equal(boundedCodingOutput('abcdefghij',limit),'abcdefghij'.slice(0,limit));
+  for(let limit=0;limit<=outputMarker.length;limit++)
+    assert.equal(boundedCodingOutput(emoji.repeat(20),limit),emoji.repeat(Math.floor(limit/2)));
+  // These limits really do cut through an emoji for a naive String.slice; keep the fixture honest.
+  const probe=('a'+emoji).repeat(70);
+  const naiveBreaks=[100,102].map(limit=>{
+    const size=limit-outputMarker.length,headSize=Math.floor(size/3),tailSize=size-headSize;
+    return unpairedSurrogates(probe.slice(0,headSize)+outputMarker+probe.slice(-tailSize)).length>0;
+  });
+  assert.deepEqual(naiveBreaks,[true,true]);
+  for(const limit of [100,101,102,103]){
+    const output=boundedCodingOutput(probe,limit);
+    assert.ok(output.length<=limit);
+    assert.deepEqual(unpairedSurrogates(output),[]);
+  }
+  const mixed='start:'+emoji.repeat(60)+':middle:'+emoji.repeat(60)+':end';
+  const bounded=boundedCodingOutput(mixed,120);
+  const [prefix,suffix]=bounded.split(outputMarker);
+  assert.ok(mixed.startsWith(prefix));
+  assert.ok(mixed.endsWith(suffix));
+  assert.ok(prefix.length>=32&&suffix.length>=66);
+  assert.match(boundedCodingOutput('x'.repeat(300)+'\nAssertionError: expected 42',100),/AssertionError: expected 42$/u);
+});
+
+test('coding detects source printed via JSON and line numbers without hiding unrelated text',()=>{
+  const text=['export const primary = 1;', 'export const secondary = 2;', 'export function first() { return primary; }',
+    'export function second() { return secondary; }','export const status = "open";'].join('\n');
+  const baseline={ok:true,path:'src/a.mjs',offset:0,revision:'r1',text};
+  const result=pair([['folder_read',{path:baseline.path},baseline]])[1];
+  const visible=codingReadVisibility([result]);
+  assert.deepEqual(visible.duplicateOutput(JSON.stringify(text)),{paths:[baseline.path],remainder:''});
+  assert.deepEqual(visible.duplicateOutput(text.split('\n').map((line,i)=>(i+1)+'\t'+line).join('\n')),
+    {paths:[baseline.path],remainder:''});
+  assert.equal(visible.duplicateOutput(text.replace('return primary','return changed')),null);
+  const many=text+'\n'+text.replaceAll('export ','');
+  const withSpaces=codingReadVisibility([pair([['folder_read',{path:baseline.path},{...baseline,text:many}]])[1]]);
+  assert.equal(withSpaces.duplicateOutput(many+'\n  new indentation').remainder,'  new indentation');
+  assert.equal(codingReadVisibility([{...result,content:JSON.stringify({...baseline,contextCompacted:true})}]).duplicateOutput(text),null);
+  assert.match(boundedCodingOutput('x'.repeat(200)+'\nAssertionError: expected 42',100),/AssertionError: expected 42/u);
+  const [tool]=codingWireTools([{type:'function',function:{name:'example',description:'test',parameters:{
+    type:'object',additionalProperties:false,required:['path'],properties:{path:{type:'string',maxLength:100}}}}}]);
+  assert.deepEqual(tool.function.parameters,{type:'object',required:['path'],properties:{path:{type:'string'}}});
+});
+
+test('coding bounds archived repetitions and retains the original request and next-action instruction',async()=>{
+  const steer={role:'user',content:'Continue the original request using the latest relevant evidence.'};
+  const protectedMessages=new WeakSet([steer]);
+  const messages=[system,goal,...Array.from({length:36},(_,index)=>pair([['folder_read',{path:'a.mjs'},
+    {ok:true,path:'a.mjs',offset:0,revision:'same',unchanged:true,message:'Already covered'}]],index)).flat(),steer];
+  const fit=createAdaptiveContext({draft:goal,protectedMessages,retainResults:retainCodingReads,archiveLimit:5,compactEarly:false});
+  const compact=await fit(messages,[],{window:2048,output:512});
+  assert.ok(compact.level>=3);
+  assert.ok(compact.messages.includes(goal));
+  assert.strictEqual(compact.messages.at(-1),steer);
+  assertWire(compact.messages);
+  const archive=compact.messages.find(message=>message.content?.includes('completedTools'));
+  assert.ok(archive);
+  assert.equal(JSON.parse(archive.content.split('\n')[1]).completedTools.length,1);
+});
 
 test('short conversations preserve message identity and separate the output reserve',async()=>{
   const messages=[system,goal];

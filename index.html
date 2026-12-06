@@ -474,7 +474,10 @@
             <label class="field-label">Название <input id="providerName" required placeholder="Например: Polza AI"></label>
             <label class="field-label">Протокол <select id="providerAdapter"><option value="openai">OpenAI Chat Completions / совместимый API</option><option value="polza">Polza AI</option><option value="anthropic">Anthropic Messages</option><option value="gemini">Google Gemini API</option><option value="ollama">Ollama API</option><option value="llamacpp">llama.cpp · llama-server</option></select></label>
             <label class="field-label">Адрес сервера (Base URL) <input id="providerUrl" type="url" required placeholder="https://api.example.com/v1"></label>
-            <label class="field-label">API-ключ <small>(необязательно)</small><input id="providerKey" type="password" placeholder="Ключ доступа" autocomplete="off"></label>
+            <label class="field-label">API-ключ <small>(необязательно)</small>
+              <input id="providerKey" type="password" placeholder="Ключ доступа" autocomplete="off" aria-describedby="providerKeyHint">
+              <small id="providerKeyHint" class="hidden" role="status"></small>
+            </label>
             <label id="providerClearKeyRow" class="check-row hidden"><input id="providerClearKey" type="checkbox"><span>Удалить сохранённый ключ</span></label>
             <label id="providerModelsRow" class="field-label">Модели вручную <small>(список ID через запятую)</small><textarea id="providerModels" rows="2" placeholder="model-id-1, model-id-2"></textarea></label>
             <p id="llamaCatalogHelp" class="help hidden">Используйте адрес запущенного llama-server. Приложение получит список моделей автоматически. Параметры генерации доступны в разделе «Модели и пресеты».</p>
